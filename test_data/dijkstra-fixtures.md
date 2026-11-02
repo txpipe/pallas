@@ -75,6 +75,7 @@ models is exercised by no fixture and is modelled from the CDDL alone.
 | dijkstra15.block | none | none | none | none | none | 0 | present | present |
 | dijkstra-rc-2026w42-7.block | 0, 1, 2 | 0 | map, array | none | tagged | 1 | nil | nil |
 | dijkstra-rc-2026w42-11.block | none | none | none | none | none | 0 | present | nil |
+| dijkstra16.block | 0, 1, 2 | 0 | array | none | tagged | 0 | absent | absent |
 
 ## A certifying block from local ChainSync
 
@@ -320,3 +321,23 @@ decoder and read the hash above, the header version info as highest supported
 major version 12 and software tag 0, block 7's one input as
 `9786e790..f24f#0` and its first output as 100000000 lovelace to
 `601597b3..85c5`, and block 11's certificate signers as `e0`.
+
+## Dijkstranet block with the Praos header without the Leios fields
+
+One block from the public Dijkstra testnet forged by the official cardano-node
+release, as lowercase hex of the block exactly as the relay served it, wrapper
+and all, no trailing newline.
+
+| | |
+| --- | --- |
+| network | Dijkstranet, network magic 6 |
+| node release | cardano-node 11.2.1, the release the network documentation lists |
+| header body | 10 fields, the Praos header without the Leios fields |
+| protocol version | 12.0 |
+
+The Kleio explorer shows the [block](https://kleioscan.com/#/dijkstra/block/3765872ae453542afb13ae96c731c6838edfbe8ae75fe313c762abaefc8ce211)
+and its [transaction](https://kleioscan.com/#/dijkstra/tx/94ac9a72722a64b9f96e14051c3ec528548aa166cc8277ffd33d1c9aa03ae7c8).
+
+| file | chunk/index | slot | block | hash | bytes | tag | txs | why |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| dijkstra16.block | n/a | 3178776 | 153913 | `3765872ae453542afb13ae96c731c6838edfbe8ae75fe313c762abaefc8ce211` | 1064 | 8 | 1 | a Dijkstranet block with the Praos header and one transaction |
