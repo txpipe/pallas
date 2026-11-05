@@ -34,6 +34,8 @@ cddl = { version = "=0.10.6", optional = true }
 emulation = ["tokio", "rand"]
 default = ["emulation"]
 blueprint = ["dep:cddl"]
+# Add N2N v16 (needed for the Leios mini-protocols) to the v7, v11 and v15
+# and-above version tables. Upstream may still change v16.
 unstable = []
 
 [dev-dependencies]
