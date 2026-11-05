@@ -228,6 +228,49 @@ mod tests {
     }
 
     #[test]
+    fn accepts_v16_with_four_field_version_data() {
+        // We support v15, v16. Peer proposes the same; v16 data has the v14 shape.
+        let versions: HashMap<u64, handshake_proto::n2n::VersionData> = [
+            (15, make_version_data(MAINNET_MAGIC)),
+            (16, make_version_data(MAINNET_MAGIC)),
+        ]
+        .into_iter()
+        .collect();
+        let mut hs = HandshakeResponder::new(HandshakeResponderConfig {
+            supported_version: handshake_proto::n2n::VersionTable {
+                values: versions.clone(),
+            },
+        });
+        let pid = PeerId::test(1);
+        let mut state = ResponderState::new();
+        let mut outbound = OutboundQueue::new();
+
+        state.handshake =
+            handshake_proto::State::Confirm(handshake_proto::VersionTable { values: versions });
+
+        hs.visit_inbound_msg(&pid, &mut state, &mut outbound);
+
+        let outputs = drain_outputs(&mut outbound);
+        let accepted = outputs.iter().find_map(|o| match o {
+            BehaviorOutput::InterfaceCommand(InterfaceCommand::Send(
+                _,
+                AnyMessage::Handshake(handshake_proto::Message::Accept(v, data)),
+            )) => Some((*v, data.clone())),
+            _ => None,
+        });
+
+        let (version, data) = accepted.expect("should accept");
+        assert_eq!(version, 16);
+        // [magic, initiator_only, peer_sharing, query]
+        let bytes = pallas_codec::minicbor::to_vec(&data).unwrap();
+        assert_eq!(
+            bytes,
+            [0x84, 0x1a, 0x2d, 0x96, 0x4a, 0x09, 0xf4, 0x01, 0xf4]
+        );
+        assert_eq!(state.connection, ConnectionState::Initialized);
+    }
+
+    #[test]
     fn refuses_no_common_version() {
         // We support v13. Peer proposes v7, v8.
         let mut hs = make_responder_with_versions(vec![(13, MAINNET_MAGIC)]);
