@@ -41,3 +41,7 @@ blueprint = []
 dijkstra = []
 # Compatibility alias for `dijkstra`.
 unstable = ["dijkstra"]
+
+[[bench]]
+name = "chainsync_pipeline"
+harness = false
