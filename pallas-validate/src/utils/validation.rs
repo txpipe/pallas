@@ -409,6 +409,9 @@ pub enum PostAlonzoError {
 
     #[error("invalid script integrity hash")]
     ScriptIntegrityHash,
+
+    #[error("native script is denied")]
+    ScriptDenial,
 }
 
 pub type ValidationResult = Result<(), ValidationError>;

@@ -7,9 +7,9 @@ use crate::utils::{
     ValidationError::{self, *},
     ValidationResult, add_minted_value, add_values, aux_data_from_babbage_tx,
     compute_native_script_hash, compute_plutus_v1_script_hash, compute_plutus_v2_script_hash,
-    empty_value, get_babbage_tx_size, get_lovelace_from_alonzo_val, get_payment_part,
-    get_shelley_address, get_val_size_in_words, is_byron_address, lovelace_diff_or_fail,
-    mk_alonzo_vk_wits_check_list, values_are_equal, verify_signature,
+    empty_value, eval_native_script, get_babbage_tx_size, get_lovelace_from_alonzo_val,
+    get_payment_part, get_shelley_address, get_val_size_in_words, is_byron_address,
+    lovelace_diff_or_fail, mk_alonzo_vk_wits_check_list, values_are_equal, verify_signature,
 };
 use pallas_addresses::{ScriptHash, ShelleyAddress, ShelleyPaymentPart};
 use pallas_codec::{
@@ -18,7 +18,7 @@ use pallas_codec::{
 };
 use pallas_primitives::{
     AddrKeyhash, Hash, PlutusData, PlutusScript, PolicyId, TransactionInput,
-    alonzo::{RedeemerPointer, RedeemerTag},
+    alonzo::{NativeScript, RedeemerPointer, RedeemerTag},
     babbage::{
         DatumOption, Language, Mint, Redeemer, RequiredSigners, ScriptRef, TransactionBody,
         TransactionOutput, Tx, VKeyWitness, Value, WitnessSet,
@@ -539,6 +539,7 @@ fn check_script_witnesses(
         &plutus_v2_scripts,
         &reference_scripts,
     )?;
+    check_native_scripts(tx_body, tx_wits, utxos)?;
     check_datums(tx_body, utxos, &tx_wits.plutus_data)?;
     // Redeemer pointers are only built for phase-2 scripts, so the Plutus-only
     // view of the reference inputs is what `check_redeemers` needs.
@@ -639,10 +640,12 @@ fn get_plutus_reference_script_hashes(tx_body: &TransactionBody, utxos: &UTxOs) 
         .reference_inputs
         .iter()
         .flatten()
-        .filter_map(|input| match get_script_from_reference_input(input, utxos)? {
-            (ScriptKind::Plutus, script_hash) => Some(script_hash),
-            (ScriptKind::Native, _) => None,
-        })
+        .filter_map(
+            |input| match get_script_from_reference_input(input, utxos)? {
+                (ScriptKind::Plutus, script_hash) => Some(script_hash),
+                (ScriptKind::Native(_), _) => None,
+            },
+        )
         .collect()
 }
 
@@ -682,6 +685,61 @@ fn check_input_scripts(
         }
     }
     Ok(())
+}
+
+// Each native script the transaction needs, whether it comes in the witness
+// set or by reference input, holds against the vkey witnesses and the validity
+// interval. Native scripts are settled here in phase 1: they take no redeemer.
+//
+// A native script that is not needed is not evaluated. The witness set cannot
+// hold one (`check_needed_scripts` rejects it as unneeded), but a reference
+// input can carry any script without the transaction using it.
+fn check_native_scripts(
+    tx_body: &TransactionBody,
+    tx_wits: &WitnessSet,
+    utxos: &UTxOs,
+) -> ValidationResult {
+    let needed: Vec<ScriptHash> = get_needed_script_hashes(tx_body, utxos);
+    let vkey_wits: &[VKeyWitness] = tx_wits.vkeywitness.as_deref().unwrap_or_default();
+    let witness_scripts = tx_wits
+        .native_script
+        .iter()
+        .flatten()
+        .map(|script| (compute_native_script_hash(script), script.deref()));
+    let reference_scripts = tx_body
+        .reference_inputs
+        .iter()
+        .flatten()
+        .filter_map(
+            |input| match get_script_from_reference_input(input, utxos)? {
+                (ScriptKind::Native(script), script_hash) => Some((script_hash, script)),
+                (ScriptKind::Plutus, _) => None,
+            },
+        );
+    for (script_hash, script) in witness_scripts.chain(reference_scripts) {
+        if needed.contains(&script_hash)
+            && !eval_native_script(
+                vkey_wits,
+                script,
+                &tx_body.validity_interval_start,
+                &tx_body.ttl,
+            )
+        {
+            return Err(PostAlonzo(ScriptDenial));
+        }
+    }
+    Ok(())
+}
+
+// The script hashes the transaction must satisfy: those locking its spent
+// inputs and its minting policies.
+fn get_needed_script_hashes(tx_body: &TransactionBody, utxos: &UTxOs) -> Vec<ScriptHash> {
+    let input_scripts = tx_body
+        .inputs
+        .iter()
+        .filter_map(|input| get_script_hash_from_input(input, utxos));
+    let minting_policies = tx_body.mint.iter().flat_map(|mint| mint.keys().copied());
+    input_scripts.chain(minting_policies).collect()
 }
 
 fn get_script_hashes_from_inputs(
@@ -726,17 +784,18 @@ fn get_script_hash_from_reference_input(
 ///
 /// The kind has to travel with the hash because `is_phase_2_script` matches on
 /// hash alone, and a native and a Plutus script are otherwise
-/// indistinguishable once hashed into the same list.
-enum ScriptKind {
-    Native,
+/// indistinguishable once hashed into the same list. A native script also
+/// carries the script itself, which phase 1 has to evaluate.
+enum ScriptKind<'u> {
+    Native(&'u NativeScript),
     Plutus,
 }
 
 /// The kind and hash of the script a reference input carries, if any.
-fn get_script_from_reference_input(
-    ref_input: &TransactionInput,
-    utxos: &UTxOs,
-) -> Option<(ScriptKind, PolicyId)> {
+fn get_script_from_reference_input<'u>(
+    ref_input: &'u TransactionInput,
+    utxos: &'u UTxOs,
+) -> Option<(ScriptKind<'u>, PolicyId)> {
     match utxos
         .get(&MultiEraInput::from_alonzo_compatible(ref_input))
         .and_then(MultiEraOutput::as_babbage)
@@ -746,9 +805,11 @@ fn get_script_from_reference_input(
             // A script hash is Blake2b-224 over the language tag followed by the
             // script's CBOR content.
             let (kind, tag, content): (ScriptKind, u8, &[u8]) = match &script_ref_cborwrap.0 {
-                ScriptRef::NativeScript(native_script) => {
-                    (ScriptKind::Native, 0, native_script.raw_cbor())
-                }
+                ScriptRef::NativeScript(native_script) => (
+                    ScriptKind::Native(native_script),
+                    0,
+                    native_script.raw_cbor(),
+                ),
                 ScriptRef::PlutusV1Script(plutus_v1_script) => {
                     (ScriptKind::Plutus, 1, plutus_v1_script.as_ref())
                 }
@@ -1678,11 +1739,33 @@ mod tests {
         buf
     }
 
-    fn native_script_cbor() -> Vec<u8> {
-        let script = NativeScript::ScriptPubkey(AddrKeyhash::from([0x11; 28]));
+    // A vkey witness for a test key. `check_script_witnesses` only looks at
+    // which keys are present; signatures are verified by the vkey checks.
+    fn signer() -> VKeyWitness {
+        VKeyWitness {
+            vkey: Bytes::from(vec![0x55; 32]),
+            signature: Bytes::from(vec![0x00; 64]),
+        }
+    }
+
+    fn signer_key_hash() -> AddrKeyhash {
+        pallas_crypto::hash::Hasher::<224>::hash(&signer().vkey)
+    }
+
+    fn native_cbor(script: &NativeScript) -> Vec<u8> {
         let mut buf = Vec::new();
-        minicbor::encode(&script, &mut buf).expect("native script encodes");
+        minicbor::encode(script, &mut buf).expect("native script encodes");
         buf
+    }
+
+    // A native script that holds only when `signer()` has witnessed the tx.
+    fn native_script_cbor() -> Vec<u8> {
+        native_cbor(&NativeScript::ScriptPubkey(signer_key_hash()))
+    }
+
+    fn signed(mut wits: WitnessSet<'_>) -> WitnessSet<'_> {
+        wits.vkeywitness = Some(vec![signer()]);
+        wits
     }
 
     fn plutus_v2_script() -> PlutusScript<2> {
@@ -1804,8 +1887,41 @@ mod tests {
         )]);
         let tx_body = body(vec![], vec![ref_input.clone()], Some(mint_one(policy)));
 
-        let result = check_script_witnesses(&tx_body, &witnesses(None, None), &utxos);
+        let result = check_script_witnesses(&tx_body, &signed(witnesses(None, None)), &utxos);
         assert!(result.is_ok(), "unexpected {result:?}");
+
+        // The policy is still evaluated: without the key it requires, the
+        // mint is denied.
+        let unsigned = check_script_witnesses(&tx_body, &witnesses(None, None), &utxos);
+        assert!(
+            matches!(unsigned, Err(PostAlonzo(ScriptDenial))),
+            "unexpected {unsigned:?}",
+        );
+    }
+
+    // A native minting policy in the witness set is evaluated too. Before
+    // this check a witness-set policy was accepted on presence alone.
+    #[test]
+    fn native_witness_policy_is_evaluated() {
+        let native_bytes = native_script_cbor();
+        let native: KeepRaw<NativeScript> = minicbor::decode(&native_bytes).unwrap();
+        let policy = compute_native_script_hash(&native);
+        let utxos: UTxOs = HashMap::new();
+        let tx_body = body(vec![], vec![], Some(mint_one(policy)));
+
+        let signed_mint = check_script_witnesses(
+            &tx_body,
+            &signed(witnesses(Some(vec![native.clone()]), None)),
+            &utxos,
+        );
+        assert!(signed_mint.is_ok(), "unexpected {signed_mint:?}");
+
+        let unsigned_mint =
+            check_script_witnesses(&tx_body, &witnesses(Some(vec![native]), None), &utxos);
+        assert!(
+            matches!(unsigned_mint, Err(PostAlonzo(ScriptDenial))),
+            "unexpected {unsigned_mint:?}",
+        );
     }
 
     // Spending from a native-script address needs no redeemer, whether the
@@ -1835,19 +1951,95 @@ mod tests {
             ),
         ]);
 
+        let in_witness_set_tx = body(vec![locked_input.clone()], vec![], None);
         let in_witness_set = check_script_witnesses(
-            &body(vec![locked_input.clone()], vec![], None),
-            &witnesses(Some(vec![native]), None),
+            &in_witness_set_tx,
+            &signed(witnesses(Some(vec![native.clone()]), None)),
             &utxos,
         );
         assert!(in_witness_set.is_ok(), "witness set: {in_witness_set:?}");
 
-        let by_reference = check_script_witnesses(
-            &body(vec![locked_input.clone()], vec![ref_input.clone()], None),
+        let by_reference_tx = body(vec![locked_input.clone()], vec![ref_input.clone()], None);
+        let by_reference =
+            check_script_witnesses(&by_reference_tx, &signed(witnesses(None, None)), &utxos);
+        assert!(by_reference.is_ok(), "reference input: {by_reference:?}");
+
+        // Without the key the script requires, the spend is denied in both
+        // cases.
+        let unsigned_witness_set = check_script_witnesses(
+            &in_witness_set_tx,
+            &witnesses(Some(vec![native]), None),
+            &utxos,
+        );
+        assert!(
+            matches!(unsigned_witness_set, Err(PostAlonzo(ScriptDenial))),
+            "unsigned, witness set: {unsigned_witness_set:?}",
+        );
+        let unsigned_by_reference =
+            check_script_witnesses(&by_reference_tx, &witnesses(None, None), &utxos);
+        assert!(
+            matches!(unsigned_by_reference, Err(PostAlonzo(ScriptDenial))),
+            "unsigned, reference input: {unsigned_by_reference:?}",
+        );
+    }
+
+    // Time locks in a needed native script are checked against the validity
+    // interval: `InvalidHereafter(100)` holds only when the tx's ttl is at or
+    // before slot 100.
+    #[test]
+    fn native_script_time_lock_follows_validity_interval() {
+        let native_bytes = native_cbor(&NativeScript::InvalidHereafter(100));
+        let native: KeepRaw<NativeScript> = minicbor::decode(&native_bytes).unwrap();
+        let script_hash = compute_native_script_hash(&native);
+        let locked_out_bytes = output_cbor(script_address(&script_hash), None);
+        let locked_out: TransactionOutput = minicbor::decode(&locked_out_bytes).unwrap();
+        let locked_input = tx_input(0xAA);
+        let utxos: UTxOs = HashMap::from([(
+            MultiEraInput::from_alonzo_compatible(&locked_input),
+            MultiEraOutput::from_babbage(&locked_out),
+        )]);
+        let wits = witnesses(Some(vec![native]), None);
+        let spend_with_ttl = |ttl: Option<u64>| {
+            let mut tx_body = body(vec![locked_input.clone()], vec![], None);
+            tx_body.ttl = ttl;
+            check_script_witnesses(&tx_body, &wits, &utxos)
+        };
+
+        let within = spend_with_ttl(Some(100));
+        assert!(within.is_ok(), "ttl at the lock: {within:?}");
+        let after = spend_with_ttl(Some(101));
+        assert!(
+            matches!(after, Err(PostAlonzo(ScriptDenial))),
+            "ttl after the lock: {after:?}",
+        );
+        let unbounded = spend_with_ttl(None);
+        assert!(
+            matches!(unbounded, Err(PostAlonzo(ScriptDenial))),
+            "no ttl: {unbounded:?}",
+        );
+    }
+
+    // A reference input may carry a native script the tx does not use. That
+    // script is not evaluated, so one that would fail does not deny the tx.
+    #[test]
+    fn unused_native_reference_script_is_not_evaluated() {
+        let native_bytes = native_script_cbor();
+        let native: KeepRaw<NativeScript> = minicbor::decode(&native_bytes).unwrap();
+        let ref_out_bytes = output_cbor(key_address(), Some(ScriptRef::NativeScript(native)));
+        let ref_out: TransactionOutput = minicbor::decode(&ref_out_bytes).unwrap();
+        let ref_input = tx_input(0xBB);
+        let utxos: UTxOs = HashMap::from([(
+            MultiEraInput::from_alonzo_compatible(&ref_input),
+            MultiEraOutput::from_babbage(&ref_out),
+        )]);
+
+        // Unsigned, so the script would fail if it were evaluated.
+        let result = check_script_witnesses(
+            &body(vec![], vec![ref_input.clone()], None),
             &witnesses(None, None),
             &utxos,
         );
-        assert!(by_reference.is_ok(), "reference input: {by_reference:?}");
+        assert!(result.is_ok(), "unexpected {result:?}");
     }
 
     // The Spend guard must still demand a redeemer for a Plutus-locked input,
