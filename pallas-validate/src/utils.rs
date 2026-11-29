@@ -4,7 +4,9 @@ pub mod environment;
 pub mod validation;
 
 pub use environment::*;
-use pallas_addresses::{Address, ShelleyAddress, ShelleyPaymentPart};
+use pallas_addresses::{
+    Address, Network, ShelleyAddress, ShelleyPaymentPart, StakeAddress, StakePayload,
+};
 use pallas_codec::{
     minicbor::encode,
     utils::{Bytes, Nullable},
@@ -21,6 +23,7 @@ use pallas_primitives::{
 
 use pallas_traverse::{Era, MultiEraInput, MultiEraOutput, MultiEraUpdate, time::Slot};
 use serde::{Deserialize, Serialize};
+use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::ops::Deref;
 pub use validation::*;
@@ -899,5 +902,30 @@ pub(crate) fn eval_native_script(
                 None => false, // as per mary-ledger.pdf, p.20
             }
         }
+    }
+}
+
+/// Orders reward accounts as the ledger orders withdrawal keys: by network
+/// (testnet first), then script credentials before key credentials, then by
+/// hash. A `Reward` redeemer's index is a position in this order, which is not
+/// the order of the encoded reward-account bytes.
+pub(crate) fn sort_reward_accounts(a: &StakeAddress, b: &StakeAddress) -> Ordering {
+    fn network_tag(network: Network) -> u8 {
+        match network {
+            Network::Testnet => 0,
+            Network::Mainnet => 1,
+            Network::Other(tag) => tag,
+        }
+    }
+
+    if a.network() != b.network() {
+        return network_tag(a.network()).cmp(&network_tag(b.network()));
+    }
+
+    match (a.payload(), b.payload()) {
+        (StakePayload::Script(..), StakePayload::Stake(..)) => Ordering::Less,
+        (StakePayload::Stake(..), StakePayload::Script(..)) => Ordering::Greater,
+        (StakePayload::Script(hash_a), StakePayload::Script(hash_b)) => hash_a.cmp(hash_b),
+        (StakePayload::Stake(hash_a), StakePayload::Stake(hash_b)) => hash_a.cmp(hash_b),
     }
 }
