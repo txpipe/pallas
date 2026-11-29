@@ -1145,28 +1145,53 @@ fn mk_plutus_script_redeemer_pointers(
             }
         }
     }
-    let purposes = [
-        (RedeemerTag::Reward, get_withdrawal_script_hashes(tx_body)?),
-        (RedeemerTag::Cert, get_certificate_script_hashes(tx_body)),
-    ];
-    for (tag, script_hashes) in purposes {
-        for (index, script_hash) in script_hashes.iter().enumerate() {
-            if let Some(script_hash) = script_hash
-                && is_phase_2_script(
-                    script_hash,
-                    plutus_v1_scripts,
-                    plutus_v2_scripts,
-                    reference_scripts,
-                )
-            {
-                res.push(RedeemerPointer {
-                    tag,
-                    index: index as u32,
-                })
-            }
+    // Withdrawal keys are unique, so a withdrawal's index is its position.
+    let withdrawals = get_withdrawal_script_hashes(tx_body)?
+        .into_iter()
+        .enumerate();
+    let certificates = certificate_redeemer_indexes(tx_body)
+        .into_iter()
+        .zip(get_certificate_script_hashes(tx_body));
+    let purposes = withdrawals
+        .map(|entry| (RedeemerTag::Reward, entry))
+        .chain(certificates.map(|entry| (RedeemerTag::Cert, entry)));
+    for (tag, (index, script_hash)) in purposes {
+        if let Some(script_hash) = script_hash
+            && is_phase_2_script(
+                &script_hash,
+                plutus_v1_scripts,
+                plutus_v2_scripts,
+                reference_scripts,
+            )
+        {
+            res.push(RedeemerPointer {
+                tag,
+                index: index as u32,
+            })
         }
     }
     Ok(res)
+}
+
+/// The `Cert` redeemer index of each certificate, in certificate order.
+///
+/// The ledger finds a certificate's index by searching the certificate list
+/// for the first equal certificate (`indexOf` over a `StrictSeq`), and Babbage
+/// allows a certificate to repeat. A repeated certificate therefore shares the
+/// index of its first occurrence, while distinct certificates keep their own
+/// positions.
+fn certificate_redeemer_indexes(tx_body: &TransactionBody) -> Vec<usize> {
+    let certificates: &[Certificate] = tx_body.certificates.as_deref().unwrap_or_default();
+    certificates
+        .iter()
+        .enumerate()
+        .map(|(position, certificate)| {
+            certificates
+                .iter()
+                .position(|earlier| earlier == certificate)
+                .unwrap_or(position)
+        })
+        .collect()
 }
 
 /// The script credential behind each withdrawal, in the order `Reward`
@@ -2426,6 +2451,57 @@ mod tests {
         assert!(
             matches!(missing, Err(PostAlonzo(RedeemerMissing))),
             "unexpected {missing:?}",
+        );
+    }
+
+    // A certificate repeated in the list shares the `Cert` index of its first
+    // occurrence, as the ledger's `indexOf` over the certificate sequence
+    // finds the first equal certificate. A certificate that differs, here only
+    // in the pool, keeps its own position.
+    #[test]
+    fn repeated_certificate_shares_first_cert_index() {
+        let script_hash = compute_plutus_v2_script_hash(&plutus_v2_script());
+        let delegate_to = |pool: u8| {
+            Certificate::StakeDelegation(
+                StakeCredential::ScriptHash(script_hash),
+                Hash::from([pool; 28]),
+            )
+        };
+        let utxos: UTxOs = HashMap::new();
+        let tx_body = certify(
+            vec![delegate_to(0x33), delegate_to(0x33), delegate_to(0x44)],
+            vec![],
+        );
+        assert_eq!(certificate_redeemer_indexes(&tx_body), vec![0, 0, 2]);
+
+        let with_redeemers = |indexes: &[u32]| {
+            let redeemers = indexes
+                .iter()
+                .map(|index| redeemer(RedeemerTag::Cert, *index))
+                .collect();
+            check_script_witnesses(
+                &tx_body,
+                &with_plutus_v2(witnesses(None, Some(redeemers))),
+                &utxos,
+            )
+        };
+
+        let first_and_distinct = with_redeemers(&[0, 2]);
+        assert!(
+            first_and_distinct.is_ok(),
+            "unexpected {first_and_distinct:?}"
+        );
+
+        let one_per_position = with_redeemers(&[0, 1, 2]);
+        assert!(
+            matches!(one_per_position, Err(PostAlonzo(UnneededRedeemer))),
+            "unexpected {one_per_position:?}",
+        );
+
+        let missing_distinct = with_redeemers(&[0]);
+        assert!(
+            matches!(missing_distinct, Err(PostAlonzo(RedeemerMissing))),
+            "unexpected {missing_distinct:?}",
         );
     }
 
