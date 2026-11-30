@@ -32,7 +32,7 @@ impl LeiosFetchBehavior {
     /// Queues a fetch request to be served by the given peer.
     pub fn enqueue(&mut self, pid: PeerId, request: FetchRequest) {
         self.requests.push_back((pid, request));
-        tracing::info!(total = self.requests.len(), "new leios-fetch request");
+        tracing::debug!(total = self.requests.len(), "new leios-fetch request");
     }
 
     /// Sends the first queued request targeting `pid`, when that peer is ready
