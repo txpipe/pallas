@@ -76,6 +76,7 @@ where
         match (&self.0, msg) {
             (State::Confirm, Message::Accept(..)) => Ok(()),
             (State::Confirm, Message::Refuse(_)) => Ok(()),
+            (State::Confirm, Message::QueryReply(_)) => Ok(()),
             _ => Err(Error::InvalidOutbound),
         }
     }
@@ -136,6 +137,16 @@ where
     /// Send a `Refuse` with the given reason.
     pub async fn refuse(&mut self, reason: RefuseReason) -> Result<(), Error> {
         let message = Message::Refuse(reason);
+        self.send_message(&message).await?;
+        self.0 = State::Done;
+
+        Ok(())
+    }
+
+    /// Answer a query-mode proposal with a `QueryReply` listing `versions`,
+    /// the versions this server supports, and end the protocol.
+    pub async fn query_reply(&mut self, versions: VersionTable<D>) -> Result<(), Error> {
+        let message = Message::QueryReply(versions);
         self.send_message(&message).await?;
         self.0 = State::Done;
 
@@ -223,6 +234,12 @@ where
     /// offered by both sides is selected, and its version data is negotiated
     /// with [`NegotiateVersionData`] as the network specification describes;
     /// the returned payload is the negotiated one sent in `MsgAcceptVersion`.
+    ///
+    /// When the negotiated payload asks for query mode
+    /// ([`NegotiateVersionData::is_query`]), the server answers with a
+    /// `MsgQueryReply` listing `versions` instead of accepting, as the Haskell
+    /// node does, and returns `None`: a query ends the protocol without a
+    /// connection to run. A refusal also returns `None`.
     pub async fn handshake_negotiated(
         &mut self,
         versions: VersionTable<D>,
@@ -238,6 +255,9 @@ where
             .into_iter()
             .collect::<Vec<(u64, D)>>();
 
+        // kept whole for a query reply, which lists every version we support
+        let supported = versions.clone();
+
         // find the highest version number offered by both sides
         let mut versions = versions.values.into_iter().collect::<Vec<(u64, D)>>();
 
@@ -247,6 +267,13 @@ where
             for (client_ver_num, client_ver_data) in client_versions.clone() {
                 if ver_num == client_ver_num {
                     match ver_data.negotiate(&client_ver_data) {
+                        Ok(accepted) if accepted.is_query() => {
+                            debug!("answering query hs for version {}", ver_num);
+
+                            self.query_reply(supported).await?;
+
+                            return Ok(None);
+                        }
                         Ok(accepted) => {
                             debug!("accepting hs with ({}, {:?})", ver_num, accepted);
 
