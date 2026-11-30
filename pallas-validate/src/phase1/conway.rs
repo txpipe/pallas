@@ -17,7 +17,8 @@ use pallas_addresses::{
 };
 use pallas_codec::utils::{Bytes, KeepRaw, NonEmptySet};
 use pallas_primitives::{
-    AddrKeyhash, Hash, PlutusData, PlutusScript, PolicyId, PositiveCoin, TransactionInput, babbage,
+    AddrKeyhash, Coin, Hash, PlutusData, PlutusScript, PolicyId, PoolKeyhash, PositiveCoin,
+    TransactionInput, babbage,
     conway::{
         DatumOption, Language, LanguageViews, Mint, Redeemers, RedeemersKey, RequiredSigners,
         ScriptRef, TransactionBody, TransactionOutput, Tx, VKeyWitness, Value, WitnessSet,
@@ -40,7 +41,7 @@ pub fn validate_conway_tx(
     check_all_ins_in_utxos(tx_body, utxos)?;
     check_tx_validity_interval(tx_body, block_slot)?;
     check_fee(tx_body, &size, mtx, utxos, prot_pps)?;
-    check_preservation_of_value(tx_body, utxos)?;
+    check_preservation_of_value(tx_body, utxos, prot_pps)?;
     check_min_lovelace(tx_body, prot_pps)?;
     check_output_val_size(tx_body, prot_pps)?;
     check_network_id(tx_body, network_id)?;
@@ -316,22 +317,165 @@ fn val_from_multi_era_output(multi_era_output: &MultiEraOutput) -> Value {
 }
 
 // The preservation of value property holds.
-fn check_preservation_of_value(tx_body: &TransactionBody, utxos: &UTxOs) -> ValidationResult {
+fn check_preservation_of_value(
+    tx_body: &TransactionBody,
+    utxos: &UTxOs,
+    prot_pps: &ConwayProtParams,
+) -> ValidationResult {
+    check_value_balance(tx_body, utxos, &DepositParams::new(prot_pps))
+}
+
+/// The deposit amounts in the protocol parameters that the value balance uses.
+struct DepositParams {
+    /// Paid by each stake credential registration.
+    key: Coin,
+    /// Paid by each registration of a pool that is not registered yet.
+    pool: Coin,
+    /// Paid by each DRep registration.
+    drep: Coin,
+    /// Paid by each governance action proposal.
+    gov_action: Coin,
+}
+
+impl DepositParams {
+    fn new(prot_pps: &ConwayProtParams) -> Self {
+        DepositParams {
+            key: prot_pps.key_deposit,
+            pool: prot_pps.pool_deposit,
+            drep: prot_pps.drep_deposit,
+            gov_action: prot_pps.governance_action_deposit,
+        }
+    }
+}
+
+/// What a tx's withdrawals, certificates, proposals and treasury donation add
+/// to each side of its value balance, in lovelace.
+struct BalanceAdjustments {
+    /// Withdrawals and deposit refunds, which the tx consumes.
+    consumed: Coin,
+    /// Certificate and proposal deposits and the treasury donation, which the
+    /// tx produces. Pool deposits are left out: see `pool_registrations`.
+    produced: Coin,
+    /// The number of distinct pools the tx registers. Each pays a pool deposit
+    /// only if it is not registered yet, and is otherwise an update.
+    pool_registrations: u64,
+}
+
+fn add_coins(a: Coin, b: Coin) -> Result<Coin, ValidationError> {
+    a.checked_add(b).ok_or(PostAlonzo(NegativeValue))
+}
+
+/// The ledger's consumed and produced terms beyond inputs, mint, outputs and
+/// fee (`getConsumedConwayValue` and `getProducedConwayValue`).
+///
+/// Deposits come from the protocol parameters, as in the ledger, which
+/// refuses a certificate or proposal whose stated deposit differs from them:
+/// each proposal pays the governance action deposit, whatever amount it
+/// states (`conwayProposalsDeposits`). A refund is
+/// the amount recorded when the credential registered, which phase-1 has no
+/// ledger state to look up. It is taken from the certificate when the
+/// certificate states it, since the ledger refuses one that states another
+/// amount, and from the current key deposit for a `StakeDeregistration`,
+/// which states none.
+fn balance_adjustments(
+    tx_body: &TransactionBody,
+    deposits: &DepositParams,
+) -> Result<BalanceAdjustments, ValidationError> {
+    use pallas_primitives::conway::Certificate::*;
+
+    let mut consumed: Coin = 0;
+    let mut produced: Coin = 0;
+    let mut pools: Vec<&PoolKeyhash> = Vec::new();
+
+    if let Some(withdrawals) = &tx_body.withdrawals {
+        for amount in withdrawals.values() {
+            consumed = add_coins(consumed, *amount)?;
+        }
+    }
+    for cert in tx_body.certificates.iter().flat_map(|certs| certs.iter()) {
+        match cert {
+            StakeRegistration(_)
+            | Reg(..)
+            | StakeRegDeleg(..)
+            | VoteRegDeleg(..)
+            | StakeVoteRegDeleg(..) => produced = add_coins(produced, deposits.key)?,
+            StakeDeregistration(_) => consumed = add_coins(consumed, deposits.key)?,
+            UnReg(_, refund) => consumed = add_coins(consumed, *refund)?,
+            RegDRepCert(..) => produced = add_coins(produced, deposits.drep)?,
+            UnRegDRepCert(_, refund) => consumed = add_coins(consumed, *refund)?,
+            PoolRegistration { operator, .. } => {
+                if !pools.contains(&operator) {
+                    pools.push(operator);
+                }
+            }
+            StakeDelegation(..)
+            | PoolRetirement(..)
+            | VoteDeleg(..)
+            | StakeVoteDeleg(..)
+            | AuthCommitteeHot(..)
+            | ResignCommitteeCold(..)
+            | UpdateDRepCert(..) => {}
+        }
+    }
+    for _proposal in tx_body.proposal_procedures.iter().flat_map(|ps| ps.iter()) {
+        produced = add_coins(produced, deposits.gov_action)?;
+    }
+    if let Some(donation) = &tx_body.donation {
+        produced = add_coins(produced, u64::from(donation))?;
+    }
+
+    Ok(BalanceAdjustments {
+        consumed,
+        produced,
+        pool_registrations: pools.len() as u64,
+    })
+}
+
+/// Consumed equals produced, where the tx consumes its inputs, mint,
+/// withdrawals and refunds, and produces its outputs, fee, deposits and
+/// treasury donation.
+///
+/// Whether a pool registration pays a deposit depends on whether the pool is
+/// registered already, which phase-1 cannot see without ledger state. The
+/// balance is accepted when it holds with any number of the registered pools
+/// paying a deposit, from none to all of them.
+fn check_value_balance(
+    tx_body: &TransactionBody,
+    utxos: &UTxOs,
+    deposits: &DepositParams,
+) -> ValidationResult {
+    let adjustments = balance_adjustments(tx_body, deposits)?;
+
     let mut input: Value = get_consumed(tx_body, utxos)?;
-    let produced: Value = get_produced(tx_body)?;
-    let output: Value = conway_add_values(
-        &produced,
-        &Value::Coin(tx_body.fee),
-        &PostAlonzo(NegativeValue),
-    )?;
     if let Some(m) = &tx_body.mint {
         input = conway_add_minted_non_zero(&input, m, &PostAlonzo(NegativeValue))?;
     }
+    input = conway_add_values(
+        &input,
+        &Value::Coin(adjustments.consumed),
+        &PostAlonzo(NegativeValue),
+    )?;
 
-    if !conway_values_are_equal(&input, &output) {
-        return Err(PostAlonzo(PreservationOfValue));
+    let produced: Value = get_produced(tx_body)?;
+    let mut output: Value = conway_add_values(
+        &produced,
+        &Value::Coin(add_coins(tx_body.fee, adjustments.produced)?),
+        &PostAlonzo(NegativeValue),
+    )?;
+
+    for paying_pools in 0..=adjustments.pool_registrations {
+        if paying_pools > 0 {
+            output = conway_add_values(
+                &output,
+                &Value::Coin(deposits.pool),
+                &PostAlonzo(NegativeValue),
+            )?;
+        }
+        if conway_values_are_equal(&input, &output) {
+            return Ok(());
+        }
     }
-    Ok(())
+    Err(PostAlonzo(PreservationOfValue))
 }
 
 fn get_consumed(tx_body: &TransactionBody, utxos: &UTxOs) -> Result<Value, ValidationError> {
@@ -756,6 +900,20 @@ fn check_needed_scripts(
         &mut filtered_plutus_v3_scripts,
         reference_scripts,
     )?;
+    // A witness script that a withdrawal, certificate, vote or proposal needs
+    // is not unneeded. Only inputs and mints are required to have theirs here.
+    for needed in get_other_needed_script_hashes(tx_body) {
+        for (covered, script_hash) in filtered_native_scripts
+            .iter_mut()
+            .chain(filtered_plutus_v1_scripts.iter_mut())
+            .chain(filtered_plutus_v2_scripts.iter_mut())
+            .chain(filtered_plutus_v3_scripts.iter_mut())
+        {
+            if *script_hash == needed {
+                *covered = true;
+            }
+        }
+    }
     for (covered, _) in filtered_native_scripts.iter() {
         if !covered {
             return Err(PostAlonzo(UnneededNativeScript));
@@ -773,10 +931,73 @@ fn check_needed_scripts(
     }
     for (covered, _) in filtered_plutus_v3_scripts.iter() {
         if !covered {
-            return Err(PostAlonzo(UnneededPlutusV2Script));
+            return Err(PostAlonzo(UnneededPlutusV3Script));
         }
     }
     Ok(())
+}
+
+/// The script hashes that the tx's withdrawals, certificates, votes and
+/// proposals need a witness for, as in the ledger's `getConwayScriptsNeeded`.
+///
+/// - a withdrawal from a script reward account;
+/// - a certificate whose credential is a script, except a `StakeRegistration`,
+///   which needs no witness, and the pool certificates, whose credential is a
+///   key;
+/// - a vote by a script committee member or a script DRep;
+/// - a parameter change or treasury withdrawal proposal with a policy script.
+///
+/// A reward account that does not parse is skipped: `check_redeemers` reports
+/// it.
+fn get_other_needed_script_hashes(tx_body: &TransactionBody) -> Vec<ScriptHash> {
+    use pallas_primitives::StakeCredential;
+    use pallas_primitives::conway::{Certificate::*, GovAction, Voter};
+
+    let mut res: Vec<ScriptHash> = Vec::new();
+
+    for account in tx_body.withdrawals.iter().flat_map(|ws| ws.keys()) {
+        if let Ok(Address::Stake(addr)) = Address::from_bytes(account)
+            && addr.is_script()
+        {
+            res.push(*addr.payload().as_hash());
+        }
+    }
+    for cert in tx_body.certificates.iter().flat_map(|certs| certs.iter()) {
+        let credential = match cert {
+            Reg(cred, _)
+            | StakeDeregistration(cred)
+            | UnReg(cred, _)
+            | StakeDelegation(cred, _)
+            | VoteDeleg(cred, _)
+            | StakeVoteDeleg(cred, _, _)
+            | StakeRegDeleg(cred, _, _)
+            | VoteRegDeleg(cred, _, _)
+            | StakeVoteRegDeleg(cred, _, _, _)
+            | AuthCommitteeHot(cred, _)
+            | ResignCommitteeCold(cred, _)
+            | RegDRepCert(cred, _, _)
+            | UnRegDRepCert(cred, _)
+            | UpdateDRepCert(cred, _) => cred,
+            StakeRegistration(_) | PoolRegistration { .. } | PoolRetirement(..) => continue,
+        };
+        if let StakeCredential::ScriptHash(hash) = credential {
+            res.push(*hash);
+        }
+    }
+    for voter in tx_body.voting_procedures.iter().flat_map(|vs| vs.keys()) {
+        match voter {
+            Voter::ConstitutionalCommitteeScript(hash) | Voter::DRepScript(hash) => res.push(*hash),
+            Voter::ConstitutionalCommitteeKey(_) | Voter::DRepKey(_) | Voter::StakePoolKey(_) => {}
+        }
+    }
+    for proposal in tx_body.proposal_procedures.iter().flat_map(|ps| ps.iter()) {
+        match &proposal.gov_action {
+            GovAction::ParameterChange(_, _, Some(policy))
+            | GovAction::TreasuryWithdrawals(_, Some(policy)) => res.push(*policy),
+            _ => {}
+        }
+    }
+    res
 }
 
 /// The reference-script hashes a tx supplies, in reference-input order.
@@ -1845,5 +2066,601 @@ mod tests {
             vec![expected_native, expected_plutus],
             "the full list keeps both, in reference-input order",
         );
+    }
+
+    mod value_balance {
+        use super::*;
+        use pallas_codec::utils::KeepRaw;
+        use pallas_primitives::StakeCredential;
+        use pallas_primitives::conway::{
+            Anchor, Certificate, DRep, GovAction, PostAlonzoTransactionOutput, ProposalProcedure,
+        };
+        use std::collections::BTreeMap;
+
+        const ADA: Coin = 1_000_000;
+        const FEE: Coin = 200_000;
+
+        /// The deposits on preprod in epoch 267, when the tx in
+        /// `test_data/conway10.tx` was accepted.
+        fn preprod_deposits() -> DepositParams {
+            DepositParams {
+                key: 2 * ADA,
+                pool: 500 * ADA,
+                drep: 500 * ADA,
+                gov_action: 100_000 * ADA,
+            }
+        }
+
+        fn coin_output(lovelace: Coin) -> TransactionOutput<'static> {
+            TransactionOutput::PostAlonzo(KeepRaw::from(PostAlonzoTransactionOutput {
+                address: Bytes::from(vec![0x61; 29]),
+                value: Value::Coin(lovelace),
+                datum_option: None,
+                script_ref: None,
+            }))
+        }
+
+        /// Balance a tx that spends one input worth `spent` into one output
+        /// worth `paid_out`, with a fee of `FEE`, after `edit`.
+        fn balance(
+            spent: Coin,
+            paid_out: Coin,
+            edit: impl FnOnce(&mut TransactionBody<'static>),
+        ) -> ValidationResult {
+            let input = ref_input(0x01, 0);
+            let spent_output = coin_output(spent);
+            let mut utxos: UTxOs = HashMap::new();
+            utxos.insert(
+                MultiEraInput::from_alonzo_compatible(&input),
+                MultiEraOutput::from_conway(&spent_output),
+            );
+
+            let mut body = empty_body();
+            body.inputs = Set::from(vec![input.clone()]);
+            body.outputs = vec![coin_output(paid_out)];
+            body.fee = FEE;
+            edit(&mut body);
+
+            check_value_balance(&body, &utxos, &preprod_deposits())
+        }
+
+        fn assert_balanced(result: ValidationResult, what: &str) {
+            if let Err(err) = result {
+                panic!("{what}: expected a balanced tx, got {err:?}");
+            }
+        }
+
+        fn assert_unbalanced(result: ValidationResult, what: &str) {
+            assert!(
+                matches!(result, Err(PostAlonzo(PreservationOfValue))),
+                "{what}: expected PreservationOfValue, got {result:?}",
+            );
+        }
+
+        fn key_credential() -> StakeCredential {
+            StakeCredential::AddrKeyhash(Hash::from([0x22; 28]))
+        }
+
+        fn certificates(certs: Vec<Certificate>) -> Option<NonEmptySet<Certificate>> {
+            Some(NonEmptySet::try_from(certs).expect("non-empty"))
+        }
+
+        fn anchor() -> Anchor {
+            Anchor {
+                url: String::from("https://example.com"),
+                content_hash: Hash::from([0x33; 32]),
+            }
+        }
+
+        fn pool_registration(operator: u8) -> Certificate {
+            Certificate::PoolRegistration {
+                operator: Hash::from([operator; 28]),
+                vrf_keyhash: Hash::from([0x44; 32]),
+                pledge: 0,
+                cost: 170 * ADA,
+                margin: pallas_primitives::conway::RationalNumber {
+                    numerator: 0,
+                    denominator: 1,
+                },
+                reward_account: Bytes::from(vec![0xe0; 29]),
+                pool_owners: Set::from(vec![]),
+                relays: vec![],
+                pool_metadata: None,
+            }
+        }
+
+        #[test]
+        fn a_tx_without_deposits_balances_as_before() {
+            assert_balanced(balance(10 * ADA, 10 * ADA - FEE, |_| {}), "plain");
+            assert_unbalanced(balance(10 * ADA, 10 * ADA, |_| {}), "fee left out");
+        }
+
+        #[test]
+        fn withdrawals_are_consumed() {
+            let withdraw = |body: &mut TransactionBody<'static>| {
+                let mut withdrawals = BTreeMap::new();
+                withdrawals.insert(Bytes::from(vec![0xe0; 29]), 3 * ADA);
+                withdrawals.insert(Bytes::from(vec![0xf0; 29]), 2 * ADA);
+                body.withdrawals = Some(withdrawals);
+            };
+
+            assert_balanced(balance(10 * ADA, 15 * ADA - FEE, withdraw), "both");
+            assert_unbalanced(balance(10 * ADA, 13 * ADA - FEE, withdraw), "only one");
+            assert_unbalanced(balance(10 * ADA, 10 * ADA - FEE, withdraw), "neither");
+        }
+
+        #[test]
+        fn stake_registrations_pay_the_key_deposit() {
+            let cred = key_credential;
+            let pool = Hash::from([0x55; 28]);
+            let registrations = [
+                Certificate::StakeRegistration(cred()),
+                Certificate::Reg(cred(), 2 * ADA),
+                Certificate::StakeRegDeleg(cred(), pool, 2 * ADA),
+                Certificate::VoteRegDeleg(cred(), DRep::Abstain, 2 * ADA),
+                Certificate::StakeVoteRegDeleg(cred(), pool, DRep::Abstain, 2 * ADA),
+            ];
+
+            for cert in registrations {
+                let what = format!("{cert:?}");
+                let register = |body: &mut TransactionBody<'static>| {
+                    body.certificates = certificates(vec![cert.clone()]);
+                };
+                assert_balanced(balance(10 * ADA, 8 * ADA - FEE, register), &what);
+                assert_unbalanced(balance(10 * ADA, 10 * ADA - FEE, register), &what);
+            }
+        }
+
+        /// The deposit comes from the protocol parameters, as in the ledger,
+        /// not from the amount the certificate states.
+        #[test]
+        fn a_registration_pays_the_deposit_of_the_parameters() {
+            let register = |body: &mut TransactionBody<'static>| {
+                body.certificates = certificates(vec![Certificate::Reg(key_credential(), 5 * ADA)]);
+            };
+
+            assert_balanced(balance(10 * ADA, 8 * ADA - FEE, register), "parameters");
+            assert_unbalanced(balance(10 * ADA, 5 * ADA - FEE, register), "certificate");
+        }
+
+        #[test]
+        fn stake_deregistrations_are_refunded() {
+            // A legacy deregistration states no amount: the key deposit is refunded.
+            let legacy = |body: &mut TransactionBody<'static>| {
+                body.certificates =
+                    certificates(vec![Certificate::StakeDeregistration(key_credential())]);
+            };
+            assert_balanced(balance(10 * ADA, 12 * ADA - FEE, legacy), "legacy");
+            assert_unbalanced(balance(10 * ADA, 10 * ADA - FEE, legacy), "legacy");
+
+            // A Conway deregistration states the deposit it refunds.
+            let conway = |body: &mut TransactionBody<'static>| {
+                body.certificates =
+                    certificates(vec![Certificate::UnReg(key_credential(), 3 * ADA)]);
+            };
+            assert_balanced(balance(10 * ADA, 13 * ADA - FEE, conway), "stated");
+            assert_unbalanced(balance(10 * ADA, 12 * ADA - FEE, conway), "stated");
+        }
+
+        #[test]
+        fn drep_registration_pays_the_drep_deposit_and_unregistration_refunds_it() {
+            let register = |body: &mut TransactionBody<'static>| {
+                body.certificates = certificates(vec![Certificate::RegDRepCert(
+                    key_credential(),
+                    500 * ADA,
+                    Some(anchor()),
+                )]);
+            };
+            assert_balanced(balance(600 * ADA, 100 * ADA - FEE, register), "register");
+            assert_unbalanced(balance(600 * ADA, 600 * ADA - FEE, register), "register");
+
+            let unregister = |body: &mut TransactionBody<'static>| {
+                body.certificates = certificates(vec![Certificate::UnRegDRepCert(
+                    key_credential(),
+                    400 * ADA,
+                )]);
+            };
+            assert_balanced(balance(10 * ADA, 410 * ADA - FEE, unregister), "unregister");
+            assert_unbalanced(balance(10 * ADA, 510 * ADA - FEE, unregister), "unregister");
+        }
+
+        #[test]
+        fn a_registration_and_deregistration_in_one_tx_cancel_out() {
+            let both = |body: &mut TransactionBody<'static>| {
+                body.certificates = certificates(vec![
+                    Certificate::Reg(key_credential(), 2 * ADA),
+                    Certificate::UnReg(key_credential(), 2 * ADA),
+                ]);
+            };
+            assert_balanced(balance(10 * ADA, 10 * ADA - FEE, both), "cancel out");
+        }
+
+        #[test]
+        fn certificates_without_deposits_move_no_value() {
+            let cred = key_credential;
+            let pool = Hash::from([0x55; 28]);
+            let certs = vec![
+                Certificate::StakeDelegation(cred(), pool),
+                Certificate::PoolRetirement(pool, 300),
+                Certificate::VoteDeleg(cred(), DRep::NoConfidence),
+                Certificate::StakeVoteDeleg(cred(), pool, DRep::Abstain),
+                Certificate::AuthCommitteeHot(cred(), cred()),
+                Certificate::ResignCommitteeCold(cred(), None),
+                Certificate::UpdateDRepCert(cred(), Some(anchor())),
+            ];
+            let delegate = |body: &mut TransactionBody<'static>| {
+                body.certificates = certificates(certs);
+            };
+            assert_balanced(balance(10 * ADA, 10 * ADA - FEE, delegate), "no deposits");
+        }
+
+        fn propose(deposits: &'static [Coin]) -> impl FnOnce(&mut TransactionBody<'static>) {
+            move |body: &mut TransactionBody<'static>| {
+                let proposals: Vec<ProposalProcedure> = deposits
+                    .iter()
+                    .map(|deposit| ProposalProcedure {
+                        deposit: *deposit,
+                        reward_account: Bytes::from(vec![0xe0; 29]),
+                        gov_action: GovAction::Information,
+                        anchor: anchor(),
+                    })
+                    .collect();
+                body.proposal_procedures =
+                    Some(NonEmptySet::try_from(proposals).expect("non-empty"));
+            }
+        }
+
+        #[test]
+        fn proposals_pay_the_governance_action_deposit() {
+            let one = propose(&[100_000 * ADA]);
+            assert_balanced(balance(100_010 * ADA, 10 * ADA - FEE, one), "deposit");
+            let one = propose(&[100_000 * ADA]);
+            assert_unbalanced(balance(100_010 * ADA, 100_010 * ADA - FEE, one), "none");
+
+            let two = propose(&[100_000 * ADA, 100_000 * ADA]);
+            assert_balanced(balance(200_010 * ADA, 10 * ADA - FEE, two), "two deposits");
+        }
+
+        /// The deposit comes from the protocol parameters, as in the ledger's
+        /// `conwayProposalsDeposits`, not from the amount the proposal states.
+        #[test]
+        fn a_proposal_pays_the_deposit_of_the_parameters() {
+            let understated = propose(&[ADA]);
+            assert_balanced(
+                balance(100_010 * ADA, 10 * ADA - FEE, understated),
+                "parameters",
+            );
+            let understated = propose(&[ADA]);
+            assert_unbalanced(
+                balance(100_010 * ADA, 100_009 * ADA - FEE, understated),
+                "stated amount",
+            );
+        }
+
+        #[test]
+        fn the_treasury_donation_is_produced() {
+            let donate = |body: &mut TransactionBody<'static>| {
+                body.donation = Some(PositiveCoin::try_from(ADA).expect("positive"));
+            };
+            assert_balanced(balance(10 * ADA, 9 * ADA - FEE, donate), "donated");
+            assert_unbalanced(balance(10 * ADA, 10 * ADA - FEE, donate), "kept");
+        }
+
+        /// Without ledger state, a pool registration may be a new pool, which
+        /// pays a deposit, or an update, which does not.
+        #[test]
+        fn a_pool_registration_may_pay_a_deposit_or_not() {
+            let one_pool = |body: &mut TransactionBody<'static>| {
+                body.certificates = certificates(vec![pool_registration(0x66)]);
+            };
+            assert_balanced(balance(600 * ADA, 600 * ADA - FEE, one_pool), "an update");
+            assert_balanced(balance(600 * ADA, 100 * ADA - FEE, one_pool), "a new pool");
+            assert_unbalanced(
+                balance(600 * ADA, 350 * ADA - FEE, one_pool),
+                "half a deposit",
+            );
+
+            // The same pool registered twice pays at most one deposit.
+            let same_pool_twice = |body: &mut TransactionBody<'static>| {
+                body.certificates =
+                    certificates(vec![pool_registration(0x66), pool_registration(0x66)]);
+            };
+            assert_balanced(balance(1100 * ADA, 600 * ADA - FEE, same_pool_twice), "one");
+            assert_unbalanced(balance(1100 * ADA, 100 * ADA - FEE, same_pool_twice), "two");
+
+            // Two pools pay none, one or two deposits.
+            let two_pools = |body: &mut TransactionBody<'static>| {
+                body.certificates =
+                    certificates(vec![pool_registration(0x66), pool_registration(0x77)]);
+            };
+            for deposits in 0..=2 {
+                let paid_out = 1600 * ADA - deposits * 500 * ADA - FEE;
+                assert_balanced(balance(1600 * ADA, paid_out, two_pools), "two pools");
+            }
+            assert_unbalanced(balance(1600 * ADA, 100 * ADA - FEE, two_pools), "three");
+        }
+
+        /// Preprod tx 7e6700df6212c98e4f5ec6f302dcc06f93f9641098eea2540c5b8cdadbf71a89
+        /// registers a Plutus V3 stake credential with `vote_reg_deleg_cert`, paying
+        /// the 2 ADA key deposit, and is on chain.
+        fn preprod_vote_reg_deleg_tx() -> Tx<'static> {
+            let bytes = hex::decode(include_str!("../../../test_data/conway10.tx"))
+                .expect("fixture is hex");
+            let bytes: &'static [u8] = Box::leak(bytes.into_boxed_slice());
+            let tx: Tx<'static> = minicbor::decode(bytes).expect("fixture decodes");
+            assert_eq!(
+                hex::encode(tx.transaction_body.original_hash()),
+                "7e6700df6212c98e4f5ec6f302dcc06f93f9641098eea2540c5b8cdadbf71a89",
+            );
+            tx
+        }
+
+        /// The UTxO the preprod tx spends, as on chain: output 1 of
+        /// ca50ae63a4e887487d73955b785a031838b5920282a0011993df5bc31d489a00,
+        /// a legacy output holding 5519.301754 ADA and 279717442222 USDCx.
+        const PREPROD_SPENT_OUTPUT: &str = "82583900330b9f31f077e9365092258dfcfed7c599f5eae7044a9e459bd7469b048d3354027a3de3f4398934018ff43952e04a76aa1cb170ca72d183821b0000000148f9dc7aa1581c31dde3db98ad05feb688d4dbb146b3b6054e1246cbcef98c79b0bf66a14555534443781b00000041207572ae";
+
+        #[test]
+        fn the_preprod_vote_reg_deleg_tx_balances_with_its_deposit() {
+            let tx = preprod_vote_reg_deleg_tx();
+            let spent_bytes = hex::decode(PREPROD_SPENT_OUTPUT).expect("output is hex");
+            let spent_output: TransactionOutput =
+                minicbor::decode(&spent_bytes).expect("output decodes");
+            let input = TransactionInput {
+                transaction_id: "ca50ae63a4e887487d73955b785a031838b5920282a0011993df5bc31d489a00"
+                    .parse()
+                    .expect("hash parses"),
+                index: 1,
+            };
+            assert_eq!(
+                tx.transaction_body
+                    .inputs
+                    .iter()
+                    .cloned()
+                    .collect::<Vec<_>>(),
+                vec![input.clone()]
+            );
+            let mut utxos: UTxOs = HashMap::new();
+            utxos.insert(
+                MultiEraInput::from_alonzo_compatible(&input),
+                MultiEraOutput::from_conway(&spent_output),
+            );
+
+            assert_balanced(
+                check_value_balance(&tx.transaction_body, &utxos, &preprod_deposits()),
+                "preprod tx",
+            );
+
+            let other_key_deposit = DepositParams {
+                key: 3 * ADA,
+                ..preprod_deposits()
+            };
+            assert_unbalanced(
+                check_value_balance(&tx.transaction_body, &utxos, &other_key_deposit),
+                "another key deposit",
+            );
+        }
+
+        #[test]
+        fn the_preprod_vote_reg_deleg_tx_needs_its_script() {
+            let tx = preprod_vote_reg_deleg_tx();
+            let v3_scripts: Vec<PolicyId> = tx
+                .transaction_witness_set
+                .plutus_v3_script
+                .iter()
+                .flat_map(|scripts| scripts.iter())
+                .map(compute_plutus_v3_script_hash)
+                .collect();
+            assert_eq!(v3_scripts.len(), 1, "the tx carries its script inline");
+
+            let utxos: UTxOs = HashMap::new();
+            let result = check_needed_scripts(
+                &tx.transaction_body,
+                &utxos,
+                &[],
+                &[],
+                &[],
+                &v3_scripts,
+                &[],
+            );
+            assert!(
+                result.is_ok(),
+                "expected the script to be needed, got {result:?}"
+            );
+        }
+    }
+
+    mod needed_scripts {
+        use super::*;
+        use pallas_primitives::StakeCredential;
+        use pallas_primitives::conway::{
+            Certificate, DRep, GovAction, GovActionId, ProposalProcedure, Vote, Voter,
+            VotingProcedure,
+        };
+        use std::collections::BTreeMap;
+
+        const SCRIPT: [u8; 28] = [0x99; 28];
+
+        fn script() -> ScriptHash {
+            Hash::from(SCRIPT)
+        }
+
+        /// Check a body whose only script witness is a native script with
+        /// hash `SCRIPT`, which no input or mint needs.
+        fn check_native(body: &TransactionBody) -> ValidationResult {
+            let utxos: UTxOs = HashMap::new();
+            check_needed_scripts(body, &utxos, &[script()], &[], &[], &[], &[])
+        }
+
+        fn assert_needed(result: ValidationResult, what: &str) {
+            assert!(
+                result.is_ok(),
+                "{what}: expected the script to be needed, got {result:?}"
+            );
+        }
+
+        fn assert_unneeded(result: ValidationResult, what: &str) {
+            assert!(
+                matches!(result, Err(PostAlonzo(UnneededNativeScript))),
+                "{what}: expected UnneededNativeScript, got {result:?}",
+            );
+        }
+
+        #[test]
+        fn a_script_nothing_needs_is_unneeded() {
+            assert_unneeded(check_native(&empty_body()), "no use");
+        }
+
+        #[test]
+        fn a_plutus_v3_script_nothing_needs_is_reported_as_v3() {
+            let utxos: UTxOs = HashMap::new();
+            let result =
+                check_needed_scripts(&empty_body(), &utxos, &[], &[], &[], &[script()], &[]);
+            assert!(
+                matches!(result, Err(PostAlonzo(UnneededPlutusV3Script))),
+                "expected UnneededPlutusV3Script, got {result:?}",
+            );
+        }
+
+        #[test]
+        fn a_withdrawal_from_a_script_account_needs_its_script() {
+            let withdraw_from = |header: u8| {
+                let mut account = vec![header];
+                account.extend_from_slice(&SCRIPT);
+                let mut body = empty_body();
+                body.withdrawals = Some(BTreeMap::from([(Bytes::from(account), 0)]));
+                body
+            };
+
+            assert_needed(check_native(&withdraw_from(0xf0)), "script account");
+            // The same hash as a key credential is not a script.
+            assert_unneeded(check_native(&withdraw_from(0xe0)), "key account");
+        }
+
+        #[test]
+        fn certificates_with_a_script_credential_need_its_script() {
+            let cred = || StakeCredential::ScriptHash(script());
+            let pool = Hash::from([0x55; 28]);
+            let witnessed = [
+                Certificate::Reg(cred(), 2_000_000),
+                Certificate::StakeDeregistration(cred()),
+                Certificate::UnReg(cred(), 2_000_000),
+                Certificate::StakeDelegation(cred(), pool),
+                Certificate::VoteDeleg(cred(), DRep::Abstain),
+                Certificate::StakeVoteDeleg(cred(), pool, DRep::Abstain),
+                Certificate::StakeRegDeleg(cred(), pool, 2_000_000),
+                Certificate::VoteRegDeleg(cred(), DRep::Abstain, 2_000_000),
+                Certificate::StakeVoteRegDeleg(cred(), pool, DRep::Abstain, 2_000_000),
+                Certificate::AuthCommitteeHot(cred(), StakeCredential::AddrKeyhash(pool)),
+                Certificate::ResignCommitteeCold(cred(), None),
+                Certificate::RegDRepCert(cred(), 500_000_000, None),
+                Certificate::UnRegDRepCert(cred(), 500_000_000),
+                Certificate::UpdateDRepCert(cred(), None),
+            ];
+
+            for cert in witnessed {
+                let what = format!("{cert:?}");
+                let mut body = empty_body();
+                body.certificates = Some(NonEmptySet::try_from(vec![cert]).expect("non-empty"));
+                assert_needed(check_native(&body), &what);
+            }
+
+            // A legacy registration needs no witness, so not its script.
+            let mut body = empty_body();
+            body.certificates = Some(
+                NonEmptySet::try_from(vec![Certificate::StakeRegistration(cred())])
+                    .expect("non-empty"),
+            );
+            assert_unneeded(check_native(&body), "StakeRegistration");
+        }
+
+        #[test]
+        fn a_script_voter_needs_its_script() {
+            let vote_as = |voter: Voter| {
+                let action = GovActionId {
+                    transaction_id: Hash::from([0x12; 32]),
+                    action_index: 0,
+                };
+                let procedure = VotingProcedure {
+                    vote: Vote::Yes,
+                    anchor: None,
+                };
+                let mut body = empty_body();
+                body.voting_procedures = Some(BTreeMap::from([(
+                    voter,
+                    BTreeMap::from([(action, procedure)]),
+                )]));
+                body
+            };
+
+            assert_needed(
+                check_native(&vote_as(Voter::ConstitutionalCommitteeScript(script()))),
+                "committee script",
+            );
+            assert_needed(
+                check_native(&vote_as(Voter::DRepScript(script()))),
+                "DRep script",
+            );
+            assert_unneeded(check_native(&vote_as(Voter::DRepKey(script()))), "DRep key");
+        }
+
+        #[test]
+        fn a_proposal_with_a_policy_needs_its_script() {
+            let propose = |gov_action: GovAction| {
+                let proposal = ProposalProcedure {
+                    deposit: 100_000_000_000,
+                    reward_account: Bytes::from(vec![0xe0; 29]),
+                    gov_action,
+                    anchor: pallas_primitives::conway::Anchor {
+                        url: String::from("https://example.com"),
+                        content_hash: Hash::from([0x33; 32]),
+                    },
+                };
+                let mut body = empty_body();
+                body.proposal_procedures =
+                    Some(NonEmptySet::try_from(vec![proposal]).expect("non-empty"));
+                body
+            };
+
+            assert_needed(
+                check_native(&propose(GovAction::TreasuryWithdrawals(
+                    BTreeMap::new(),
+                    Some(script()),
+                ))),
+                "treasury withdrawal policy",
+            );
+            assert_unneeded(
+                check_native(&propose(GovAction::TreasuryWithdrawals(
+                    BTreeMap::new(),
+                    None,
+                ))),
+                "no policy",
+            );
+        }
+    }
+
+    fn empty_body() -> TransactionBody<'static> {
+        TransactionBody {
+            inputs: Set::from(vec![]),
+            outputs: vec![],
+            fee: 0,
+            ttl: None,
+            certificates: None,
+            withdrawals: None,
+            auxiliary_data_hash: None,
+            validity_interval_start: None,
+            mint: None,
+            script_data_hash: None,
+            collateral: None,
+            required_signers: None,
+            network_id: None,
+            collateral_return: None,
+            total_collateral: None,
+            reference_inputs: None,
+            voting_procedures: None,
+            proposal_procedures: None,
+            treasury_value: None,
+            donation: None,
+        }
     }
 }
