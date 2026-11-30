@@ -80,3 +80,5 @@ while let Some(event) = manager.poll_next().await {
 
 - `emulation` — enables the `emulation` module, an in-memory test harness
   for exercising behaviors without real network IO.
+- `unstable`: writes a LeiosFetch endorser block in CBOR tag 24 and reads
+  one with or without the tag.
