@@ -77,7 +77,7 @@ Feature runs:
 
 ```sh
 cargo test -p pallas-network -p pallas-network2 --features blueprint
-cargo test -p pallas-primitives -p pallas-traverse -p pallas-utxorpc -p pallas-network -p pallas-hardano --features unstable
+cargo test -p pallas-primitives -p pallas-traverse -p pallas-utxorpc -p pallas-network -p pallas-hardano -p pallas-network2 --features unstable
 cargo test -p pallas-primitives --features unstable,blueprint
 cargo check --workspace --all-targets --no-default-features
 cargo check --workspace --all-targets --all-features
@@ -183,6 +183,10 @@ Where to start for common jobs:
   `TxValidationError::DijkstraTxValidationError` and the `localtxsubmission::dijkstra` module.
   Without it, a Dijkstra rejection fails to decode.
 - `pallas-hardano/unstable` renders those rejections in the submit-api JSON.
-- `pallas/unstable` turns on all five, and also the umbrella's `hardano` feature.
+- `pallas-network2/unstable` proposes node-to-node version 16, which the Leios mini-protocols need,
+  and adds `VersionData::peras_support`, so a `VersionData` struct literal needs that field. It
+  writes a LeiosFetch endorser block in tag 24 and reads one with or without the tag.
+- `pallas/unstable` turns on all six, and also the umbrella's `hardano` feature. It turns on
+  `pallas-network2/unstable` only with the `network2` feature.
 
 [`llms.txt`](llms.txt) is an index of the crate docs and examples.
