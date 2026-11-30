@@ -333,6 +333,8 @@ struct DepositParams {
     pool: Coin,
     /// Paid by each DRep registration.
     drep: Coin,
+    /// Paid by each governance action proposal.
+    gov_action: Coin,
 }
 
 impl DepositParams {
@@ -341,6 +343,7 @@ impl DepositParams {
             key: prot_pps.key_deposit,
             pool: prot_pps.pool_deposit,
             drep: prot_pps.drep_deposit,
+            gov_action: prot_pps.governance_action_deposit,
         }
     }
 }
@@ -366,7 +369,9 @@ fn add_coins(a: Coin, b: Coin) -> Result<Coin, ValidationError> {
 /// fee (`getConsumedConwayValue` and `getProducedConwayValue`).
 ///
 /// Deposits come from the protocol parameters, as in the ledger, which
-/// refuses a certificate whose stated deposit differs from them. A refund is
+/// refuses a certificate or proposal whose stated deposit differs from them:
+/// each proposal pays the governance action deposit, whatever amount it
+/// states (`conwayProposalsDeposits`). A refund is
 /// the amount recorded when the credential registered, which phase-1 has no
 /// ledger state to look up. It is taken from the certificate when the
 /// certificate states it, since the ledger refuses one that states another
@@ -412,8 +417,8 @@ fn balance_adjustments(
             | UpdateDRepCert(..) => {}
         }
     }
-    for proposal in tx_body.proposal_procedures.iter().flat_map(|ps| ps.iter()) {
-        produced = add_coins(produced, proposal.deposit)?;
+    for _proposal in tx_body.proposal_procedures.iter().flat_map(|ps| ps.iter()) {
+        produced = add_coins(produced, deposits.gov_action)?;
     }
     if let Some(donation) = &tx_body.donation {
         produced = add_coins(produced, u64::from(donation))?;
@@ -2082,6 +2087,7 @@ mod tests {
                 key: 2 * ADA,
                 pool: 500 * ADA,
                 drep: 500 * ADA,
+                gov_action: 100_000 * ADA,
             }
         }
 
@@ -2288,20 +2294,47 @@ mod tests {
             assert_balanced(balance(10 * ADA, 10 * ADA - FEE, delegate), "no deposits");
         }
 
-        #[test]
-        fn proposals_pay_their_deposit() {
-            let propose = |body: &mut TransactionBody<'static>| {
-                let proposal = ProposalProcedure {
-                    deposit: 100_000 * ADA,
-                    reward_account: Bytes::from(vec![0xe0; 29]),
-                    gov_action: GovAction::Information,
-                    anchor: anchor(),
-                };
+        fn propose(deposits: &'static [Coin]) -> impl FnOnce(&mut TransactionBody<'static>) {
+            move |body: &mut TransactionBody<'static>| {
+                let proposals: Vec<ProposalProcedure> = deposits
+                    .iter()
+                    .map(|deposit| ProposalProcedure {
+                        deposit: *deposit,
+                        reward_account: Bytes::from(vec![0xe0; 29]),
+                        gov_action: GovAction::Information,
+                        anchor: anchor(),
+                    })
+                    .collect();
                 body.proposal_procedures =
-                    Some(NonEmptySet::try_from(vec![proposal]).expect("non-empty"));
-            };
-            assert_balanced(balance(100_010 * ADA, 10 * ADA - FEE, propose), "deposit");
-            assert_unbalanced(balance(100_010 * ADA, 100_010 * ADA - FEE, propose), "none");
+                    Some(NonEmptySet::try_from(proposals).expect("non-empty"));
+            }
+        }
+
+        #[test]
+        fn proposals_pay_the_governance_action_deposit() {
+            let one = propose(&[100_000 * ADA]);
+            assert_balanced(balance(100_010 * ADA, 10 * ADA - FEE, one), "deposit");
+            let one = propose(&[100_000 * ADA]);
+            assert_unbalanced(balance(100_010 * ADA, 100_010 * ADA - FEE, one), "none");
+
+            let two = propose(&[100_000 * ADA, 100_000 * ADA]);
+            assert_balanced(balance(200_010 * ADA, 10 * ADA - FEE, two), "two deposits");
+        }
+
+        /// The deposit comes from the protocol parameters, as in the ledger's
+        /// `conwayProposalsDeposits`, not from the amount the proposal states.
+        #[test]
+        fn a_proposal_pays_the_deposit_of_the_parameters() {
+            let understated = propose(&[ADA]);
+            assert_balanced(
+                balance(100_010 * ADA, 10 * ADA - FEE, understated),
+                "parameters",
+            );
+            let understated = propose(&[ADA]);
+            assert_unbalanced(
+                balance(100_010 * ADA, 100_009 * ADA - FEE, understated),
+                "stated amount",
+            );
         }
 
         #[test]
