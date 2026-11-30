@@ -21,6 +21,77 @@ use crate::{
 #[cfg(feature = "unstable")]
 use crate::probe;
 
+/// The keys a transaction body may hold in each era, as the ledger's body
+/// decoders define them. Conway drops the update proposal, key 6.
+const SHELLEY_TX_BODY_KEYS: &[u64] = &[0, 1, 2, 3, 4, 5, 6, 7];
+const ALLEGRA_TX_BODY_KEYS: &[u64] = &[0, 1, 2, 3, 4, 5, 6, 7, 8];
+const MARY_TX_BODY_KEYS: &[u64] = &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9];
+const ALONZO_TX_BODY_KEYS: &[u64] = &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 11, 13, 14, 15];
+const BABBAGE_TX_BODY_KEYS: &[u64] = &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 11, 13, 14, 15, 16, 17, 18];
+const CONWAY_TX_BODY_KEYS: &[u64] = &[
+    0, 1, 2, 3, 4, 5, 7, 8, 9, 11, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22,
+];
+/// The keys of `dijkstra::TransactionBody`.
+#[cfg(feature = "unstable")]
+const DIJKSTRA_TX_BODY_KEYS: &[u64] = &[
+    0, 1, 2, 3, 4, 5, 7, 8, 9, 11, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27,
+];
+/// The keys of `dijkstra::SubTransactionBody`.
+#[cfg(feature = "unstable")]
+const DIJKSTRA_SUB_TX_BODY_KEYS: &[u64] = &[
+    0, 1, 3, 4, 5, 7, 8, 9, 11, 14, 15, 18, 19, 20, 21, 22, 24, 25, 26,
+];
+
+/// The keys a transaction body of `era` may hold. Byron bodies are not maps
+/// and have none.
+fn tx_body_keys(era: Era) -> &'static [u64] {
+    match era {
+        Era::Byron => &[],
+        Era::Shelley => SHELLEY_TX_BODY_KEYS,
+        Era::Allegra => ALLEGRA_TX_BODY_KEYS,
+        Era::Mary => MARY_TX_BODY_KEYS,
+        Era::Alonzo => ALONZO_TX_BODY_KEYS,
+        Era::Babbage => BABBAGE_TX_BODY_KEYS,
+        Era::Conway => CONWAY_TX_BODY_KEYS,
+        #[cfg(feature = "unstable")]
+        Era::Dijkstra => DIJKSTRA_TX_BODY_KEYS,
+    }
+}
+
+/// Refuse a transaction body map, given as its CBOR, that holds a key outside
+/// `allowed`, or a key twice, as the ledger's `SparseKeyed` decoding does.
+fn check_body_keys(body: &[u8], allowed: &[u64]) -> Result<(), minicbor::decode::Error> {
+    use minicbor::{data::Type, decode::Error as DecodeError};
+
+    let mut d = minicbor::Decoder::new(body);
+    let mut remaining = d.map()?;
+    let mut seen: Vec<u64> = Vec::new();
+
+    loop {
+        match remaining {
+            Some(0) => return Ok(()),
+            Some(n) => remaining = Some(n - 1),
+            None if d.datatype()? == Type::Break => return Ok(()),
+            None => {}
+        }
+
+        let position = d.position();
+        let key = d.u64()?;
+        if !allowed.contains(&key) {
+            return Err(
+                DecodeError::message(format!("unknown transaction body key {key}")).at(position),
+            );
+        }
+        if seen.contains(&key) {
+            return Err(
+                DecodeError::message(format!("repeated transaction body key {key}")).at(position),
+            );
+        }
+        seen.push(key);
+        d.skip()?;
+    }
+}
+
 impl<'b> MultiEraTx<'b> {
     pub fn from_byron(tx: &'b byron::TxPayload<'b>) -> Self {
         Self::Byron(Box::new(Cow::Borrowed(tx)))
@@ -144,6 +215,85 @@ impl<'b> MultiEraTx<'b> {
             Ok(MultiEraTx::Byron(Box::new(Cow::Owned(tx))))
         } else {
             Err(Error::unknown_cbor(cbor))
+        }
+    }
+
+    /// Decode like [`Self::decode_for_era`], and also refuse a transaction
+    /// body that holds a key its era does not define, or a key twice, as the
+    /// ledger's body decoder does.
+    ///
+    /// [`Self::decode_for_era`] skips an unknown body key and keeps the last
+    /// value of a repeated one, so it accepts bodies the node refuses. A Byron
+    /// transaction has no body map, and decodes as with
+    /// [`Self::decode_for_era`].
+    pub fn decode_for_era_strict(
+        era: Era,
+        cbor: &'b [u8],
+    ) -> Result<Self, minicbor::decode::Error> {
+        let tx = Self::decode_for_era(era, cbor)?;
+        tx.check_body_keys()?;
+        Ok(tx)
+    }
+
+    /// Decode like [`Self::decode`], and also refuse a transaction body that
+    /// holds a key its era does not define, or a key twice, as the ledger's
+    /// body decoder does.
+    ///
+    /// The eras are tried in the same order as [`Self::decode`], each with its
+    /// own keys, so a Babbage transaction whose body holds a key that Conway
+    /// dropped decodes as Babbage. As with [`Self::decode`], a Shelley,
+    /// Allegra, Mary or Alonzo transaction decodes as Alonzo, and is checked
+    /// against the Alonzo keys; [`Self::decode_for_era_strict`] checks the
+    /// keys of the era it is given.
+    pub fn decode_strict(cbor: &'b [u8]) -> Result<Self, Error> {
+        #[cfg(feature = "unstable")]
+        match probe::tx_shape(cbor) {
+            probe::TxShape::DijkstraBlock => {
+                return Self::decode_for_era_strict(Era::Dijkstra, cbor)
+                    .map_err(Error::invalid_cbor);
+            }
+            probe::TxShape::DijkstraMempool
+            | probe::TxShape::ValidityThird
+            | probe::TxShape::Other => (),
+        }
+
+        for era in [Era::Conway, Era::Babbage, Era::Alonzo, Era::Byron] {
+            if let Ok(tx) = Self::decode_for_era_strict(era, cbor) {
+                return Ok(tx);
+            }
+        }
+
+        // No era takes it. Name the offending key if an era takes it once the
+        // keys go unchecked.
+        match Self::decode(cbor)?.check_body_keys() {
+            Err(err) => Err(Error::invalid_cbor(err)),
+            Ok(()) => Err(Error::unknown_cbor(cbor)),
+        }
+    }
+
+    /// Refuse a body that holds a key its era does not define, or a key
+    /// twice. Reads the body's original bytes, which a decoded transaction
+    /// keeps.
+    fn check_body_keys(&self) -> Result<(), minicbor::decode::Error> {
+        match self {
+            MultiEraTx::Byron(_) => Ok(()),
+            MultiEraTx::AlonzoCompatible(x, era) => {
+                check_body_keys(x.transaction_body.raw_cbor(), tx_body_keys(*era))
+            }
+            MultiEraTx::Babbage(x) => {
+                check_body_keys(x.transaction_body.raw_cbor(), tx_body_keys(Era::Babbage))
+            }
+            MultiEraTx::Conway(x) => {
+                check_body_keys(x.transaction_body.raw_cbor(), tx_body_keys(Era::Conway))
+            }
+            #[cfg(feature = "unstable")]
+            MultiEraTx::Dijkstra(x) => {
+                check_body_keys(x.transaction_body.raw_cbor(), tx_body_keys(Era::Dijkstra))
+            }
+            #[cfg(feature = "unstable")]
+            MultiEraTx::DijkstraSub(x, _) => {
+                check_body_keys(x.sub_transaction_body.raw_cbor(), DIJKSTRA_SUB_TX_BODY_KEYS)
+            }
         }
     }
 
