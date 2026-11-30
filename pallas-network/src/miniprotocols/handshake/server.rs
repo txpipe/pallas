@@ -162,6 +162,11 @@ where
     /// identical version data, so nodes that propose different peer sharing
     /// or query flags are refused. Use [`Server::handshake_negotiated`],
     /// which negotiates the version data instead.
+    ///
+    /// It does not answer query-mode proposals with a `QueryReply`: it has no
+    /// [`NegotiateVersionData`] bound to ask the version data whether it is a
+    /// query, so it accepts or refuses them like any other proposal.
+    /// [`Server::handshake_negotiated`] answers them.
     #[deprecated(
         since = "1.5.0",
         note = "requires identical version data, so nodes that propose different \

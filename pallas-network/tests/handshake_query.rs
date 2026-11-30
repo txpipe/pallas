@@ -82,6 +82,59 @@ async fn peer_server_refuses_a_query_for_another_network() {
     );
 }
 
+/// Both ends of a low-level query handshake finish in `State::Done`.
+#[tokio::test]
+async fn a_query_handshake_leaves_both_agents_done() {
+    use pallas_network::multiplexer::{Bearer, Plexer};
+
+    let listener = TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let addr = listener.local_addr().unwrap();
+    let ours = handshake::n2n::VersionTable::v7_and_above(MAINNET_MAGIC);
+    let supported = ours.values.clone();
+    // The server keeps the connection open until the client has read the reply.
+    let (read_tx, read_rx) = tokio::sync::oneshot::channel::<()>();
+
+    let server = tokio::spawn(async move {
+        let (bearer, _) = Bearer::accept_tcp(&listener).await.unwrap();
+        let mut plexer = Plexer::new(bearer);
+        let mut server_hs = handshake::N2NServer::new(plexer.subscribe_server(0));
+        let plexer = plexer.spawn();
+
+        let accepted = server_hs.handshake_negotiated(ours).await.unwrap();
+        let state_after = format!("{:?}", server_hs.state());
+        let _ = read_rx.await;
+        plexer.abort().await;
+        (accepted, server_hs.is_done(), state_after)
+    });
+
+    let bearer = Bearer::connect_tcp(addr).await.unwrap();
+    let mut plexer = Plexer::new(bearer);
+    let mut client_hs = handshake::N2NClient::new(plexer.subscribe_client(0));
+    let plexer = plexer.spawn();
+
+    let query = handshake::n2n::VersionTable::v7_and_above_with_query(MAINNET_MAGIC, true);
+    let confirmation = tokio::time::timeout(QUERY_TIMEOUT, client_hs.handshake(query))
+        .await
+        .expect("query timed out")
+        .unwrap();
+    read_tx.send(()).unwrap();
+    let (accepted, server_done, server_state) = tokio::time::timeout(QUERY_TIMEOUT, server)
+        .await
+        .expect("server timed out")
+        .unwrap();
+    plexer.abort().await;
+
+    match confirmation {
+        handshake::Confirmation::QueryReply(table) => assert_eq!(table.values, supported),
+        other => panic!("expected a query reply, got {other:?}"),
+    }
+    assert!(client_hs.is_done(), "client in {:?}", client_hs.state());
+    assert_eq!(accepted, None);
+    assert!(server_done, "server in {server_state}");
+}
+
 #[cfg(unix)]
 mod unix {
     use super::*;
