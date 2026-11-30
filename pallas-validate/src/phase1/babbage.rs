@@ -143,7 +143,7 @@ fn check_fee(
     prot_pps: &BabbageProtParams,
 ) -> ValidationResult {
     check_min_fee(tx_body, size, prot_pps)?;
-    if presence_of_plutus_scripts(mtx) {
+    if needs_phase_2_checks(mtx) {
         check_collaterals(tx_body, utxos, prot_pps)?
     }
     Ok(())
@@ -160,6 +160,21 @@ fn check_min_fee(
         return Err(PostAlonzo(FeeBelowMin));
     }
     Ok(())
+}
+
+/// Whether the collateral and execution-unit checks apply: the tx carries
+/// Plutus scripts in its witness set, or has redeemers.
+///
+/// The ledger checks collateral whenever a tx has redeemers
+/// (`babbageFeesOK`), which also covers a tx whose Plutus scripts all come
+/// from reference inputs, and so are not in its witness set.
+fn needs_phase_2_checks(mtx: &Tx) -> bool {
+    let has_redeemers = mtx
+        .transaction_witness_set
+        .redeemer
+        .as_ref()
+        .is_some_and(|redeemers| !redeemers.is_empty());
+    presence_of_plutus_scripts(mtx) || has_redeemers
 }
 
 fn presence_of_plutus_scripts(mtx: &Tx) -> bool {
@@ -415,7 +430,7 @@ fn check_tx_size(size: &u32, prot_pps: &BabbageProtParams) -> ValidationResult {
 
 fn check_tx_ex_units(mtx: &Tx, prot_pps: &BabbageProtParams) -> ValidationResult {
     let tx_wits: &WitnessSet = &mtx.transaction_witness_set;
-    if presence_of_plutus_scripts(mtx) {
+    if needs_phase_2_checks(mtx) {
         match &tx_wits.redeemer {
             Some(redeemers_vec) => {
                 let mut steps: u64 = 0;

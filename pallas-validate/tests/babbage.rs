@@ -875,6 +875,191 @@ mod babbage_tests {
     }
 
     #[test]
+    // Same as no_collateral_inputs, except that the Plutus scripts are also
+    // removed from the witness set, as if they came from reference inputs: the
+    // redeemers alone require collateral.
+    fn no_collateral_inputs_with_only_reference_plutus_scripts() {
+        let cbor_bytes: Vec<u8> = cbor_to_bytes(include_str!("../../test_data/babbage4.tx"));
+        let mut mtx: Tx = babbage_minted_tx_from_cbor(&cbor_bytes);
+        let tx_outs_info: &[BabbageTxOutInfo] = &[
+            (
+                String::from(
+                    "11a55f409501bf65805bb0dc76f6f9ae90b61e19ed870bc0025681360881728e7ed4cf324e1323135e7e6d931f01e30792d9cdf17129cb806d",
+                ),
+                Value::Coin(25000000),
+                Some(DatumOption::Hash(
+                    hex::decode("3E8C4B1D396BB8132E5097F5A2F012D97900CBC496A3745DB4226CEA4CB66465")
+                        .unwrap()
+                        .as_slice()
+                        .into(),
+                )),
+                None,
+            ),
+            (
+                String::from(
+                    "01f1e126304308006938d2e8571842ff87302fff95a037b3fd838451b8b3c9396d0680d912487139cb7fc85aa279ea70e8cdacee4c6cae40fd",
+                ),
+                Value::Multiasset(
+                    1795660,
+                    [(
+                        "787f0c946b98153500edc0a753e65457250544da8486b17c85708135"
+                            .parse()
+                            .unwrap(),
+                        [(
+                            Bytes::from(
+                                hex::decode("506572666563744c6567656e64617279446572705365616c")
+                                    .unwrap(),
+                            ),
+                            1,
+                        )]
+                        .into(),
+                    )]
+                    .into(),
+                ),
+                None,
+                None,
+            ),
+        ];
+        let mut utxos: UTxOs = mk_utxo_for_babbage_tx(&mtx.transaction_body, tx_outs_info);
+        let collateral_info: &[BabbageCollateralInfo] = &[(
+            String::from(
+                "01f1e126304308006938d2e8571842ff87302fff95a037b3fd838451b8b3c9396d0680d912487139cb7fc85aa279ea70e8cdacee4c6cae40fd",
+            ),
+            Value::Coin(5000000),
+            None,
+            None,
+        )];
+        add_collateral_babbage(&mtx.transaction_body, &mut utxos, collateral_info);
+        let mut tx_body: TransactionBody = (*mtx.transaction_body).clone();
+        tx_body.collateral = None;
+        let mut tx_buf: Vec<u8> = Vec::new();
+        let _ = encode(tx_body, &mut tx_buf);
+        mtx.transaction_body =
+            Decode::decode(&mut Decoder::new(tx_buf.as_slice()), &mut ()).unwrap();
+        // Drop the witness-set Plutus scripts, as if they came from reference
+        // inputs: the redeemers alone require collateral.
+        let mut tx_wits: WitnessSet = mtx.transaction_witness_set.unwrap().clone();
+        tx_wits.plutus_v1_script = None;
+        tx_wits.plutus_v2_script = None;
+        let mut tx_buf: Vec<u8> = Vec::new();
+        let _ = encode(tx_wits, &mut tx_buf);
+        mtx.transaction_witness_set =
+            Decode::decode(&mut Decoder::new(tx_buf.as_slice()), &mut ()).unwrap();
+        let metx: MultiEraTx = MultiEraTx::from_babbage(&mtx);
+        let acnt = AccountState {
+            treasury: 261_254_564_000_000,
+            reserves: 0,
+        };
+
+        let env: Environment = Environment {
+            prot_params: MultiEraProtocolParameters::Babbage(mk_mainnet_params_epoch_365()),
+            prot_magic: 764824073,
+            block_slot: 72316896,
+            network_id: 1,
+            acnt: Some(acnt),
+        };
+        let mut cert_state: CertState = CertState::default();
+        match validate_txs(&[metx], &env, &utxos, &mut cert_state) {
+            Ok(()) => panic!("No collateral inputs for reference Plutus scripts"),
+            Err(err) => match err {
+                PostAlonzo(PostAlonzoError::CollateralMissing) => (),
+                _ => panic!("Unexpected error ({err:?})"),
+            },
+        }
+    }
+
+    #[test]
+    // Same as successful_mainnet_tx_with_plutus_v1_script, except that the
+    // Plutus scripts are removed from the witness set, as if they came from
+    // reference inputs, and the redeemers exceed the execution-unit limit.
+    fn tx_ex_units_exceeded_with_only_reference_plutus_scripts() {
+        let cbor_bytes: Vec<u8> = cbor_to_bytes(include_str!("../../test_data/babbage4.tx"));
+        let mut mtx: Tx = babbage_minted_tx_from_cbor(&cbor_bytes);
+        let tx_outs_info: &[BabbageTxOutInfo] = &[
+            (
+                String::from(
+                    "11a55f409501bf65805bb0dc76f6f9ae90b61e19ed870bc0025681360881728e7ed4cf324e1323135e7e6d931f01e30792d9cdf17129cb806d",
+                ),
+                Value::Coin(25000000),
+                Some(DatumOption::Hash(
+                    hex::decode("3E8C4B1D396BB8132E5097F5A2F012D97900CBC496A3745DB4226CEA4CB66465")
+                        .unwrap()
+                        .as_slice()
+                        .into(),
+                )),
+                None,
+            ),
+            (
+                String::from(
+                    "01f1e126304308006938d2e8571842ff87302fff95a037b3fd838451b8b3c9396d0680d912487139cb7fc85aa279ea70e8cdacee4c6cae40fd",
+                ),
+                Value::Multiasset(
+                    1795660,
+                    [(
+                        "787f0c946b98153500edc0a753e65457250544da8486b17c85708135"
+                            .parse()
+                            .unwrap(),
+                        [(
+                            Bytes::from(
+                                hex::decode("506572666563744c6567656e64617279446572705365616c")
+                                    .unwrap(),
+                            ),
+                            1,
+                        )]
+                        .into(),
+                    )]
+                    .into(),
+                ),
+                None,
+                None,
+            ),
+        ];
+        let mut utxos: UTxOs = mk_utxo_for_babbage_tx(&mtx.transaction_body, tx_outs_info);
+        let collateral_info: &[BabbageCollateralInfo] = &[(
+            String::from(
+                "01f1e126304308006938d2e8571842ff87302fff95a037b3fd838451b8b3c9396d0680d912487139cb7fc85aa279ea70e8cdacee4c6cae40fd",
+            ),
+            Value::Coin(5000000),
+            None,
+            None,
+        )];
+        add_collateral_babbage(&mtx.transaction_body, &mut utxos, collateral_info);
+        // Drop the witness-set Plutus scripts, as if they came from reference
+        // inputs, and raise the redeemers' execution units past the limit.
+        let mut tx_wits: WitnessSet = mtx.transaction_witness_set.unwrap().clone();
+        tx_wits.plutus_v1_script = None;
+        tx_wits.plutus_v2_script = None;
+        for redeemer in tx_wits.redeemer.iter_mut().flatten() {
+            redeemer.ex_units.mem = u64::MAX / 4;
+        }
+        let mut tx_buf: Vec<u8> = Vec::new();
+        let _ = encode(tx_wits, &mut tx_buf);
+        mtx.transaction_witness_set =
+            Decode::decode(&mut Decoder::new(tx_buf.as_slice()), &mut ()).unwrap();
+        let metx: MultiEraTx = MultiEraTx::from_babbage(&mtx);
+        let acnt = AccountState {
+            treasury: 261_254_564_000_000,
+            reserves: 0,
+        };
+
+        let env: Environment = Environment {
+            prot_params: MultiEraProtocolParameters::Babbage(mk_mainnet_params_epoch_365()),
+            prot_magic: 764824073,
+            block_slot: 72316896,
+            network_id: 1,
+            acnt: Some(acnt),
+        };
+        let mut cert_state: CertState = CertState::default();
+        match validate_txs(&[metx], &env, &utxos, &mut cert_state) {
+            Ok(()) => panic!("Execution units exceeded"),
+            Err(err) => match err {
+                PostAlonzo(PostAlonzoError::TxExUnitsExceeded) => (),
+                _ => panic!("Unexpected error ({err:?})"),
+            },
+        }
+    }
+
+    #[test]
     // Same as successful_mainnet_tx_with_plutus_v1_script, except that validation
     // is called on an environment which does not allow enough collateral inputs
     // for the transaction to be valid.
