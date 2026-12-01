@@ -1983,6 +1983,60 @@ mod tests {
         );
     }
 
+    // A witness from another key does not satisfy a script that requires
+    // `signer()`'s, whether the script comes in the witness set or by
+    // reference input.
+    #[test]
+    fn native_script_denies_a_witness_from_another_key() {
+        let native_bytes = native_script_cbor();
+        let native: KeepRaw<NativeScript> = minicbor::decode(&native_bytes).unwrap();
+        let script_hash = compute_native_script_hash(&native);
+
+        let locked_out_bytes = output_cbor(script_address(&script_hash), None);
+        let locked_out: TransactionOutput = minicbor::decode(&locked_out_bytes).unwrap();
+        let ref_out_bytes =
+            output_cbor(key_address(), Some(ScriptRef::NativeScript(native.clone())));
+        let ref_out: TransactionOutput = minicbor::decode(&ref_out_bytes).unwrap();
+
+        let (locked_input, ref_input) = (tx_input(0xAA), tx_input(0xBB));
+        let utxos: UTxOs = HashMap::from([
+            (
+                MultiEraInput::from_alonzo_compatible(&locked_input),
+                MultiEraOutput::from_babbage(&locked_out),
+            ),
+            (
+                MultiEraInput::from_alonzo_compatible(&ref_input),
+                MultiEraOutput::from_babbage(&ref_out),
+            ),
+        ]);
+        fn signed_by_other(mut wits: WitnessSet<'_>) -> WitnessSet<'_> {
+            wits.vkeywitness = Some(vec![VKeyWitness {
+                vkey: Bytes::from(vec![0x66; 32]),
+                signature: Bytes::from(vec![0x00; 64]),
+            }]);
+            wits
+        }
+
+        let in_witness_set = check_script_witnesses(
+            &body(vec![locked_input.clone()], vec![], None),
+            &signed_by_other(witnesses(Some(vec![native]), None)),
+            &utxos,
+        );
+        assert!(
+            matches!(in_witness_set, Err(PostAlonzo(ScriptDenial))),
+            "another key, witness set: {in_witness_set:?}",
+        );
+        let by_reference = check_script_witnesses(
+            &body(vec![locked_input.clone()], vec![ref_input.clone()], None),
+            &signed_by_other(witnesses(None, None)),
+            &utxos,
+        );
+        assert!(
+            matches!(by_reference, Err(PostAlonzo(ScriptDenial))),
+            "another key, reference input: {by_reference:?}",
+        );
+    }
+
     // Time locks in a needed native script are checked against the validity
     // interval: `InvalidHereafter(100)` holds only when the tx's ttl is at or
     // before slot 100.
