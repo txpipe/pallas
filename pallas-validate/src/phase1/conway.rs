@@ -20,8 +20,9 @@ use pallas_primitives::{
     AddrKeyhash, Coin, Hash, PlutusData, PlutusScript, PolicyId, PoolKeyhash, PositiveCoin,
     TransactionInput, babbage,
     conway::{
-        DatumOption, Language, LanguageViews, Mint, Redeemers, RedeemersKey, RequiredSigners,
-        ScriptRef, TransactionBody, TransactionOutput, Tx, VKeyWitness, Value, WitnessSet,
+        Certificate, DatumOption, GovAction, Language, LanguageViews, Mint, ProposalProcedure,
+        Redeemers, RedeemersKey, RequiredSigners, ScriptRef, TransactionBody, TransactionOutput,
+        Tx, VKeyWitness, Value, Voter, WitnessSet,
     },
 };
 use pallas_traverse::{MultiEraInput, MultiEraOutput, OriginalHash};
@@ -950,9 +951,6 @@ fn check_needed_scripts(
 /// A reward account that does not parse is skipped: `check_redeemers` reports
 /// it.
 fn get_other_needed_script_hashes(tx_body: &TransactionBody) -> Vec<ScriptHash> {
-    use pallas_primitives::StakeCredential;
-    use pallas_primitives::conway::{Certificate::*, GovAction, Voter};
-
     let mut res: Vec<ScriptHash> = Vec::new();
 
     for account in tx_body.withdrawals.iter().flat_map(|ws| ws.keys()) {
@@ -962,42 +960,82 @@ fn get_other_needed_script_hashes(tx_body: &TransactionBody) -> Vec<ScriptHash> 
             res.push(*addr.payload().as_hash());
         }
     }
-    for cert in tx_body.certificates.iter().flat_map(|certs| certs.iter()) {
-        let credential = match cert {
-            Reg(cred, _)
-            | StakeDeregistration(cred)
-            | UnReg(cred, _)
-            | StakeDelegation(cred, _)
-            | VoteDeleg(cred, _)
-            | StakeVoteDeleg(cred, _, _)
-            | StakeRegDeleg(cred, _, _)
-            | VoteRegDeleg(cred, _, _)
-            | StakeVoteRegDeleg(cred, _, _, _)
-            | AuthCommitteeHot(cred, _)
-            | ResignCommitteeCold(cred, _)
-            | RegDRepCert(cred, _, _)
-            | UnRegDRepCert(cred, _)
-            | UpdateDRepCert(cred, _) => cred,
-            StakeRegistration(_) | PoolRegistration { .. } | PoolRetirement(..) => continue,
-        };
-        if let StakeCredential::ScriptHash(hash) = credential {
-            res.push(*hash);
-        }
-    }
-    for voter in tx_body.voting_procedures.iter().flat_map(|vs| vs.keys()) {
-        match voter {
-            Voter::ConstitutionalCommitteeScript(hash) | Voter::DRepScript(hash) => res.push(*hash),
-            Voter::ConstitutionalCommitteeKey(_) | Voter::DRepKey(_) | Voter::StakePoolKey(_) => {}
-        }
-    }
-    for proposal in tx_body.proposal_procedures.iter().flat_map(|ps| ps.iter()) {
-        match &proposal.gov_action {
-            GovAction::ParameterChange(_, _, Some(policy))
-            | GovAction::TreasuryWithdrawals(_, Some(policy)) => res.push(*policy),
-            _ => {}
-        }
-    }
+    res.extend(
+        certificates(tx_body)
+            .iter()
+            .filter_map(certificate_script_hash),
+    );
+    res.extend(
+        tx_body
+            .voting_procedures
+            .iter()
+            .flat_map(|vs| vs.keys())
+            .filter_map(voter_script_hash),
+    );
+    res.extend(proposals(tx_body).iter().filter_map(proposal_policy_hash));
     res
+}
+
+fn certificates<'a>(tx_body: &'a TransactionBody) -> &'a [Certificate] {
+    tx_body.certificates.as_ref().map_or(&[], |certs| certs)
+}
+
+fn proposals<'a>(tx_body: &'a TransactionBody) -> &'a [ProposalProcedure] {
+    tx_body
+        .proposal_procedures
+        .as_ref()
+        .map_or(&[], |proposals| proposals)
+}
+
+/// The script a certificate needs a witness from, as in the ledger's
+/// `getScriptWitnessConwayTxCert`: its credential, when that is a script.
+///
+/// A `StakeRegistration` needs no witness, and the pool certificates have a
+/// key credential.
+fn certificate_script_hash(cert: &Certificate) -> Option<ScriptHash> {
+    use Certificate::*;
+    use pallas_primitives::StakeCredential;
+
+    let credential = match cert {
+        Reg(cred, _)
+        | StakeDeregistration(cred)
+        | UnReg(cred, _)
+        | StakeDelegation(cred, _)
+        | VoteDeleg(cred, _)
+        | StakeVoteDeleg(cred, _, _)
+        | StakeRegDeleg(cred, _, _)
+        | VoteRegDeleg(cred, _, _)
+        | StakeVoteRegDeleg(cred, _, _, _)
+        | AuthCommitteeHot(cred, _)
+        | ResignCommitteeCold(cred, _)
+        | RegDRepCert(cred, _, _)
+        | UnRegDRepCert(cred, _)
+        | UpdateDRepCert(cred, _) => cred,
+        StakeRegistration(_) | PoolRegistration { .. } | PoolRetirement(..) => return None,
+    };
+    match credential {
+        StakeCredential::ScriptHash(hash) => Some(*hash),
+        StakeCredential::AddrKeyhash(_) => None,
+    }
+}
+
+/// The script a voter needs a witness from: a script committee member's or a
+/// script DRep's. A pool votes with a key.
+fn voter_script_hash(voter: &Voter) -> Option<ScriptHash> {
+    match voter {
+        Voter::ConstitutionalCommitteeScript(hash) | Voter::DRepScript(hash) => Some(*hash),
+        Voter::ConstitutionalCommitteeKey(_) | Voter::DRepKey(_) | Voter::StakePoolKey(_) => None,
+    }
+}
+
+/// The policy script a proposal needs a witness from: that of a parameter
+/// change or a treasury withdrawal, when it has one.
+fn proposal_policy_hash(proposal: &ProposalProcedure) -> Option<ScriptHash> {
+    match &proposal.gov_action {
+        GovAction::ParameterChange(_, _, Some(policy))
+        | GovAction::TreasuryWithdrawals(_, Some(policy)) => Some(*policy),
+        _ => None,
+    }
 }
 
 /// The reference-script hashes a tx supplies, in reference-input order.
@@ -1544,7 +1582,59 @@ fn mk_plutus_script_redeemer_pointers(
             }
         }
     }
+    // Certificates and proposals are ordered sets in the ledger, so an item's
+    // index is its position in the tx. Voters are the keys of a map, so a
+    // voter's index is its position in the ledger's `Voter` order. `Voter`
+    // derives that order (committee before DRep before pool, script before
+    // key, then by hash), and `VotingProcedures`, a `BTreeMap`, iterates in it.
+    let certificates = first_occurrence_indexes(certificates(tx_body))
+        .zip(certificates(tx_body).iter().map(certificate_script_hash))
+        .map(|entry| (pallas_primitives::conway::RedeemerTag::Cert, entry));
+    let voters = tx_body
+        .voting_procedures
+        .iter()
+        .flat_map(|vs| vs.keys())
+        .map(voter_script_hash)
+        .enumerate()
+        .map(|entry| (pallas_primitives::conway::RedeemerTag::Vote, entry));
+    let proposals = first_occurrence_indexes(proposals(tx_body))
+        .zip(proposals(tx_body).iter().map(proposal_policy_hash))
+        .map(|entry| (pallas_primitives::conway::RedeemerTag::Propose, entry));
+    for (tag, (index, script_hash)) in certificates.chain(voters).chain(proposals) {
+        if let Some(script_hash) = script_hash
+            && is_phase_2_script(
+                &script_hash,
+                plutus_v1_scripts,
+                plutus_v2_scripts,
+                plutus_v3_scripts,
+                reference_scripts,
+            )
+        {
+            let key = RedeemersKey {
+                tag,
+                index: index as u32,
+            };
+            if !res.contains(&key) {
+                res.push(key);
+            }
+        }
+    }
     Ok(res)
+}
+
+/// The redeemer index of each item, in item order.
+///
+/// The ledger finds an item's index with `indexOf`, which returns the position
+/// of the first equal item. It refuses a tx whose certificates or proposals
+/// repeat, so this only matters for such a tx, where a repeated item shares
+/// the index of its first occurrence.
+fn first_occurrence_indexes<T: PartialEq>(items: &[T]) -> impl Iterator<Item = usize> + '_ {
+    items.iter().enumerate().map(|(position, item)| {
+        items
+            .iter()
+            .position(|earlier| earlier == item)
+            .unwrap_or(position)
+    })
 }
 
 // Lexicographical sorting for PolicyID's.
@@ -2400,31 +2490,66 @@ mod tests {
         /// a legacy output holding 5519.301754 ADA and 279717442222 USDCx.
         const PREPROD_SPENT_OUTPUT: &str = "82583900330b9f31f077e9365092258dfcfed7c599f5eae7044a9e459bd7469b048d3354027a3de3f4398934018ff43952e04a76aa1cb170ca72d183821b0000000148f9dc7aa1581c31dde3db98ad05feb688d4dbb146b3b6054e1246cbcef98c79b0bf66a14555534443781b00000041207572ae";
 
+        /// The UTxO the preprod tx gives as collateral, as on chain: output 6
+        /// of 5e9a3f5f17dac33d2869222790d24a7129e6fc1cf195c1267028ab0db1db2850, a
+        /// legacy output holding 5 ADA at the same key address.
+        const PREPROD_COLLATERAL_OUTPUT: &str = "82583900330b9f31f077e9365092258dfcfed7c599f5eae7044a9e459bd7469b048d3354027a3de3f4398934018ff43952e04a76aa1cb170ca72d1831a004c4b40";
+
+        /// An on-chain output, as `hex`, at `tx_id#index`.
+        fn preprod_utxo(
+            tx_id: &str,
+            index: u64,
+            hex_output: &str,
+        ) -> (MultiEraInput<'static>, MultiEraOutput<'static>) {
+            let bytes = hex::decode(hex_output).expect("output is hex");
+            let bytes: &'static [u8] = Box::leak(bytes.into_boxed_slice());
+            let output: &'static TransactionOutput =
+                Box::leak(Box::new(minicbor::decode(bytes).expect("output decodes")));
+            let input: &'static TransactionInput = Box::leak(Box::new(TransactionInput {
+                transaction_id: tx_id.parse().expect("hash parses"),
+                index,
+            }));
+            (
+                MultiEraInput::from_alonzo_compatible(input),
+                MultiEraOutput::from_conway(output),
+            )
+        }
+
+        /// The preprod tx's UTxO set: the output it spends and its collateral.
+        fn preprod_utxos(tx: &Tx) -> UTxOs<'static> {
+            const SPENT_TX: &str =
+                "ca50ae63a4e887487d73955b785a031838b5920282a0011993df5bc31d489a00";
+            const COLLATERAL_TX: &str =
+                "5e9a3f5f17dac33d2869222790d24a7129e6fc1cf195c1267028ab0db1db2850";
+            let ids = |inputs: &[TransactionInput]| {
+                inputs
+                    .iter()
+                    .map(|input| (input.transaction_id.to_string(), input.index))
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(
+                ids(&tx.transaction_body.inputs),
+                vec![(SPENT_TX.to_string(), 1)]
+            );
+            assert_eq!(
+                ids(tx
+                    .transaction_body
+                    .collateral
+                    .as_deref()
+                    .expect("collateral")),
+                vec![(COLLATERAL_TX.to_string(), 6)]
+            );
+
+            HashMap::from([
+                preprod_utxo(SPENT_TX, 1, PREPROD_SPENT_OUTPUT),
+                preprod_utxo(COLLATERAL_TX, 6, PREPROD_COLLATERAL_OUTPUT),
+            ])
+        }
+
         #[test]
         fn the_preprod_vote_reg_deleg_tx_balances_with_its_deposit() {
             let tx = preprod_vote_reg_deleg_tx();
-            let spent_bytes = hex::decode(PREPROD_SPENT_OUTPUT).expect("output is hex");
-            let spent_output: TransactionOutput =
-                minicbor::decode(&spent_bytes).expect("output decodes");
-            let input = TransactionInput {
-                transaction_id: "ca50ae63a4e887487d73955b785a031838b5920282a0011993df5bc31d489a00"
-                    .parse()
-                    .expect("hash parses"),
-                index: 1,
-            };
-            assert_eq!(
-                tx.transaction_body
-                    .inputs
-                    .iter()
-                    .cloned()
-                    .collect::<Vec<_>>(),
-                vec![input.clone()]
-            );
-            let mut utxos: UTxOs = HashMap::new();
-            utxos.insert(
-                MultiEraInput::from_alonzo_compatible(&input),
-                MultiEraOutput::from_conway(&spent_output),
-            );
+            let utxos = preprod_utxos(&tx);
 
             assert_balanced(
                 check_value_balance(&tx.transaction_body, &utxos, &preprod_deposits()),
@@ -2466,6 +2591,20 @@ mod tests {
             assert!(
                 result.is_ok(),
                 "expected the script to be needed, got {result:?}"
+            );
+        }
+
+        /// The tx's one redeemer is a `Cert` redeemer for its certificate, and
+        /// its whole witness set checks out.
+        #[test]
+        fn the_preprod_vote_reg_deleg_tx_has_the_redeemer_its_certificate_needs() {
+            let tx = preprod_vote_reg_deleg_tx();
+            let utxos = preprod_utxos(&tx);
+
+            let result = check_witness_set(&tx, &utxos);
+            assert!(
+                result.is_ok(),
+                "expected a valid witness set, got {result:?}"
             );
         }
     }
@@ -2636,6 +2775,251 @@ mod tests {
                 ))),
                 "no policy",
             );
+        }
+    }
+
+    mod redeemer_pointers {
+        use super::*;
+        use pallas_primitives::StakeCredential;
+        use pallas_primitives::conway::{
+            Anchor, DRep, GovActionId, RedeemerTag, Vote, VotingProcedure,
+        };
+        use std::collections::BTreeMap;
+
+        /// A Plutus V3 script the tx carries.
+        fn plutus() -> ScriptHash {
+            Hash::from([0x99; 28])
+        }
+
+        /// A native script, or any hash that is not a Plutus script's.
+        fn native() -> ScriptHash {
+            Hash::from([0x11; 28])
+        }
+
+        fn key_hash(byte: u8) -> Hash<28> {
+            Hash::from([byte; 28])
+        }
+
+        fn key(tag: RedeemerTag, index: u32) -> RedeemersKey {
+            RedeemersKey { tag, index }
+        }
+
+        /// The redeemer pointers of `body` when `plutus()` is a V3 witness
+        /// script.
+        fn pointers(body: &TransactionBody) -> Vec<RedeemersKey> {
+            let utxos: UTxOs = HashMap::new();
+            mk_plutus_script_redeemer_pointers(&[], &[], &[plutus()], &[], body, &utxos)
+                .expect("pointers")
+        }
+
+        fn with_certificates(certs: Vec<Certificate>) -> TransactionBody<'static> {
+            let mut body = empty_body();
+            body.certificates = Some(NonEmptySet::try_from(certs).expect("non-empty"));
+            body
+        }
+
+        fn with_voters(voters: Vec<Voter>) -> TransactionBody<'static> {
+            let action = GovActionId {
+                transaction_id: Hash::from([0x12; 32]),
+                action_index: 0,
+            };
+            let procedure = VotingProcedure {
+                vote: Vote::Yes,
+                anchor: None,
+            };
+            let mut body = empty_body();
+            body.voting_procedures = Some(
+                voters
+                    .into_iter()
+                    .map(|voter| (voter, BTreeMap::from([(action.clone(), procedure.clone())])))
+                    .collect(),
+            );
+            body
+        }
+
+        fn proposal(gov_action: GovAction) -> ProposalProcedure {
+            ProposalProcedure {
+                deposit: 100_000_000_000,
+                reward_account: Bytes::from(vec![0xe0; 29]),
+                gov_action,
+                anchor: Anchor {
+                    url: String::from("https://example.com"),
+                    content_hash: Hash::from([0x33; 32]),
+                },
+            }
+        }
+
+        fn with_proposals(proposals: Vec<ProposalProcedure>) -> TransactionBody<'static> {
+            let mut body = empty_body();
+            body.proposal_procedures = Some(NonEmptySet::try_from(proposals).expect("non-empty"));
+            body
+        }
+
+        #[test]
+        fn a_certificate_with_a_plutus_credential_gets_a_pointer_at_its_position() {
+            let pool = key_hash(0x55);
+            let body = with_certificates(vec![
+                Certificate::StakeRegistration(StakeCredential::AddrKeyhash(key_hash(1))),
+                Certificate::StakeDelegation(StakeCredential::ScriptHash(plutus()), pool),
+                Certificate::VoteDeleg(StakeCredential::ScriptHash(native()), DRep::Abstain),
+                Certificate::UnReg(StakeCredential::ScriptHash(plutus()), 2_000_000),
+            ]);
+
+            assert_eq!(
+                pointers(&body),
+                vec![key(RedeemerTag::Cert, 1), key(RedeemerTag::Cert, 3)]
+            );
+        }
+
+        #[test]
+        fn every_witnessed_certificate_kind_gets_a_pointer() {
+            let cred = || StakeCredential::ScriptHash(plutus());
+            let pool = key_hash(0x55);
+            let certs = vec![
+                Certificate::Reg(cred(), 2_000_000),
+                Certificate::StakeDeregistration(cred()),
+                Certificate::UnReg(cred(), 2_000_000),
+                Certificate::StakeDelegation(cred(), pool),
+                Certificate::VoteDeleg(cred(), DRep::Abstain),
+                Certificate::StakeVoteDeleg(cred(), pool, DRep::Abstain),
+                Certificate::StakeRegDeleg(cred(), pool, 2_000_000),
+                Certificate::VoteRegDeleg(cred(), DRep::Abstain, 2_000_000),
+                Certificate::StakeVoteRegDeleg(cred(), pool, DRep::Abstain, 2_000_000),
+                Certificate::AuthCommitteeHot(cred(), StakeCredential::AddrKeyhash(pool)),
+                Certificate::ResignCommitteeCold(cred(), None),
+                Certificate::RegDRepCert(cred(), 500_000_000, None),
+                Certificate::UnRegDRepCert(cred(), 500_000_000),
+                Certificate::UpdateDRepCert(cred(), None),
+            ];
+            let expected: Vec<RedeemersKey> = (0..certs.len() as u32)
+                .map(|index| key(RedeemerTag::Cert, index))
+                .collect();
+
+            assert_eq!(pointers(&with_certificates(certs)), expected);
+        }
+
+        #[test]
+        fn a_legacy_registration_gets_no_pointer() {
+            let body = with_certificates(vec![Certificate::StakeRegistration(
+                StakeCredential::ScriptHash(plutus()),
+            )]);
+
+            assert_eq!(pointers(&body), vec![]);
+        }
+
+        #[test]
+        fn a_plutus_reference_script_gets_a_certificate_pointer() {
+            let body = with_certificates(vec![Certificate::Reg(
+                StakeCredential::ScriptHash(plutus()),
+                2_000_000,
+            )]);
+            let utxos: UTxOs = HashMap::new();
+            let by_reference =
+                mk_plutus_script_redeemer_pointers(&[], &[], &[], &[plutus()], &body, &utxos)
+                    .expect("pointers");
+
+            assert_eq!(by_reference, vec![key(RedeemerTag::Cert, 0)]);
+        }
+
+        #[test]
+        fn a_repeated_certificate_points_at_its_first_occurrence() {
+            let deleg =
+                Certificate::VoteDeleg(StakeCredential::ScriptHash(plutus()), DRep::Abstain);
+            let body = with_certificates(vec![
+                deleg.clone(),
+                Certificate::StakeRegistration(StakeCredential::AddrKeyhash(key_hash(1))),
+                deleg,
+            ]);
+
+            assert_eq!(pointers(&body), vec![key(RedeemerTag::Cert, 0)]);
+        }
+
+        /// The ledger orders voters committee, DRep, pool, and within each a
+        /// script before a key, then by hash. The tx lists them in another
+        /// order here.
+        #[test]
+        fn vote_pointers_follow_the_ledger_voter_order() {
+            let body = with_voters(vec![
+                Voter::StakePoolKey(key_hash(1)),
+                Voter::DRepScript(plutus()),
+                Voter::DRepKey(key_hash(2)),
+                Voter::ConstitutionalCommitteeKey(key_hash(3)),
+                Voter::ConstitutionalCommitteeScript(plutus()),
+            ]);
+
+            // 0: committee script, 1: committee key, 2: DRep script,
+            // 3: DRep key, 4: pool.
+            assert_eq!(
+                pointers(&body),
+                vec![key(RedeemerTag::Vote, 0), key(RedeemerTag::Vote, 2)]
+            );
+        }
+
+        #[test]
+        fn script_voters_of_one_kind_are_ordered_by_hash() {
+            // native() sorts before plutus(), so the Plutus DRep is second.
+            let body = with_voters(vec![
+                Voter::DRepScript(plutus()),
+                Voter::DRepScript(native()),
+            ]);
+
+            assert_eq!(pointers(&body), vec![key(RedeemerTag::Vote, 1)]);
+        }
+
+        #[test]
+        fn a_proposal_with_a_plutus_policy_gets_a_pointer_at_its_position() {
+            let body = with_proposals(vec![
+                proposal(GovAction::Information),
+                proposal(GovAction::TreasuryWithdrawals(
+                    BTreeMap::new(),
+                    Some(plutus()),
+                )),
+                proposal(GovAction::TreasuryWithdrawals(
+                    BTreeMap::new(),
+                    Some(native()),
+                )),
+                proposal(GovAction::TreasuryWithdrawals(BTreeMap::new(), None)),
+            ]);
+
+            assert_eq!(pointers(&body), vec![key(RedeemerTag::Propose, 1)]);
+        }
+
+        #[test]
+        fn certificate_vote_and_proposal_redeemers_must_match_their_pointers() {
+            let mut body = with_certificates(vec![Certificate::Reg(
+                StakeCredential::ScriptHash(plutus()),
+                2_000_000,
+            )]);
+            body.voting_procedures =
+                with_voters(vec![Voter::DRepScript(plutus())]).voting_procedures;
+            body.proposal_procedures = with_proposals(vec![proposal(
+                GovAction::TreasuryWithdrawals(BTreeMap::new(), Some(plutus())),
+            )])
+            .proposal_procedures;
+            let needed = pointers(&body);
+            let all = [
+                key(RedeemerTag::Cert, 0),
+                key(RedeemerTag::Vote, 0),
+                key(RedeemerTag::Propose, 0),
+            ];
+
+            assert!(redeemer_key_coincide(&all, &needed).is_ok());
+            for missing in &all {
+                let given: Vec<RedeemersKey> =
+                    all.iter().filter(|k| *k != missing).cloned().collect();
+                assert!(
+                    matches!(
+                        redeemer_key_coincide(&given, &needed),
+                        Err(PostAlonzo(RedeemerMissing))
+                    ),
+                    "without {missing:?}",
+                );
+            }
+            let extra = [all.as_slice(), &[key(RedeemerTag::Vote, 1)]].concat();
+            assert!(matches!(
+                redeemer_key_coincide(&extra, &needed),
+                Err(PostAlonzo(UnneededRedeemer))
+            ));
         }
     }
 
