@@ -116,9 +116,8 @@ fn block_of(name: &str) -> Block<'static> {
     block
 }
 
-fn header_of(name: &str) -> Header {
-    let block = block_of(name);
-    minicbor::decode(block.header.raw_cbor()).unwrap()
+fn header_of(name: &str) -> Header<'static> {
+    block_of(name).header.unwrap()
 }
 
 #[test]
@@ -166,9 +165,10 @@ fn endorser_block_isomorphic_decoding_encoding() {
     }
 }
 
-/// `Block::header` is a `KeepRaw` and re-emits the bytes it was decoded from,
-/// so the block round trip cannot catch a wrong header. This re-encodes the
-/// header through its own type, which is what exercises the field count.
+/// `Block::header` and `Header::header_body` are both `KeepRaw` and replay the
+/// bytes they were decoded from, so the block round trip cannot catch a wrong
+/// header body. This re-encodes both `Header` and `HeaderBody` through their
+/// own types, which is what exercises the field count.
 #[test]
 fn header_isomorphic_decoding_encoding() {
     for (name, block_str) in TEST_BLOCKS.iter() {
@@ -176,12 +176,21 @@ fn header_isomorphic_decoding_encoding() {
         let (_, block): BlockWrapper = minicbor::decode(&bytes).unwrap();
 
         let raw = block.header.raw_cbor();
-        let reencoded = minicbor::to_vec(block.header.clone().unwrap()).unwrap();
+        let header = block.header.clone().unwrap();
+        let reencoded = minicbor::to_vec(&header).unwrap();
 
         assert_eq!(
             hex::encode(raw),
             hex::encode(&reencoded),
             "{name}: header re-encoded through its own type did not match the wire bytes"
+        );
+
+        let raw_body = header.header_body.raw_cbor();
+        let reencoded_body = minicbor::to_vec(header.header_body.clone().unwrap()).unwrap();
+        assert_eq!(
+            hex::encode(raw_body),
+            hex::encode(&reencoded_body),
+            "{name}: header body re-encoded through its own type did not match the wire bytes"
         );
     }
 }
@@ -1156,71 +1165,80 @@ fn n_of_k_threshold_is_signed_at_the_extremes() {
     }
 }
 
-/// The header hash each fixture was cut against, from `test_data/dijkstra-fixtures.md`.
+/// The canonical `cardano-ledger #6287` header hash for each fixture
+/// (`blake2b-256(header_body_cbor || body_signature)`), from
+/// `test_data/dijkstra-fixtures.md`.
 const HEADER_HASHES: &[(&str, &str)] = &[
     (
         "dijkstra1",
-        "d0c2a26a0192baf397b75cd38137987d82036c269089362842888279f3e19daf",
+        "37308d7ebcb88d4fb6c0c5fe9c9d7ad7870319f79f64e0a04b629f02ec959df2",
     ),
     (
         "dijkstra2",
-        "adb23531ebb61891912e6a4bdabcbaaa053223d2de342eedbaa9b6af4fb526f3",
+        "bceeae7d469f3678d0e0997f6cb6e78530109caf0b21745bdeec6c4609e87268",
     ),
     (
         "dijkstra3",
-        "294b3df1e6758e6f17f2b5a09ed469c6ec37c2db4d274264c8ee5edabe31229a",
+        "d154da6d3008275c946cbea331b1bb2fa69e2dc063e3f7b86eac4cb036529abf",
     ),
     (
         "dijkstra4",
-        "f8926da4333a3ce5fdb7b60a00d80eb23da0823c6962f06abfdee149b59dae41",
+        "11819ab66d7c1e054286b160444624ddc168afb80940170f6be9e97b8a806934",
     ),
     (
         "dijkstra5",
-        "7b7c9f48ac331106e9f9ef03856090bc6275f09fca5bb4c789068d04c54b079a",
+        "b73326334cd12909d19904c756023770874ba4e0417b5b4da86e335b31fda731",
     ),
     (
         "dijkstra6",
-        "dec1d7087ff0191191fd3bac1559ae1b9c40b93ad33ec9cfba1f2e4722019a23",
+        "78ede577888c5e5145d045823eaf2fa3200c197ca6dc49559e4b940bc8a6a427",
     ),
     (
         "dijkstra7",
-        "920a4883bf663cd3640af8ee87292edd391ff9b99debef2ba556f2f8e9d5761d",
+        "4b03c95d663b2f38e78fecd5966fd3cca5fa0ed8488b7532bcd47cf21fe0dece",
     ),
     (
         "dijkstra8",
-        "33a48eee693522320891dd4d1da8ee33c288c854eb25337802dbc4c912571d07",
+        "f9e1094503aaa3ee81a6e00cae20dc0cdcffc7b44d6bd8397f954cb12c372b76",
     ),
     (
         "dijkstra9",
-        "112495349409ccaa7a57e810aa59b014337612438a3e07cd5ce1bb3126dfbbea",
+        "773393417719d15bedc012f0fedaa21ce30229130b5b1b3bad7d4491d49013f3",
     ),
     (
         "dijkstra10",
-        "917c72dcd2d2222df5cc82fcebea55c4f9135e5f1491afd66d79d48d52e42f60",
+        "9749174723765511ac364c299b605e8d54e255ce9154357e2400320cc4fef9aa",
     ),
     (
         "dijkstra11",
-        "e45c1dc810ddfb36ffb9647eaf08861b4611fb4e872a227c00337dddf2680b8c",
+        "784df0c0b6aa563f74cffbfe0b27edffdd23d3a2af8a3248647fbb17aacc4dd1",
     ),
     (
         "dijkstra12",
-        "3e0e56a9af0cb26e0641747ca835874135d02d35a29820a5e4de6beb37c17914",
+        "daa836e0b0c1084fb13a8b32f07d1e677d2077b366af2ee2596f712bbddbfb82",
     ),
     (
         "dijkstra13",
-        "cf522686b27e452b3e261904058c7e323f3723e2f5c629e5a7542579b59474b4",
+        "7eae870dc24879737a5e9ded90534c5278791d5bdc8139fc3957b11a7aa14b0a",
     ),
     (
         "dijkstra14",
-        "9b481f4b4fa46de9a1bde085570b5fc9d90f161f99bde7f63bfe4ed20dbc37bf",
+        "a5b926f19a14ba6d86b032d3ced7d98e481e8931f2c69defd781ad0e0ea0092e",
     ),
     (
         "dijkstra15",
-        "0db84efa0259153a240cecacd0f9e52f942d40f96b132ebd0d5b3526e19b3a7b",
+        "e9c253d75735dbfdaeaf604b3e62a09d5cbf66fcae654c8de6f66a633328e159",
     ),
 ];
 
-/// The hash is over the header CBOR span, so it also pins where the body begins.
+fn hash_dijkstra_header(header: &Header<'_>) -> pallas_crypto::hash::Hash<32> {
+    let mut hasher = pallas_crypto::hash::Hasher::<256>::new();
+    hasher.input(header.header_body.raw_cbor());
+    hasher.input(&header.body_signature);
+    hasher.finalize()
+}
+
+/// The hash covers the original header body bytes plus the raw 448-byte KES signature.
 #[test]
 fn every_fixture_hashes_to_its_recorded_header_hash() {
     assert_eq!(
@@ -1231,22 +1249,24 @@ fn every_fixture_hashes_to_its_recorded_header_hash() {
 
     for (name, expected) in HEADER_HASHES.iter() {
         let block = block_of(name);
-        let hashed = pallas_crypto::hash::Hasher::<256>::hash(block.header.raw_cbor());
+        let hashed = hash_dijkstra_header(&block.header);
         assert_eq!(
             hex::encode(hashed),
             *expected,
-            "{name}: the header does not hash to the value it was cut against"
+            "{name}: the header does not hash to the #6287 digest"
         );
     }
 
     let first = block_of("dijkstra1");
-    let mut damaged = first.header.raw_cbor().to_vec();
-    let last = damaged.len() - 1;
-    damaged[last] ^= 0x01;
+    let mut damaged_sig = first.header.clone().unwrap();
+    let last = damaged_sig.body_signature.len() - 1;
+    let mut sig_bytes: Vec<u8> = damaged_sig.body_signature.into();
+    sig_bytes[last] ^= 0x01;
+    damaged_sig.body_signature = sig_bytes.into();
     assert_ne!(
-        hex::encode(pallas_crypto::hash::Hasher::<256>::hash(&damaged)),
+        hex::encode(hash_dijkstra_header(&damaged_sig)),
         HEADER_HASHES[0].1,
-        "one flipped bit must change the header hash"
+        "one flipped bit in the signature must change the header hash"
     );
 }
 
@@ -1791,4 +1811,127 @@ fn an_account_balance_interval_is_two_elements_or_none() {
             "the {name} array was refused for some other reason: {err}"
         );
     }
+}
+
+#[test]
+fn header_enforces_448_byte_kes_signature() {
+    let valid = header_of("dijkstra1");
+    let body_cbor = valid.header_body.raw_cbor();
+
+    for bad_len in [0usize, 64, 447, 449] {
+        let mut buf = Vec::new();
+        let mut enc = minicbor::Encoder::new(&mut buf);
+        enc.array(2).unwrap();
+        enc.writer_mut().extend_from_slice(body_cbor);
+        enc.bytes(&vec![0u8; bad_len]).unwrap();
+
+        let err = minicbor::decode::<Header>(&buf)
+            .expect_err(&format!("signature of length {bad_len} must be rejected"));
+        assert!(
+            err.to_string().contains("kes_signature"),
+            "unexpected error for length {bad_len}: {err}"
+        );
+    }
+
+    // An indefinite-length byte string totaling 448 bytes must also be rejected,
+    // matching cardano-ledger's decodeFixedSized (definite decodeBytes only).
+    let mut indef_sig = Vec::new();
+    let mut enc = minicbor::Encoder::new(&mut indef_sig);
+    enc.array(2).unwrap();
+    enc.writer_mut().extend_from_slice(body_cbor);
+    enc.begin_bytes().unwrap();
+    enc.bytes(&valid.body_signature[..224]).unwrap();
+    enc.bytes(&valid.body_signature[224..]).unwrap();
+    enc.end().unwrap();
+    assert!(
+        minicbor::decode::<Header>(&indef_sig).is_err(),
+        "indefinite-length kes_signature must be rejected"
+    );
+}
+
+#[test]
+fn header_preserves_indefinite_body_and_accepts_indefinite_outer_array() {
+    let valid = header_of("dijkstra1");
+    let canonical_body = valid.header_body.raw_cbor();
+    assert_eq!(
+        canonical_body[0], 0x8c,
+        "canonical 12-field header_body starts with 0x8c"
+    );
+
+    // Indefinite outer array [header_body, body_signature] (0x9f .. 0xff).
+    let mut indef_outer = Vec::new();
+    let mut enc = minicbor::Encoder::new(&mut indef_outer);
+    enc.begin_array().unwrap();
+    enc.writer_mut().extend_from_slice(canonical_body);
+    enc.bytes(&valid.body_signature).unwrap();
+    enc.end().unwrap();
+
+    let decoded_outer: Header =
+        minicbor::decode(&indef_outer).expect("indefinite-length outer header array must decode");
+    assert_eq!(decoded_outer.header_body.raw_cbor(), canonical_body);
+    assert_eq!(decoded_outer.body_signature, valid.body_signature);
+    assert_eq!(
+        hash_dijkstra_header(&decoded_outer),
+        hash_dijkstra_header(&valid)
+    );
+
+    // Indefinite header_body (0x9f <12 fields> 0xff): KeepRaw must preserve 0x9f..0xff.
+    let mut indef_body = Vec::with_capacity(canonical_body.len() + 1);
+    indef_body.push(0x9f);
+    indef_body.extend_from_slice(&canonical_body[1..]);
+    indef_body.push(0xff);
+
+    let mut header_with_indef_body = Vec::new();
+    let mut enc = minicbor::Encoder::new(&mut header_with_indef_body);
+    enc.array(2).unwrap();
+    enc.writer_mut().extend_from_slice(&indef_body);
+    enc.bytes(&valid.body_signature).unwrap();
+
+    let decoded_body: Header = minicbor::decode(&header_with_indef_body)
+        .expect("header with indefinite-length body must decode");
+    assert_eq!(decoded_body.header_body.raw_cbor(), indef_body.as_slice());
+    assert_eq!(decoded_body.header_body.raw_cbor().first(), Some(&0x9f));
+    assert_eq!(decoded_body.header_body.raw_cbor().last(), Some(&0xff));
+    assert_eq!(*decoded_body.header_body, *valid.header_body);
+    assert_eq!(
+        minicbor::to_vec(&decoded_body).unwrap(),
+        header_with_indef_body,
+        "re-encoding preserves indefinite header_body wire bytes"
+    );
+
+    // Wrong outer array arities (definite and indefinite) must be rejected.
+    let mut one_elem = Vec::new();
+    minicbor::Encoder::new(&mut one_elem).array(1).unwrap();
+    one_elem.extend_from_slice(canonical_body);
+    assert!(minicbor::decode::<Header>(&one_elem).is_err());
+
+    let mut three_elem = Vec::new();
+    {
+        let mut enc = minicbor::Encoder::new(&mut three_elem);
+        enc.array(3).unwrap();
+        enc.writer_mut().extend_from_slice(canonical_body);
+        enc.bytes(&valid.body_signature).unwrap();
+        enc.u8(0).unwrap();
+    }
+    assert!(minicbor::decode::<Header>(&three_elem).is_err());
+
+    let mut indef_three = Vec::new();
+    {
+        let mut enc = minicbor::Encoder::new(&mut indef_three);
+        enc.begin_array().unwrap();
+        enc.writer_mut().extend_from_slice(canonical_body);
+        enc.bytes(&valid.body_signature).unwrap();
+        enc.u8(0).unwrap();
+        enc.end().unwrap();
+    }
+    assert!(minicbor::decode::<Header>(&indef_three).is_err());
+
+    let mut indef_one = Vec::new();
+    {
+        let mut enc = minicbor::Encoder::new(&mut indef_one);
+        enc.begin_array().unwrap();
+        enc.writer_mut().extend_from_slice(canonical_body);
+        enc.end().unwrap();
+    }
+    assert!(minicbor::decode::<Header>(&indef_one).is_err());
 }
