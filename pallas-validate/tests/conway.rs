@@ -34,7 +34,7 @@ mod conway_tests {
     use pallas_crypto::key::ed25519::SecretKey;
     use pallas_primitives::{
         PositiveCoin,
-        conway::{PostAlonzoTransactionOutput, VKeyWitness, WitnessSet},
+        conway::{LegacyTransactionOutput, PostAlonzoTransactionOutput, VKeyWitness, WitnessSet},
     };
     use pallas_traverse::{MultiEraInput, MultiEraOutput, OriginalHash};
 
@@ -616,6 +616,148 @@ mod conway_tests {
 
         assert!(conway_values_are_equal(&coin, &empty_multiasset));
         assert!(conway_values_are_equal(&empty_multiasset, &coin));
+    }
+
+    // A legacy (pre-Babbage format) output to `address` holding `coin` lovelace
+    // and a zero quantity of one asset. Its value decodes, as a legacy output's
+    // value allows zero quantities, but the ledger rejects it from protocol
+    // version 9 on.
+    fn legacy_output_with_zero_quantity_asset(
+        address: &str,
+        coin: u64,
+    ) -> TransactionOutput<'static> {
+        let policy: pallas_primitives::PolicyId =
+            "b001076b34a87e7d48ec46703a6f50f93289582ad9bdbeff7f1e3295"
+                .parse()
+                .unwrap();
+        let assets = BTreeMap::from([(
+            policy,
+            BTreeMap::from([(Bytes::from(b"token".to_vec()), 0u64)]),
+        )]);
+        TransactionOutput::Legacy(KeepRaw::from(LegacyTransactionOutput {
+            address: Bytes::from(hex::decode(address).unwrap()),
+            amount: pallas_primitives::alonzo::Value::Multiasset(coin, assets),
+            datum_hash: None,
+        }))
+    }
+
+    const CONWAY3_ADDRESS: &str = "015c5c318d01f729e205c95eb1b02d623dd10e78ea58f72d0c13f892b2e8904edc699e2f0ce7b72be7cec991df651a222e2ae9244eb5975cba";
+
+    // Validates successful_mainnet_tx with its body changed by `change`.
+    fn validate_mainnet_tx_with_changed_body(
+        change: impl FnOnce(&mut TransactionBody),
+    ) -> Result<(), pallas_validate::utils::ValidationError> {
+        let cbor_bytes: Vec<u8> = cbor_to_bytes(include_str!("../../test_data/conway3.tx"));
+        let mut mtx: Tx = conway_minted_tx_from_cbor(&cbor_bytes);
+        let tx_outs_info: &[ConwayTxOutInfo] = &[(
+            String::from(CONWAY3_ADDRESS),
+            Value::Coin(20000000),
+            None,
+            None,
+        )];
+        let utxos: UTxOs = mk_utxo_for_conway_tx(&mtx.transaction_body, tx_outs_info);
+        let mut tx_body: TransactionBody = (*mtx.transaction_body).clone();
+        change(&mut tx_body);
+        let tx_buf: Vec<u8> = minicbor::to_vec(tx_body).unwrap();
+        mtx.transaction_body =
+            Decode::decode(&mut Decoder::new(tx_buf.as_slice()), &mut ()).unwrap();
+        let metx: MultiEraTx = MultiEraTx::from_conway(&mtx);
+        let env: Environment = Environment {
+            prot_params: MultiEraProtocolParameters::Conway(mk_mainnet_params_epoch_365()),
+            prot_magic: 764824073,
+            block_slot: 137806612,
+            network_id: 1,
+            acnt: Some(AccountState {
+                treasury: 261_254_564_000_000,
+                reserves: 0,
+            }),
+        };
+        let mut cert_state: CertState = CertState::default();
+        validate_txs(&[metx], &env, &utxos, &mut cert_state)
+    }
+
+    #[test]
+    // Same as successful_mainnet_tx, except that its first output is a legacy
+    // output with a zero quantity of an asset.
+    fn zero_quantity_asset_in_first_output_is_rejected() {
+        let result = validate_mainnet_tx_with_changed_body(|body| {
+            body.outputs[0] = legacy_output_with_zero_quantity_asset(CONWAY3_ADDRESS, 2_000_000);
+        });
+        match result {
+            Err(PostAlonzo(PostAlonzoError::ZeroQuantityAsset)) => (),
+            other => panic!("expected ZeroQuantityAsset, got {other:?}"),
+        }
+    }
+
+    #[test]
+    // Same as successful_mainnet_tx, except that it has an extra legacy output
+    // with a zero quantity of an asset after its own.
+    fn zero_quantity_asset_in_later_output_is_rejected() {
+        let result = validate_mainnet_tx_with_changed_body(|body| {
+            body.outputs.push(legacy_output_with_zero_quantity_asset(
+                CONWAY3_ADDRESS,
+                2_000_000,
+            ));
+        });
+        match result {
+            Err(PostAlonzo(PostAlonzoError::ZeroQuantityAsset)) => (),
+            other => panic!("expected ZeroQuantityAsset, got {other:?}"),
+        }
+    }
+
+    #[test]
+    // Same as successful_mainnet_tx_with_plutus_v3_script (on conway6.tx, as
+    // the collateral tests are), except that it returns collateral through a
+    // legacy output with a zero quantity of an asset.
+    fn zero_quantity_asset_in_collateral_return_is_rejected() {
+        let cbor_bytes: Vec<u8> = cbor_to_bytes(include_str!("../../test_data/conway6.tx"));
+        let mut mtx: Tx = conway_minted_tx_from_cbor(&cbor_bytes);
+        let datum_bytes = cbor_to_bytes("d8799f4568656c6c6fff");
+        let tx_outs_info: &[ConwayTxOutInfo] = &[(
+            String::from("71faae60072c45d121b6e58ae35c624693ee3dad9ea8ed765eb6f76f9f"),
+            Value::Coin(2000000),
+            Some(DatumOption::Data(CborWrap(
+                minicbor::decode(&datum_bytes).unwrap(),
+            ))),
+            None,
+        )];
+        let mut utxos: UTxOs = mk_utxo_for_conway_tx(&mtx.transaction_body, tx_outs_info);
+        let collateral_info: &[ConwayCollateralInfo] = &[(
+            String::from(CONWAY3_ADDRESS),
+            Value::Coin(100118796),
+            None,
+            None,
+        )];
+        add_collateral_conway(&mtx.transaction_body, &mut utxos, collateral_info);
+
+        let mut tx_body: TransactionBody = (*mtx.transaction_body).clone();
+        // The same collateral return as the tx's own, plus the asset.
+        tx_body.collateral_return = Some(legacy_output_with_zero_quantity_asset(
+            CONWAY3_ADDRESS,
+            95_118_796,
+        ));
+        // Pay for the bytes the asset adds, so that the fee check passes.
+        tx_body.fee += 100_000;
+        let tx_buf: Vec<u8> = minicbor::to_vec(tx_body).unwrap();
+        mtx.transaction_body =
+            Decode::decode(&mut Decoder::new(tx_buf.as_slice()), &mut ()).unwrap();
+        let metx: MultiEraTx = MultiEraTx::from_conway(&mtx);
+
+        let env: Environment = Environment {
+            prot_params: MultiEraProtocolParameters::Conway(mk_mainnet_params_epoch_380()),
+            prot_magic: 764824073,
+            block_slot: 149807950,
+            network_id: 1,
+            acnt: Some(AccountState {
+                treasury: 261_254_564_000_000,
+                reserves: 0,
+            }),
+        };
+        let mut cert_state: CertState = CertState::default();
+        match validate_txs(&[metx], &env, &utxos, &mut cert_state) {
+            Err(PostAlonzo(PostAlonzoError::ZeroQuantityAsset)) => (),
+            other => panic!("expected ZeroQuantityAsset, got {other:?}"),
+        }
     }
 
     #[test]

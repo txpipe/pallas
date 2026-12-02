@@ -263,28 +263,7 @@ fn check_collaterals_assets(
                 }
             }
             let coll_return: Value = match &tx_body.collateral_return {
-                Some(TransactionOutput::Legacy(output)) => {
-                    let amount = output.amount.clone();
-                    match amount {
-                        babbage::Value::Coin(coin) => Value::Coin(coin),
-                        babbage::Value::Multiasset(coin, assets) => {
-                            let mut conway_assets = Vec::new();
-                            for (key, val) in assets.into_iter() {
-                                let mut conway_value = Vec::new();
-                                for (inner_key, inner_val) in val.into_iter() {
-                                    conway_value.push((
-                                        inner_key,
-                                        PositiveCoin::try_from(inner_val).unwrap(),
-                                    ));
-                                }
-                                conway_assets.push((key, conway_value.into_iter().collect()));
-                            }
-                            let conway_assets = conway_assets.into_iter().collect();
-                            Value::Multiasset(coin, conway_assets)
-                        }
-                    }
-                }
-                Some(TransactionOutput::PostAlonzo(output)) => output.value.clone(),
+                Some(output) => output_value(output)?,
                 None => Value::Coin(0),
             };
             // The balance between collateral inputs and output contains only lovelace.
@@ -358,88 +337,47 @@ fn get_produced(tx_body: &TransactionBody) -> Result<Value, ValidationError> {
     let Some(first_output) = outputs_iter.next() else {
         return Err(PostAlonzo(TxInsEmpty));
     };
-    let mut res: Value = match first_output {
-        TransactionOutput::Legacy(output) => {
-            let amount = output.amount.clone();
-            match amount {
-                babbage::Value::Coin(coin) => Value::Coin(coin),
-                babbage::Value::Multiasset(coin, assets) => {
-                    let mut conway_assets = Vec::new();
-                    for (key, val) in assets.into_iter() {
-                        let mut conway_value = Vec::new();
-                        for (inner_key, inner_val) in val.into_iter() {
-                            conway_value
-                                .push((inner_key, PositiveCoin::try_from(inner_val).unwrap()));
-                        }
-                        conway_assets.push((key, conway_value.into_iter().collect()));
-                    }
-                    let conway_assets = conway_assets.into_iter().collect();
-                    Value::Multiasset(coin, conway_assets)
-                }
-            }
-        }
-        TransactionOutput::PostAlonzo(output) => output.value.clone(),
-    };
+    let mut res: Value = output_value(first_output)?;
     for output in outputs_iter {
-        match output {
-            TransactionOutput::Legacy(output) => {
-                let amount = output.amount.clone();
-                match amount {
-                    babbage::Value::Coin(coin) => {
-                        res =
-                            conway_add_values(&res, &Value::Coin(coin), &PostAlonzo(NegativeValue))?
-                    }
-                    babbage::Value::Multiasset(coin, assets) => {
-                        let mut conway_assets = Vec::new();
-                        for (key, val) in assets.into_iter() {
-                            let mut conway_value = Vec::new();
-                            for (inner_key, inner_val) in val.into_iter() {
-                                conway_value
-                                    .push((inner_key, PositiveCoin::try_from(inner_val).unwrap()));
-                            }
-                            conway_assets.push((key, conway_value.into_iter().collect()));
-                        }
-                        let conway_assets = conway_assets.into_iter().collect();
-                        res = conway_add_values(
-                            &res,
-                            &Value::Multiasset(coin, conway_assets),
-                            &PostAlonzo(NegativeValue),
-                        )?
-                    }
-                }
-            }
-            TransactionOutput::PostAlonzo(output) => {
-                res = conway_add_values(&res, &output.value, &PostAlonzo(NegativeValue))?
-            }
-        }
+        res = conway_add_values(&res, &output_value(output)?, &PostAlonzo(NegativeValue))?;
     }
     Ok(res)
 }
 
+// The value of an output of the transaction, as a Conway value.
+//
+// A legacy output carries a pre-Conway value, whose asset quantities may be
+// zero. A Conway value can't hold one, and from protocol version 9 the ledger
+// rejects a transaction with a zero quantity in an output when it decodes it
+// ("MultiAsset cannot contain zeros"), so such an output is an error here.
+fn output_value(output: &TransactionOutput) -> Result<Value, ValidationError> {
+    match output {
+        TransactionOutput::Legacy(output) => match &output.amount {
+            babbage::Value::Coin(coin) => Ok(Value::Coin(*coin)),
+            babbage::Value::Multiasset(coin, assets) => {
+                let mut conway_assets = Vec::new();
+                for (policy, assets) in assets.iter() {
+                    let mut conway_value = Vec::new();
+                    for (name, quantity) in assets.iter() {
+                        let quantity = PositiveCoin::try_from(*quantity)
+                            .map_err(|_| PostAlonzo(ZeroQuantityAsset))?;
+                        conway_value.push((name.clone(), quantity));
+                    }
+                    conway_assets.push((*policy, conway_value.into_iter().collect()));
+                }
+                Ok(Value::Multiasset(
+                    *coin,
+                    conway_assets.into_iter().collect(),
+                ))
+            }
+        },
+        TransactionOutput::PostAlonzo(output) => Ok(output.value.clone()),
+    }
+}
+
 fn check_min_lovelace(tx_body: &TransactionBody, prot_pps: &ConwayProtParams) -> ValidationResult {
     for output in tx_body.outputs.iter() {
-        let val: &Value = match output {
-            TransactionOutput::Legacy(output) => {
-                let amount = output.amount.clone();
-                match amount {
-                    babbage::Value::Coin(coin) => &Value::Coin(coin),
-                    babbage::Value::Multiasset(coin, assets) => {
-                        let mut conway_assets = Vec::new();
-                        for (key, val) in assets.into_iter() {
-                            let mut conway_value = Vec::new();
-                            for (inner_key, inner_val) in val.into_iter() {
-                                conway_value
-                                    .push((inner_key, PositiveCoin::try_from(inner_val).unwrap()));
-                            }
-                            conway_assets.push((key, conway_value.into_iter().collect()));
-                        }
-                        let conway_assets = conway_assets.into_iter().collect();
-                        &Value::Multiasset(coin, conway_assets)
-                    }
-                }
-            }
-            TransactionOutput::PostAlonzo(output) => &output.value,
-        };
+        let val: &Value = &output_value(output)?;
         if get_lovelace_from_conway_val(val) < compute_min_lovelace(val, prot_pps) {
             return Err(PostAlonzo(MinLovelaceUnreached));
         }
@@ -458,28 +396,7 @@ fn check_output_val_size(
     prot_pps: &ConwayProtParams,
 ) -> ValidationResult {
     for output in tx_body.outputs.iter() {
-        let val: &Value = match output {
-            TransactionOutput::Legacy(output) => {
-                let amount = output.amount.clone();
-                match amount {
-                    babbage::Value::Coin(coin) => &Value::Coin(coin),
-                    babbage::Value::Multiasset(coin, assets) => {
-                        let mut conway_assets = Vec::new();
-                        for (key, val) in assets.into_iter() {
-                            let mut conway_value = Vec::new();
-                            for (inner_key, inner_val) in val.into_iter() {
-                                conway_value
-                                    .push((inner_key, PositiveCoin::try_from(inner_val).unwrap()));
-                            }
-                            conway_assets.push((key, conway_value.into_iter().collect()));
-                        }
-                        let conway_assets = conway_assets.into_iter().collect();
-                        &Value::Multiasset(coin, conway_assets)
-                    }
-                }
-            }
-            TransactionOutput::PostAlonzo(output) => &output.value,
-        };
+        let val: &Value = &output_value(output)?;
         if conway_get_val_size_in_words(val) > prot_pps.max_value_size as u64 {
             return Err(PostAlonzo(MaxValSizeExceeded));
         }
