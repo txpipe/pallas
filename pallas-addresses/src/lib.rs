@@ -424,7 +424,20 @@ fn encode_bech32(addr: &[u8], hrp: &str) -> String {
 }
 
 fn decode_bech32(bech32: &str) -> Result<(String, Vec<u8>), Error> {
-    let (hrp, addr) = bech32::decode(bech32).map_err(Error::BadBech32)?;
+    // Cardano addresses use the Bech32 checksum (CIP-19, following BIP-173),
+    // never Bech32m. `bech32::decode` accepts either checksum variant, so it
+    // would decode a Bech32m-checksummed string that no Cardano encoder (nor
+    // `encode_bech32` above) ever produces. Validate the Bech32 checksum
+    // explicitly and reject anything else.
+    let unchecked = bech32::primitives::decode::UncheckedHrpstring::new(bech32)
+        .map_err(|e| Error::BadBech32(bech32::DecodeError::Parse(e)))?;
+    unchecked
+        .validate_checksum::<bech32::Bech32>()
+        .map_err(|e| Error::BadBech32(bech32::DecodeError::Checksum(e)))?;
+    let checked = unchecked.remove_checksum::<bech32::Bech32>();
+
+    let hrp = checked.hrp();
+    let addr: Vec<u8> = checked.byte_iter().collect();
     Ok((hrp.to_string(), addr))
 }
 
@@ -1141,5 +1154,27 @@ mod tests {
         let parsed = Pointer::parse_strict(&bytes);
 
         assert_eq!(parsed, Err(PointerStrictError::TrailingBytes));
+    }
+
+    #[test]
+    fn from_bech32_rejects_bech32m_checksum() {
+        // Cardano addresses use the Bech32 checksum (CIP-19 / BIP-173), never
+        // Bech32m. Take a valid mainnet address, keep its hrp and data, and
+        // re-encode with a Bech32m checksum: the result is not a valid Cardano
+        // address and must be rejected.
+        let original = MAINNET_TEST_VECTORS[0].0;
+        let (hrp, data) = decode_bech32(original).unwrap();
+
+        let hrp = bech32::Hrp::parse(&hrp).unwrap();
+        let bech32m = bech32::encode::<bech32::Bech32m>(hrp, &data).unwrap();
+        assert_ne!(bech32m, original);
+
+        // The canonical Bech32 form is still accepted.
+        assert!(Address::from_bech32(original).is_ok());
+        // The Bech32m form, which no Cardano encoder produces, is rejected.
+        assert!(matches!(
+            Address::from_bech32(&bech32m),
+            Err(Error::BadBech32(_))
+        ));
     }
 }
