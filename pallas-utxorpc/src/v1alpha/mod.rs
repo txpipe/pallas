@@ -2,7 +2,7 @@ use std::ops::Deref;
 
 use prost_types::FieldMask;
 
-use pallas_primitives::{babbage, conway};
+use pallas_primitives::babbage;
 use pallas_traverse as trv;
 use trv::OriginalHash;
 
@@ -47,8 +47,14 @@ impl<C: LedgerContext> Mapper<C> {
 }
 
 crate::shared::impl_cardano_mapper_shared!(utxorpc_spec::utxorpc::v1alpha::cardano);
+crate::before_v1::impl_cardano_mapper_before_v1!();
 
 // ---- v1alpha-specific bodies for methods that diverge from v1beta -----------
+
+/// The u5c member of an information action, which this schema holds as the uint32 placeholder 6.
+fn information_action() -> u5c::governance_action::GovernanceAction {
+    u5c::governance_action::GovernanceAction::InfoAction(6)
+}
 
 impl<C: LedgerContext> Mapper<C> {
     // v1alpha names this variant by what it holds; v1beta names it
@@ -82,7 +88,7 @@ impl<C: LedgerContext> Mapper<C> {
             babbage::DatumOption::Hash(x) => u5c::Datum {
                 hash: x.to_vec().into(),
                 payload: tx
-                    .and_then(|tx| tx.find_plutus_data(&x))
+                    .and_then(|tx| find_witnessed_datum(tx, &x))
                     .map(|d| self.map_plutus_datum(d)),
                 original_cbor: vec![].into(),
             },
@@ -134,102 +140,6 @@ impl<C: LedgerContext> Mapper<C> {
             policy_id: x.policy().to_vec().into(),
             assets: x.assets().iter().map(|x| self.map_asset(x)).collect(),
             redeemer: None,
-        }
-    }
-
-    pub fn map_conway_gov_action(&self, x: &conway::GovAction) -> u5c::GovernanceAction {
-        let inner = match x {
-            conway::GovAction::ParameterChange(gov_id, params, script) => {
-                u5c::governance_action::GovernanceAction::ParameterChangeAction(
-                    u5c::ParameterChangeAction {
-                        gov_action_id: self.map_gov_action_id(gov_id),
-                        protocol_param_update: Some(self.map_conway_pparams_update(params)),
-                        policy_hash: match script {
-                            Some(x) => x.to_vec().into(),
-                            _ => Default::default(),
-                        },
-                    },
-                )
-            }
-            conway::GovAction::HardForkInitiation(gov_id, version) => {
-                u5c::governance_action::GovernanceAction::HardForkInitiationAction(
-                    u5c::HardForkInitiationAction {
-                        gov_action_id: self.map_gov_action_id(gov_id),
-                        protocol_version: Some(u5c::ProtocolVersion {
-                            major: version.0 as u32,
-                            minor: version.1 as u32,
-                        }),
-                    },
-                )
-            }
-            conway::GovAction::TreasuryWithdrawals(withdrawals, script) => {
-                u5c::governance_action::GovernanceAction::TreasuryWithdrawalsAction(
-                    u5c::TreasuryWithdrawalsAction {
-                        withdrawals: withdrawals
-                            .iter()
-                            .map(|(k, v)| u5c::WithdrawalAmount {
-                                reward_account: k.to_vec().into(),
-                                coin: u64_to_bigint(*v),
-                            })
-                            .collect(),
-                        policy_hash: match script {
-                            Some(x) => x.to_vec().into(),
-                            _ => Default::default(),
-                        },
-                    },
-                )
-            }
-            conway::GovAction::NoConfidence(gov_id) => {
-                u5c::governance_action::GovernanceAction::NoConfidenceAction(
-                    u5c::NoConfidenceAction {
-                        gov_action_id: self.map_gov_action_id(gov_id),
-                    },
-                )
-            }
-            conway::GovAction::UpdateCommittee(gov_id, remove, add, threshold) => {
-                u5c::governance_action::GovernanceAction::UpdateCommitteeAction(
-                    u5c::UpdateCommitteeAction {
-                        gov_action_id: self.map_gov_action_id(gov_id),
-                        remove_committee_credentials: remove
-                            .iter()
-                            .map(|x| self.map_stake_credential(x))
-                            .collect(),
-                        new_committee_credentials: add
-                            .iter()
-                            .map(|(cred, epoch)| u5c::NewCommitteeCredentials {
-                                committee_cold_credential: Some(self.map_stake_credential(cred)),
-                                expires_epoch: *epoch as u32,
-                            })
-                            .collect(),
-                        new_committee_threshold: Some(rational_number_to_u5c(threshold.clone())),
-                    },
-                )
-            }
-            conway::GovAction::NewConstitution(gov_id, constitution) => {
-                u5c::governance_action::GovernanceAction::NewConstitutionAction(
-                    u5c::NewConstitutionAction {
-                        gov_action_id: self.map_gov_action_id(gov_id),
-                        constitution: Some(u5c::Constitution {
-                            anchor: Some(u5c::Anchor {
-                                url: constitution.anchor.url.clone(),
-                                content_hash: constitution.anchor.content_hash.to_vec().into(),
-                            }),
-                            hash: match constitution.guardrail_script {
-                                Some(x) => x.to_vec().into(),
-                                _ => Default::default(),
-                            },
-                        }),
-                    },
-                )
-            }
-            conway::GovAction::Information => {
-                // The 6 is just a placeholder; v1alpha encodes Information as a uint32.
-                u5c::governance_action::GovernanceAction::InfoAction(6)
-            }
-        };
-
-        u5c::GovernanceAction {
-            governance_action: Some(inner),
         }
     }
 
@@ -352,6 +262,18 @@ mod tests {
         fn get_slot_timestamp(&self, _slot: u64) -> Option<u64> {
             None
         }
+    }
+
+    #[test]
+    fn an_information_action_maps_to_the_placeholder_6() {
+        let action = pallas_primitives::conway::GovAction::Information;
+        let mapped =
+            Mapper::new(NoLedger).map_gov_action(&trv::MultiEraGovAction::from_conway(&action));
+
+        assert_eq!(
+            mapped.governance_action,
+            Some(u5c::governance_action::GovernanceAction::InfoAction(6))
+        );
     }
 
     #[test]
@@ -824,5 +746,79 @@ mod tests {
             any.items[1].native_script,
             Some(u5c::native_script::NativeScript::InvalidHereafter(200))
         ));
+    }
+
+    /// The datum hash and the datum payload mapped on the first output of a transaction's first sub transaction.
+    #[cfg(feature = "unstable")]
+    fn sub_output_datum(cbor: &str) -> (Vec<u8>, Option<u5c::PlutusData>) {
+        let tx = crate::testing::dijkstra_tx(cbor);
+        let sub = &tx.sub_transactions()[0];
+        let mapped = Mapper::new(NoLedger).map_tx(sub);
+        let datum = mapped.outputs[0]
+            .datum
+            .clone()
+            .expect("the output carries a datum");
+
+        (datum.hash.to_vec(), datum.payload)
+    }
+
+    #[test]
+    #[cfg(feature = "unstable")]
+    fn a_sub_transaction_output_hash_maps_the_datum_its_top_level_transaction_holds() {
+        let cbor = include_str!("../../../test_data/dijkstra-sub-output-top-datum.tx").trim();
+
+        assert_eq!(
+            sub_output_datum(cbor),
+            (
+                hex::decode("45262f40ee42b0f71855608c466ff80dec3728859a2de93ef71e56d9105510a6")
+                    .unwrap(),
+                Some(u5c::PlutusData {
+                    plutus_data: Some(u5c::plutus_data::PlutusData::BigInt(u5c::BigInt {
+                        big_int: Some(u5c::big_int::BigInt::Int(43)),
+                    })),
+                }),
+            ),
+            "the ledger accepts the datum for a sub transaction's output hash from the top level witnesses"
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "unstable")]
+    fn a_sub_transaction_output_hash_the_batch_holds_no_datum_for_maps_the_hash_alone() {
+        let cbor = include_str!("../../../test_data/dijkstra-sub-output-top-datum.tx")
+            .trim()
+            .replacen("04d9010281182b", "04d9010281182a", 1);
+
+        assert_eq!(
+            sub_output_datum(&cbor),
+            (
+                hex::decode("45262f40ee42b0f71855608c466ff80dec3728859a2de93ef71e56d9105510a6")
+                    .unwrap(),
+                None,
+            ),
+            "with the top level datum changed from 43 to 42, no datum in the batch hashes to the output's hash"
+        );
+    }
+
+    #[test]
+    fn a_listed_redeemer_maps_its_key_and_value_encoding() {
+        let tx = format!(
+            "84a300d9010281825820{}000180021903e8a10581840000182a820101f5f6",
+            "19".repeat(32)
+        );
+        let tx = hex::decode(tx).unwrap();
+        let tx = trv::MultiEraTx::decode_for_era(trv::Era::Conway, &tx).unwrap();
+        let mapped = Mapper::new(NoLedger).map_tx(&tx);
+
+        assert_eq!(
+            mapped.inputs[0]
+                .redeemer
+                .as_ref()
+                .unwrap()
+                .original_cbor
+                .to_vec(),
+            hex::decode("8282000082182a820101").unwrap(),
+            "a redeemer written as 840000182a820101 maps to the encoding of its key and value"
+        );
     }
 }
