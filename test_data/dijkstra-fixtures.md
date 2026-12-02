@@ -138,6 +138,46 @@ element `block_transaction` form, written as lowercase hex with no trailing
 newline. Blake2b-256 over the body alone gives the transaction hash in the
 table, and `pallas-traverse` asserts that.
 
+## A transaction with several sub transactions
+
+`dijkstra-sub-batch.tx` is transaction index 844 of the block at slot 368793,
+header hash `4fec09635464d2bad932d7b07b7a1be7b766a8840030e313a87ba18c0259f130`,
+as the utxorpc `FetchBlock` of a Dolos following that chain served it, with the
+endorser block transactions written into the body. The file is the three
+element mempool form, 1152 bytes, without the validity flag that Dolos wrote,
+as lowercase hex with no trailing newline. Blake2b-256 over each body gives the
+hashes below, and `pallas-traverse` asserts them.
+
+| body | hash |
+| --- | --- |
+| transaction | `984e5de3a64b4ccfa6fc720efdc1a2c496ef0a8b593cf3bf23df4a395755a82c` |
+| sub transaction 0 | `daa4f9bc268e895400c2f4edcef8e137efcf283062ff538412077613865758de` |
+| sub transaction 1 | `94016a2d8436ce4c43fea0f58ddf225343ce56b0f06531ef2d0b8b06d7585477` |
+| sub transaction 2 | `1701ab1f1abac7f789cb8f9bda8d7d554393edbc597c3811a9129894d89f1643` |
+| sub transaction 3 | `d51fcf49a2cd80e49aa71db047b8d6d80a252bfc2bc196d941ec4eedfeaeecbd` |
+| sub transaction 4 | `cb5757e09fe4e9fb349556c68db30abc24056a95b4ac4ac972b2c950822897b0` |
+
+The bodies and hashes were read from the bytes with a standalone CBOR walker
+and Python's `hashlib` rather than with pallas.
+
+## A sub transaction output whose datum is in the top witnesses
+
+`dijkstra-sub-output-top-datum.tx` is a transaction the Haskell ledger at
+cardano-ledger `9df9f98cce86c5f2195142b2c02dd9b39dd9dc7c` accepted at slot
+5179681 in its Dijkstra test harness, which then serialised it, written as
+lowercase hex with no trailing newline. Its one sub transaction pays an output
+locked by a datum hash, and the datum is in the top level witness set only.
+The ledger accepts that because, when the batch runs no PlutusV3 or older
+script, the datums a transaction may supply include the output datum hashes
+of its sub transactions.
+
+| transaction | bytes | body keys | witness keys | what it carries |
+| --- | --- | --- | --- | --- |
+| `73d919b0eaa7e106454451d8cafe6c494cf835f717004d7170d112d71aa43e17` | 496 | 0, 1, 2, 11, 23 | 0, 4 | the datum `182b` (the integer 43) at witness key 4, and sub transaction `1d249f2fe86ccf907db1ef5d1ff1b1b125e16d5a3ccd36a12a0c4406cd6fd255`, with witness key 0 only, whose output 0 carries datum hash `45262f40ee42b0f71855608c466ff80dec3728859a2de93ef71e56d9105510a6` |
+
+The keys and hashes were read with Python's `cbor2` and `hashlib` rather than
+with pallas.
+
 ## Transactions with indefinite length byte strings
 
 Two transactions that write byte strings in the indefinite length form, from
