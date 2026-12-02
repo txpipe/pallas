@@ -1712,12 +1712,12 @@ fn check_script_data_hash(
         return Err(PostAlonzo(ScriptIntegrityHash));
     };
 
-    let expected = pallas_primitives::conway::ScriptData::build_for(
+    // The ledger hashes the redeemers and datums as they appear in the tx.
+    let expected = pallas_primitives::conway::ScriptData::hash_for(
         &mtx.transaction_witness_set,
         &Some(language_views),
     )
-    .ok_or(PostAlonzo(ScriptIntegrityHash))?
-    .hash();
+    .ok_or(PostAlonzo(ScriptIntegrityHash))?;
 
     if provided != expected {
         return Err(PostAlonzo(ScriptIntegrityHash));
