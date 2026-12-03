@@ -80,6 +80,9 @@
 //!
 //! - `emulation` — enables the `emulation` module, an in-memory test
 //!   harness for exercising behaviors without real network IO.
+//! - `unstable`: exposes APIs that may change between minor releases. It adds
+//!   `InitiatorEvent::PeerDisconnected` and `DisconnectReason`, and makes
+//!   `InitiatorEvent` non-exhaustive.
 //!
 //! # Usage as part of `pallas`
 //!
