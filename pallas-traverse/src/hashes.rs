@@ -122,16 +122,30 @@ impl OriginalHash<32> for KeepRaw<'_, babbage::Header> {
 }
 
 #[cfg(feature = "unstable")]
-impl ComputeHash<32> for dijkstra::Header {
+impl ComputeHash<32> for dijkstra::Header<'_> {
     fn compute_hash(&self) -> Hash<32> {
-        Hasher::<256>::hash_cbor(self)
+        let mut hasher = Hasher::<256>::new();
+        let () =
+            pallas_codec::minicbor::encode(&*self.header_body, &mut hasher).expect("Infallible");
+        hasher.input(&self.body_signature);
+        hasher.finalize()
     }
 }
 
 #[cfg(feature = "unstable")]
-impl OriginalHash<32> for KeepRaw<'_, dijkstra::Header> {
+impl OriginalHash<32> for dijkstra::Header<'_> {
     fn original_hash(&self) -> Hash<32> {
-        Hasher::<256>::hash(self.raw_cbor())
+        let mut hasher = Hasher::<256>::new();
+        hasher.input(self.header_body.raw_cbor());
+        hasher.input(&self.body_signature);
+        hasher.finalize()
+    }
+}
+
+#[cfg(feature = "unstable")]
+impl OriginalHash<32> for KeepRaw<'_, dijkstra::Header<'_>> {
+    fn original_hash(&self) -> Hash<32> {
+        (**self).original_hash()
     }
 }
 
@@ -497,105 +511,105 @@ mod tests {
         cases.extend([
             (
                 include_str!("../../test_data/dijkstra1.block"),
-                "d0c2a26a0192baf397b75cd38137987d82036c269089362842888279f3e19daf",
+                "37308d7ebcb88d4fb6c0c5fe9c9d7ad7870319f79f64e0a04b629f02ec959df2",
                 4255,
                 86463,
                 crate::Era::Dijkstra,
             ),
             (
                 include_str!("../../test_data/dijkstra2.block"),
-                "adb23531ebb61891912e6a4bdabcbaaa053223d2de342eedbaa9b6af4fb526f3",
+                "bceeae7d469f3678d0e0997f6cb6e78530109caf0b21745bdeec6c4609e87268",
                 4277,
                 86855,
                 crate::Era::Dijkstra,
             ),
             (
                 include_str!("../../test_data/dijkstra3.block"),
-                "294b3df1e6758e6f17f2b5a09ed469c6ec37c2db4d274264c8ee5edabe31229a",
+                "d154da6d3008275c946cbea331b1bb2fa69e2dc063e3f7b86eac4cb036529abf",
                 14094,
                 285530,
                 crate::Era::Dijkstra,
             ),
             (
                 include_str!("../../test_data/dijkstra4.block"),
-                "f8926da4333a3ce5fdb7b60a00d80eb23da0823c6962f06abfdee149b59dae41",
+                "11819ab66d7c1e054286b160444624ddc168afb80940170f6be9e97b8a806934",
                 14212,
                 289441,
                 crate::Era::Dijkstra,
             ),
             (
                 include_str!("../../test_data/dijkstra5.block"),
-                "7b7c9f48ac331106e9f9ef03856090bc6275f09fca5bb4c789068d04c54b079a",
+                "b73326334cd12909d19904c756023770874ba4e0417b5b4da86e335b31fda731",
                 14534,
                 299514,
                 crate::Era::Dijkstra,
             ),
             (
                 include_str!("../../test_data/dijkstra6.block"),
-                "dec1d7087ff0191191fd3bac1559ae1b9c40b93ad33ec9cfba1f2e4722019a23",
+                "78ede577888c5e5145d045823eaf2fa3200c197ca6dc49559e4b940bc8a6a427",
                 14278,
                 291625,
                 crate::Era::Dijkstra,
             ),
             (
                 include_str!("../../test_data/dijkstra7.block"),
-                "920a4883bf663cd3640af8ee87292edd391ff9b99debef2ba556f2f8e9d5761d",
+                "4b03c95d663b2f38e78fecd5966fd3cca5fa0ed8488b7532bcd47cf21fe0dece",
                 14936,
                 311104,
                 crate::Era::Dijkstra,
             ),
             (
                 include_str!("../../test_data/dijkstra8.block"),
-                "33a48eee693522320891dd4d1da8ee33c288c854eb25337802dbc4c912571d07",
+                "f9e1094503aaa3ee81a6e00cae20dc0cdcffc7b44d6bd8397f954cb12c372b76",
                 17403,
                 371723,
                 crate::Era::Dijkstra,
             ),
             (
                 include_str!("../../test_data/dijkstra9.block"),
-                "112495349409ccaa7a57e810aa59b014337612438a3e07cd5ce1bb3126dfbbea",
+                "773393417719d15bedc012f0fedaa21ce30229130b5b1b3bad7d4491d49013f3",
                 17512,
                 374306,
                 crate::Era::Dijkstra,
             ),
             (
                 include_str!("../../test_data/dijkstra10.block"),
-                "917c72dcd2d2222df5cc82fcebea55c4f9135e5f1491afd66d79d48d52e42f60",
+                "9749174723765511ac364c299b605e8d54e255ce9154357e2400320cc4fef9aa",
                 17297,
                 369030,
                 crate::Era::Dijkstra,
             ),
             (
                 include_str!("../../test_data/dijkstra11.block"),
-                "e45c1dc810ddfb36ffb9647eaf08861b4611fb4e872a227c00337dddf2680b8c",
+                "784df0c0b6aa563f74cffbfe0b27edffdd23d3a2af8a3248647fbb17aacc4dd1",
                 16808,
                 354033,
                 crate::Era::Dijkstra,
             ),
             (
                 include_str!("../../test_data/dijkstra12.block"),
-                "3e0e56a9af0cb26e0641747ca835874135d02d35a29820a5e4de6beb37c17914",
+                "daa836e0b0c1084fb13a8b32f07d1e677d2077b366af2ee2596f712bbddbfb82",
                 17794,
                 380643,
                 crate::Era::Dijkstra,
             ),
             (
                 include_str!("../../test_data/dijkstra13.block"),
-                "cf522686b27e452b3e261904058c7e323f3723e2f5c629e5a7542579b59474b4",
+                "7eae870dc24879737a5e9ded90534c5278791d5bdc8139fc3957b11a7aa14b0a",
                 14594,
                 301082,
                 crate::Era::Dijkstra,
             ),
             (
                 include_str!("../../test_data/dijkstra14.block"),
-                "9b481f4b4fa46de9a1bde085570b5fc9d90f161f99bde7f63bfe4ed20dbc37bf",
+                "a5b926f19a14ba6d86b032d3ced7d98e481e8931f2c69defd781ad0e0ea0092e",
                 28687,
                 620349,
                 crate::Era::Dijkstra,
             ),
             (
                 include_str!("../../test_data/dijkstra15.block"),
-                "0db84efa0259153a240cecacd0f9e52f942d40f96b132ebd0d5b3526e19b3a7b",
+                "e9c253d75735dbfdaeaf604b3e62a09d5cbf66fcae654c8de6f66a633328e159",
                 17406,
                 371916,
                 crate::Era::Dijkstra,
@@ -765,6 +779,76 @@ mod tests {
             block.original_hash().to_string(),
             "29694e6d204e586f170a1f4f75da3703cb86289d08e7eaea2def826a6dcd7e90",
             "the eb_hash block 17402 announces"
+        );
+    }
+
+    #[cfg(feature = "unstable")]
+    #[test]
+    fn dijkstra_header_compute_and_original_hash_match_spec() {
+        let cbor = hex::decode(include_str!("../../test_data/dijkstra1.block")).unwrap();
+        let block = crate::MultiEraBlock::decode(&cbor).unwrap();
+        let header = block.header();
+        let raw_header = header.cbor();
+        let keep_raw: pallas_codec::utils::KeepRaw<'_, pallas_primitives::dijkstra::Header<'_>> =
+            minicbor::decode(raw_header).unwrap();
+
+        // Canonical wire encoding: OriginalHash and ComputeHash agree on both Header and KeepRaw<Header>.
+        assert_eq!(keep_raw.original_hash(), (*keep_raw).original_hash());
+        assert_eq!(keep_raw.original_hash(), keep_raw.compute_hash());
+        assert_eq!(
+            keep_raw.original_hash().to_string(),
+            "37308d7ebcb88d4fb6c0c5fe9c9d7ad7870319f79f64e0a04b629f02ec959df2"
+        );
+
+        // Indefinite outer array: OriginalHash and ComputeHash are unchanged.
+        let body_cbor = keep_raw.header_body.raw_cbor();
+        let sig = &keep_raw.body_signature;
+        let mut indef_outer = Vec::new();
+        {
+            let mut enc = minicbor::Encoder::new(&mut indef_outer);
+            enc.begin_array().unwrap();
+            enc.writer_mut().extend_from_slice(body_cbor);
+            enc.bytes(sig).unwrap();
+            enc.end().unwrap();
+        }
+        let keep_raw_indef_outer: pallas_codec::utils::KeepRaw<
+            '_,
+            pallas_primitives::dijkstra::Header<'_>,
+        > = minicbor::decode(&indef_outer).unwrap();
+        assert_eq!(
+            keep_raw_indef_outer.original_hash(),
+            keep_raw.original_hash()
+        );
+        assert_eq!(keep_raw_indef_outer.compute_hash(), keep_raw.compute_hash());
+
+        // Indefinite header_body (0x9f..0xff): OriginalHash preserves wire bytes while
+        // ComputeHash recomputes from canonical in-memory fields.
+        let mut indef_body = Vec::with_capacity(body_cbor.len() + 1);
+        indef_body.push(0x9f);
+        indef_body.extend_from_slice(&body_cbor[1..]);
+        indef_body.push(0xff);
+        let mut with_indef_body = Vec::new();
+        {
+            let mut enc = minicbor::Encoder::new(&mut with_indef_body);
+            enc.array(2).unwrap();
+            enc.writer_mut().extend_from_slice(&indef_body);
+            enc.bytes(sig).unwrap();
+        }
+        let keep_raw_indef_body: pallas_codec::utils::KeepRaw<
+            '_,
+            pallas_primitives::dijkstra::Header<'_>,
+        > = minicbor::decode(&with_indef_body).unwrap();
+        let mut expected_indef = pallas_crypto::hash::Hasher::<256>::new();
+        expected_indef.input(&indef_body);
+        expected_indef.input(sig);
+        assert_eq!(
+            keep_raw_indef_body.original_hash(),
+            expected_indef.finalize()
+        );
+        assert_eq!(keep_raw_indef_body.compute_hash(), keep_raw.compute_hash());
+        assert_ne!(
+            keep_raw_indef_body.original_hash(),
+            keep_raw_indef_body.compute_hash()
         );
     }
 }

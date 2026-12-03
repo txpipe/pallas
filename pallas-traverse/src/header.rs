@@ -226,7 +226,7 @@ impl<'b> MultiEraHeader<'b> {
     }
 
     #[cfg(feature = "unstable")]
-    pub fn as_dijkstra(&self) -> Option<&dijkstra::Header> {
+    pub fn as_dijkstra(&self) -> Option<&dijkstra::Header<'b>> {
         match self {
             MultiEraHeader::Dijkstra(x) => Some(x.deref()),
             _ => None,
@@ -366,7 +366,11 @@ mod tests {
         let as_dijkstra = MultiEraHeader::decode(7, None, &raw).unwrap();
         assert_eq!(as_conway.number(), as_dijkstra.number());
         assert_eq!(as_conway.slot(), as_dijkstra.slot());
-        assert_eq!(as_conway.hash(), as_dijkstra.hash());
+        assert_ne!(
+            as_conway.hash(),
+            as_dijkstra.hash(),
+            "Conway hashes outer header CBOR while Dijkstra hashes header_body CBOR plus raw KES signature"
+        );
 
         assert_eq!(
             as_conway.block_body_contains_leios_cert(),
@@ -455,5 +459,79 @@ mod tests {
                 "envelope tag {tag}"
             );
         }
+    }
+
+    #[cfg(feature = "unstable")]
+    #[test]
+    fn dijkstra_header_hash_matches_block_and_ignores_outer_array_encoding() {
+        let block_cbor = hex::decode(include_str!("../../test_data/dijkstra1.block")).unwrap();
+        let block = MultiEraBlock::decode(&block_cbor).unwrap();
+        let raw = block.header().cbor().to_vec();
+
+        let header = MultiEraHeader::decode(7, None, &raw).unwrap();
+        let expected = "37308d7ebcb88d4fb6c0c5fe9c9d7ad7870319f79f64e0a04b629f02ec959df2";
+        assert_eq!(header.hash().to_string(), expected);
+        assert_eq!(block.hash().to_string(), expected);
+
+        let inner = header.as_dijkstra().unwrap();
+        let body_cbor = inner.header_body.raw_cbor();
+        let sig = &inner.body_signature;
+
+        // Indefinite outer array [header_body, body_signature] (0x9f .. 0xff).
+        let mut indef_outer = Vec::new();
+        {
+            let mut enc = minicbor::Encoder::new(&mut indef_outer);
+            enc.begin_array().unwrap();
+            enc.writer_mut().extend_from_slice(body_cbor);
+            enc.bytes(sig).unwrap();
+            enc.end().unwrap();
+        }
+        let header_indef_outer = MultiEraHeader::decode(7, None, &indef_outer).unwrap();
+        assert_eq!(
+            header_indef_outer.hash(),
+            header.hash(),
+            "outer header array encoding must not affect the Dijkstra header hash"
+        );
+
+        // Indefinite header_body (0x9f <12 fields> 0xff) preserves wire bytes in hash().
+        assert_eq!(body_cbor[0], 0x8c);
+        let mut indef_body = Vec::with_capacity(body_cbor.len() + 1);
+        indef_body.push(0x9f);
+        indef_body.extend_from_slice(&body_cbor[1..]);
+        indef_body.push(0xff);
+
+        let mut with_indef_body = Vec::new();
+        {
+            let mut enc = minicbor::Encoder::new(&mut with_indef_body);
+            enc.array(2).unwrap();
+            enc.writer_mut().extend_from_slice(&indef_body);
+            enc.bytes(sig).unwrap();
+        }
+        let header_indef_body = MultiEraHeader::decode(7, None, &with_indef_body).unwrap();
+        let mut expected_indef = pallas_crypto::hash::Hasher::<256>::new();
+        expected_indef.input(&indef_body);
+        expected_indef.input(sig);
+        assert_eq!(
+            header_indef_body.hash(),
+            expected_indef.finalize(),
+            "indefinite header_body wire bytes must be preserved in Dijkstra header hash"
+        );
+        assert_ne!(header_indef_body.hash(), header.hash());
+
+        // Truncated KES signature must fail decoding through MultiEraHeader::decode(7, ..).
+        let mut bad_sig = Vec::new();
+        {
+            let mut enc = minicbor::Encoder::new(&mut bad_sig);
+            enc.array(2).unwrap();
+            enc.writer_mut().extend_from_slice(body_cbor);
+            enc.bytes(&sig[..447]).unwrap();
+        }
+        assert!(
+            matches!(
+                MultiEraHeader::decode(7, None, &bad_sig),
+                Err(Error::InvalidCbor(_))
+            ),
+            "non-448-byte KES signature must be rejected"
+        );
     }
 }

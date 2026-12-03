@@ -14,28 +14,31 @@ the node stored it, wrapper and all, no trailing newline.
 
 The blocks were read out of the immutable chunks of a relay's chain database
 (`https://leios1-rel-a-1.play.dev.cardano.org/leios.full.tar.zst`) with
-pallas-hardano's chunk reader. Each hash is blake2b-256 of the header CBOR and
-was checked against the header hash in the node's own secondary index, together
-with the block's CRC32 and the header's offset and size.
+pallas-hardano's chunk reader. For `conway5.block`, the hash is blake2b-256 of
+the outer header CBOR (Praos). For `dijkstra1.block` through `dijkstra15.block`,
+the hash is the canonical `cardano-ledger #6287` digest, blake2b-256 of
+`header_body` original CBOR bytes concatenated with the raw 448-byte `Sum6KES`
+`body_signature` (note that the pre-`#6287` `prototype-2026w36` node secondary
+index stored outer-CBOR hashes when these chunks were originally captured).
 
 | file | chunk/index | slot | block | hash | bytes | tag | txs | why |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | conway5.block | 00079/39 | 86373 | 4254 | `802112126cc600a6afc5193a0150aafd9f6563bec28207df7e6c20cc62e95f8e` | 862 | 7 | 0 | the last block before the fork, a Conway body under a twelve element header body |
-| dijkstra1.block | 00080/0 | 86463 | 4255 | `d0c2a26a0192baf397b75cd38137987d82036c269089362842888279f3e19daf` | 862 | 8 | 0 | the first Dijkstra block, no transactions |
-| dijkstra2.block | 00080/22 | 86855 | 4277 | `adb23531ebb61891912e6a4bdabcbaaa053223d2de342eedbaa9b6af4fb526f3` | 1689 | 8 | 1 | the first certificate |
-| dijkstra3.block | 00264/18 | 285530 | 14094 | `294b3df1e6758e6f17f2b5a09ed469c6ec37c2db4d274264c8ee5edabe31229a` | 1064 | 8 | 1 | a plain transfer, the smallest block with a transaction |
-| dijkstra4.block | 00268/0 | 289441 | 14212 | `f8926da4333a3ce5fdb7b60a00d80eb23da0823c6962f06abfdee149b59dae41` | 1827 | 8 | 1 | the first auxiliary data |
-| dijkstra5.block | 00277/8 | 299514 | 14534 | `7b7c9f48ac331106e9f9ef03856090bc6275f09fca5bb4c789068d04c54b079a` | 2269 | 8 | 3 | three transactions |
-| dijkstra6.block | 00270/0 | 291625 | 14278 | `dec1d7087ff0191191fd3bac1559ae1b9c40b93ad33ec9cfba1f2e4722019a23` | 3483 | 8 | 4 | four transactions with five certificates between them |
-| dijkstra7.block | 00288/0 | 311104 | 14936 | `920a4883bf663cd3640af8ee87292edd391ff9b99debef2ba556f2f8e9d5761d` | 1232 | 8 | 1 | a one transaction block from a later chunk |
-| dijkstra8.block | 00344/8 | 371723 | 17403 | `33a48eee693522320891dd4d1da8ee33c288c854eb25337802dbc4c912571d07` | 962 | 8 | 0 | the first Leios certificate, with an announcement |
-| dijkstra9.block | 00346/20 | 374306 | 17512 | `112495349409ccaa7a57e810aa59b014337612438a3e07cd5ce1bb3126dfbbea` | 925 | 8 | 0 | a Leios certificate without an announcement |
-| dijkstra10.block | 00341/23 | 369030 | 17297 | `917c72dcd2d2222df5cc82fcebea55c4f9135e5f1491afd66d79d48d52e42f60` | 3373 | 8 | 7 | body key 3, map and array outputs, certificates, auxiliary data, a bare set |
-| dijkstra11.block | 00327/33 | 354033 | 16808 | `e45c1dc810ddfb36ffb9647eaf08861b4611fb4e872a227c00337dddf2680b8c` | 1088 | 8 | 1 | the smallest map form output |
-| dijkstra12.block | 00352/29 | 380643 | 17794 | `3e0e56a9af0cb26e0641747ca835874135d02d35a29820a5e4de6beb37c17914` | 5689 | 8 | 24 | the smallest indefinite length container |
-| dijkstra13.block | 00278/24 | 301082 | 14594 | `cf522686b27e452b3e261904058c7e323f3723e2f5c629e5a7542579b59474b4` | 1274 | 8 | 1 | certificate tag 9, vote delegation |
-| dijkstra14.block | 00574/21 | 620349 | 28687 | `9b481f4b4fa46de9a1bde085570b5fc9d90f161f99bde7f63bfe4ed20dbc37bf` | 1734 | 8 | 1 | a transaction body writing its certificate set as a bare array rather than under tag 258 |
-| dijkstra15.block | 00344/11 | 371916 | 17406 | `0db84efa0259153a240cecacd0f9e52f942d40f96b132ebd0d5b3526e19b3a7b` | 964 | 8 | 0 | an announced endorser block size of 71103, which needs the five byte uint |
+| dijkstra1.block | 00080/0 | 86463 | 4255 | `37308d7ebcb88d4fb6c0c5fe9c9d7ad7870319f79f64e0a04b629f02ec959df2` | 862 | 8 | 0 | the first Dijkstra block, no transactions |
+| dijkstra2.block | 00080/22 | 86855 | 4277 | `bceeae7d469f3678d0e0997f6cb6e78530109caf0b21745bdeec6c4609e87268` | 1689 | 8 | 1 | the first certificate |
+| dijkstra3.block | 00264/18 | 285530 | 14094 | `d154da6d3008275c946cbea331b1bb2fa69e2dc063e3f7b86eac4cb036529abf` | 1064 | 8 | 1 | a plain transfer, the smallest block with a transaction |
+| dijkstra4.block | 00268/0 | 289441 | 14212 | `11819ab66d7c1e054286b160444624ddc168afb80940170f6be9e97b8a806934` | 1827 | 8 | 1 | the first auxiliary data |
+| dijkstra5.block | 00277/8 | 299514 | 14534 | `b73326334cd12909d19904c756023770874ba4e0417b5b4da86e335b31fda731` | 2269 | 8 | 3 | three transactions |
+| dijkstra6.block | 00270/0 | 291625 | 14278 | `78ede577888c5e5145d045823eaf2fa3200c197ca6dc49559e4b940bc8a6a427` | 3483 | 8 | 4 | four transactions with five certificates between them |
+| dijkstra7.block | 00288/0 | 311104 | 14936 | `4b03c95d663b2f38e78fecd5966fd3cca5fa0ed8488b7532bcd47cf21fe0dece` | 1232 | 8 | 1 | a one transaction block from a later chunk |
+| dijkstra8.block | 00344/8 | 371723 | 17403 | `f9e1094503aaa3ee81a6e00cae20dc0cdcffc7b44d6bd8397f954cb12c372b76` | 962 | 8 | 0 | the first Leios certificate, with an announcement |
+| dijkstra9.block | 00346/20 | 374306 | 17512 | `773393417719d15bedc012f0fedaa21ce30229130b5b1b3bad7d4491d49013f3` | 925 | 8 | 0 | a Leios certificate without an announcement |
+| dijkstra10.block | 00341/23 | 369030 | 17297 | `9749174723765511ac364c299b605e8d54e255ce9154357e2400320cc4fef9aa` | 3373 | 8 | 7 | body key 3, map and array outputs, certificates, auxiliary data, a bare set |
+| dijkstra11.block | 00327/33 | 354033 | 16808 | `784df0c0b6aa563f74cffbfe0b27edffdd23d3a2af8a3248647fbb17aacc4dd1` | 1088 | 8 | 1 | the smallest map form output |
+| dijkstra12.block | 00352/29 | 380643 | 17794 | `daa836e0b0c1084fb13a8b32f07d1e677d2077b366af2ee2596f712bbddbfb82` | 5689 | 8 | 24 | the smallest indefinite length container |
+| dijkstra13.block | 00278/24 | 301082 | 14594 | `7eae870dc24879737a5e9ded90534c5278791d5bdc8139fc3957b11a7aa14b0a` | 1274 | 8 | 1 | certificate tag 9, vote delegation |
+| dijkstra14.block | 00574/21 | 620349 | 28687 | `a5b926f19a14ba6d86b032d3ced7d98e481e8931f2c69defd781ad0e0ea0092e` | 1734 | 8 | 1 | a transaction body writing its certificate set as a bare array rather than under tag 258 |
+| dijkstra15.block | 00344/11 | 371916 | 17406 | `e9c253d75735dbfdaeaf604b3e62a09d5cbf66fcae654c8de6f66a633328e159` | 964 | 8 | 0 | an announced endorser block size of 71103, which needs the five byte uint |
 
 The `tag` column is the block wrapper tag. A Dijkstra header arriving on its
 own over chainsync carries envelope tag 7 rather than the wrapper tag 8, and

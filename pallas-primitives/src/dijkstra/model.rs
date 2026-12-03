@@ -246,14 +246,73 @@ impl HeaderBody {
     }
 }
 
-/// `header = [header_body, body_signature]` (`defs.cddl`).
-#[derive(Serialize, Deserialize, Encode, Decode, Debug, PartialEq, Eq, Clone)]
-pub struct Header {
-    #[n(0)]
-    pub header_body: HeaderBody,
+/// Length in bytes of a `Sum6KES` signature (`kes_signature = bytes .size 448`).
+pub const KES_SIGNATURE_SIZE: usize = 448;
 
-    #[n(1)]
+/// `header = [header_body, body_signature : kes_signature]` (`defs.cddl`).
+///
+/// `header_body` is wrapped in [`KeepRaw`] because Dijkstra hashes its original
+/// CBOR bytes concatenated with the raw 448-byte `body_signature`, independent
+/// of how the enclosing two-element array was encoded.
+#[derive(Serialize, Deserialize, Debug, PartialEq, Eq, Clone)]
+pub struct Header<'b> {
+    pub header_body: KeepRaw<'b, HeaderBody>,
+
     pub body_signature: Bytes,
+}
+
+impl<'b, C> minicbor::Decode<'b, C> for Header<'b> {
+    fn decode(d: &mut minicbor::Decoder<'b>, ctx: &mut C) -> Result<Self, minicbor::decode::Error> {
+        let len = d.array()?;
+        match len {
+            None | Some(2) => {}
+            Some(found) => {
+                return Err(minicbor::decode::Error::message(format!(
+                    "dijkstra header takes two elements, found {found}"
+                )));
+            }
+        }
+
+        let header_body: KeepRaw<'b, HeaderBody> = d.decode_with(ctx)?;
+        let sig = d.bytes()?;
+
+        if sig.len() != KES_SIGNATURE_SIZE {
+            return Err(minicbor::decode::Error::message(format!(
+                "invalid kes_signature length: expected {KES_SIGNATURE_SIZE} bytes, got {}",
+                sig.len()
+            )));
+        }
+
+        let body_signature = Bytes::from(sig.to_vec());
+
+        if len.is_none() {
+            if d.datatype()? != minicbor::data::Type::Break {
+                return Err(minicbor::decode::Error::message(
+                    "dijkstra header takes two elements, found more",
+                ));
+            }
+            d.skip()?;
+        }
+
+        Ok(Header {
+            header_body,
+            body_signature,
+        })
+    }
+}
+
+impl<C> minicbor::Encode<C> for Header<'_> {
+    fn encode<W: minicbor::encode::Write>(
+        &self,
+        e: &mut minicbor::Encoder<W>,
+        ctx: &mut C,
+    ) -> Result<(), minicbor::encode::Error<W::Error>> {
+        e.array(2)?;
+        e.encode_with(&self.header_body, ctx)?;
+        e.encode_with(&self.body_signature, ctx)?;
+
+        Ok(())
+    }
 }
 
 pub use crate::conway::Multiasset;
@@ -1430,8 +1489,8 @@ pub struct BlockBody<'b> {
 /// `block = [header, block_body]` (`defs.cddl`).
 #[derive(Serialize, Deserialize, Encode, Decode, Debug, PartialEq, Clone)]
 pub struct Block<'b> {
-    #[n(0)]
-    pub header: KeepRaw<'b, Header>,
+    #[b(0)]
+    pub header: KeepRaw<'b, Header<'b>>,
 
     #[b(1)]
     pub block_body: BlockBody<'b>,
