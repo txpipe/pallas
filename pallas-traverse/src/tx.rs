@@ -100,16 +100,25 @@ impl<'b> MultiEraTx<'b> {
     /// the most recent and returning on first success, or None if none are
     /// successful
     ///
-    /// Dijkstra is recognised by its block form, four elements with the
-    /// validity flag last, which is the one shape no other era writes. Its
-    /// three element mempool form is the same shape a Shelley, Allegra or Mary
-    /// transaction takes, so this entry point does not distinguish it and
-    /// decodes it only when the caller names the era.
+    /// With the `unstable` feature Dijkstra is tried first, in the two forms a
+    /// node writes: the block form, which no other era writes, and the mempool
+    /// form `[body, witnesses, auxiliary_data]`. Shelley to Mary wrote that
+    /// shape too, but pallas has no decoder for it outside Dijkstra. Dijkstra's
+    /// legacy mempool form `[body, witnesses, true, auxiliary_data]` is left to
+    /// the earlier eras: no node writes it, and it is the shape of every valid
+    /// Alonzo to Conway transaction. Use `decode_for_era` to read it as
+    /// Dijkstra.
     pub fn decode(cbor: &'b [u8]) -> Result<Self, Error> {
         #[cfg(feature = "unstable")]
         if let Ok(tx) = minicbor::decode::<dijkstra::BlockTransaction>(cbor) {
-            let tx = dijkstra::Tx::from(tx);
-            return Ok(MultiEraTx::Dijkstra(Box::new(Cow::Owned(tx))));
+            return Ok(MultiEraTx::Dijkstra(Box::new(Cow::Owned(tx.into()))));
+        }
+
+        #[cfg(feature = "unstable")]
+        if let Ok(tx) = minicbor::decode::<dijkstra::MempoolTransaction>(cbor)
+            && !tx.is_valid_supplied
+        {
+            return Ok(MultiEraTx::Dijkstra(Box::new(Cow::Owned(tx.into()))));
         }
 
         if let Ok(tx) = minicbor::decode(cbor) {
@@ -1093,14 +1102,12 @@ mod tests {
         );
         assert_eq!(MultiEraTx::decode(&block).unwrap().era(), Era::Dijkstra);
 
-        // The three element mempool form is the shape Shelley, Allegra and
-        // Mary write too, so no era follows from it and the caller has to say.
         let mempool = testing::dijkstra_mempool_tx(
             &testing::minimal_body(),
             &testing::empty_witness_set(),
             None,
         );
-        assert!(MultiEraTx::decode(&mempool).is_err());
+        assert_eq!(MultiEraTx::decode(&mempool).unwrap().era(), Era::Dijkstra);
         assert_eq!(
             MultiEraTx::decode_for_era(Era::Dijkstra, &mempool)
                 .unwrap()
@@ -1221,11 +1228,10 @@ mod tests {
 
     /// Shelley, Allegra and Mary write `[body, witness_set, auxiliary_data/
     /// nil]`, which is Dijkstra's three element mempool rule byte for byte.
-    /// The era agnostic entry point cannot tell them apart, so it decodes
-    /// neither and leaves the three element form to a caller that names the
-    /// era.
+    /// The era agnostic entry point tries Dijkstra first, so it reads that
+    /// form as Dijkstra, and no other era loses by it: none decodes the form.
     #[test]
-    fn a_three_element_transaction_is_not_guessed_as_dijkstra() {
+    fn a_three_element_transaction_is_read_as_dijkstra() {
         for tx_str in [
             include_str!("../../test_data/mary1.tx"),
             include_str!("../../test_data/shelley1.tx"),
@@ -1241,9 +1247,26 @@ mod tests {
             let three = three_element_form(tx_str);
             assert_eq!(three[0], 0x83, "the rebuild is three elements");
 
-            assert!(
-                MultiEraTx::decode(&three).is_err(),
-                "a pre Alonzo transaction must not be guessed as Dijkstra: {}",
+            for other in [
+                Era::Byron,
+                Era::Shelley,
+                Era::Allegra,
+                Era::Mary,
+                Era::Alonzo,
+                Era::Babbage,
+                Era::Conway,
+            ] {
+                assert!(
+                    MultiEraTx::decode_for_era(other, &three).is_err(),
+                    "{other:?} reads the three element form: {}",
+                    &tx_str[..16]
+                );
+            }
+
+            assert_eq!(
+                MultiEraTx::decode(&three).expect("invalid cbor").era(),
+                Era::Dijkstra,
+                "{}",
                 &tx_str[..16]
             );
 
@@ -1529,7 +1552,7 @@ mod tests {
     }
 
     #[test]
-    fn an_indefinite_three_element_transaction_is_not_guessed_as_dijkstra() {
+    fn an_indefinite_three_element_transaction_is_read_like_the_definite_one() {
         for tx_str in [
             include_str!("../../test_data/mary1.tx"),
             include_str!("../../test_data/shelley1.tx"),
@@ -1543,20 +1566,10 @@ mod tests {
                 MultiEraTx::decode_for_era(Era::Dijkstra, &three).expect("invalid cbor");
             assert_eq!(named.hash(), definite_named.hash(), "{}", &tx_str[..16]);
 
-            let definite = MultiEraTx::decode(&three).expect_err("the definite form is refused");
-            let decoded = MultiEraTx::decode(&indefinite)
-                .expect_err("the indefinite form is refused like the definite one");
-            assert!(
-                matches!(decoded, Error::UnknownCbor(_)),
-                "{}: {decoded}",
-                &tx_str[..16]
-            );
-            assert_eq!(
-                std::mem::discriminant(&decoded),
-                std::mem::discriminant(&definite),
-                "{}",
-                &tx_str[..16]
-            );
+            let definite = MultiEraTx::decode(&three).expect("invalid cbor");
+            let decoded = MultiEraTx::decode(&indefinite).expect("invalid cbor");
+            assert_eq!(decoded.era(), Era::Dijkstra, "{}", &tx_str[..16]);
+            assert_eq!(decoded.hash(), definite.hash(), "{}", &tx_str[..16]);
         }
     }
 
