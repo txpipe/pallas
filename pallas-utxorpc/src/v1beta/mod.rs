@@ -835,7 +835,7 @@ mod tests {
         let block_cbor = hex::decode(include_str!("../../../test_data/dijkstra3.block")).unwrap();
         let block = trv::MultiEraBlock::decode(&block_cbor).unwrap();
         let txs = block.txs();
-        let mut dijkstra_tx: dijkstra::BlockTransaction = txs[0]
+        let mut dijkstra_tx: dijkstra::Tx = txs[0]
             .as_dijkstra()
             .expect("dijkstra3 carries a Dijkstra transaction")
             .clone();

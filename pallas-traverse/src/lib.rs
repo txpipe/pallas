@@ -234,12 +234,15 @@ pub enum MultiEraTx<'b> {
     Byron(Box<Cow<'b, byron::TxPayload<'b>>>),
     /// Conway transaction.
     Conway(Box<Cow<'b, conway::Tx<'b>>>),
-    /// Dijkstra transaction, whose `success` flag is written last.
+    /// Dijkstra transaction, in the block or the mempool form it was read in.
     #[cfg(feature = "unstable")]
-    Dijkstra(Box<Cow<'b, dijkstra::BlockTransaction<'b>>>),
-    /// A Dijkstra sub transaction with the `success` flag of the transaction whose body lists it.
+    Dijkstra(Box<Cow<'b, dijkstra::Tx<'b>>>),
+    /// A Dijkstra sub transaction with the transaction whose body lists it.
     #[cfg(feature = "unstable")]
-    DijkstraSub(Box<Cow<'b, dijkstra::SubTransaction<'b>>>, bool),
+    DijkstraSub(
+        Box<Cow<'b, dijkstra::SubTransaction<'b>>>,
+        &'b dijkstra::Tx<'b>,
+    ),
 }
 
 /// Ada-plus-multi-asset value normalized across eras.
