@@ -52,10 +52,7 @@ pub struct HeaderBody {
     pub operational_cert: OperationalCert,
 
     #[n(9)]
-    #[cfg_attr(
-        feature = "unstable",
-        cbor(decode_with = "crate::protocol_version::decode")
-    )]
+    #[cbor(decode_with = "crate::protocol_version::decode")]
     pub protocol_version: ProtocolVersion,
 }
 
@@ -164,10 +161,7 @@ pub struct ProtocolParamUpdate {
     pub treasury_growth_rate: Option<UnitInterval>,
 
     #[n(14)]
-    #[cfg_attr(
-        feature = "unstable",
-        cbor(decode_with = "crate::protocol_version::decode_option")
-    )]
+    #[cbor(decode_with = "crate::protocol_version::decode_option")]
     pub protocol_version: Option<ProtocolVersion>,
     #[n(16)]
     pub min_pool_cost: Option<Coin>,
@@ -383,7 +377,6 @@ pub struct PostAlonzoAuxiliaryData {
 
 // datum_option = [ 0, $hash32 // 1, data ]
 #[derive(Encode, Debug, Serialize, Deserialize, PartialEq, Eq, Clone)]
-#[cfg_attr(not(feature = "unstable"), derive(Decode))]
 #[cbor(flat)]
 pub enum DatumOption<'b> {
     #[n(0)]
@@ -392,7 +385,6 @@ pub enum DatumOption<'b> {
     Data(#[b(0)] CborWrap<KeepRaw<'b, PlutusData>>),
 }
 
-#[cfg(feature = "unstable")]
 crate::flat_enum::decode_flat_enum!(DatumOption<'b>,
     0 => Hash(hash),
     1 => Data(data),
@@ -408,7 +400,7 @@ pub type PlutusV1Script = PlutusScript<1>;
 pub type PlutusV2Script = PlutusScript<2>;
 
 // script = [ 0, native_script // 1, plutus_v1_script // 2, plutus_v2_script ]
-#[derive(Encode, Decode, Serialize, Deserialize, Debug, PartialEq, Eq, Clone)]
+#[derive(Encode, Serialize, Deserialize, Debug, PartialEq, Eq, Clone)]
 #[cbor(flat)]
 pub enum ScriptRef<'b> {
     #[n(0)]
@@ -418,6 +410,12 @@ pub enum ScriptRef<'b> {
     #[n(2)]
     PlutusV2Script(#[n(0)] PlutusScript<2>),
 }
+
+crate::flat_enum::decode_flat_enum!(ScriptRef<'b>,
+    0 => NativeScript(script),
+    1 => PlutusV1Script(script),
+    2 => PlutusV2Script(script),
+);
 
 #[deprecated(since = "1.0.0-alpha", note = "use `ScriptRef` instead")]
 pub type MintedScriptRef<'b> = ScriptRef<'b>;
@@ -477,7 +475,6 @@ mod tests {
 
     type BlockWrapper<'b> = (u16, Block<'b>);
 
-    #[cfg(feature = "unstable")]
     #[test]
     fn a_datum_option_reads_either_length_form() {
         crate::flat_enum::assert_reads_either_length_form::<super::DatumOption>(&[

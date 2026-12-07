@@ -37,14 +37,6 @@ pub enum Value {
     Multiasset(Coin, Multiasset<PositiveCoin>),
 }
 
-#[cfg(not(feature = "unstable"))]
-codec_by_datatype! {
-    Value,
-    U8 | U16 | U32 | U64 => Coin,
-    (coin, multi => Multiasset)
-}
-
-#[cfg(feature = "unstable")]
 crate::alonzo::value_codec!(Value);
 
 pub use crate::alonzo::TransactionOutput as LegacyTransactionOutput;
@@ -53,7 +45,7 @@ pub type Withdrawals = BTreeMap<RewardAccount, Coin>;
 
 pub type RequiredSigners = NonEmptySet<AddrKeyhash>;
 
-#[derive(Encode, Decode, Serialize, Deserialize, Debug, PartialEq, Eq, Clone)]
+#[derive(Encode, Serialize, Deserialize, Debug, PartialEq, Eq, Clone)]
 #[cbor(flat)]
 pub enum Certificate {
     #[n(0)]
@@ -121,8 +113,27 @@ pub enum Certificate {
     UpdateDRepCert(#[n(0)] DRepCredential, #[n(1)] Option<Anchor>),
 }
 
+crate::flat_enum::decode_flat_enum!(Certificate,
+    0 => StakeRegistration(credential),
+    1 => StakeDeregistration(credential),
+    2 => StakeDelegation(credential, pool),
+    3 => PoolRegistration { operator, vrf_keyhash, pledge, cost, margin, reward_account, pool_owners, relays, pool_metadata },
+    4 => PoolRetirement(pool, epoch),
+    7 => Reg(credential, deposit),
+    8 => UnReg(credential, deposit),
+    9 => VoteDeleg(credential, drep),
+    10 => StakeVoteDeleg(credential, pool, drep),
+    11 => StakeRegDeleg(credential, pool, deposit),
+    12 => VoteRegDeleg(credential, drep, deposit),
+    13 => StakeVoteRegDeleg(credential, pool, drep, deposit),
+    14 => AuthCommitteeHot(cold, hot),
+    15 => ResignCommitteeCold(cold, anchor),
+    16 => RegDRepCert(credential, deposit, anchor),
+    17 => UnRegDRepCert(credential, deposit),
+    18 => UpdateDRepCert(credential, anchor),
+);
+
 #[derive(Encode, Serialize, Deserialize, Debug, PartialEq, PartialOrd, Eq, Ord, Clone)]
-#[cfg_attr(not(feature = "unstable"), derive(Decode))]
 #[cbor(flat)]
 pub enum DRep {
     #[n(0)]
@@ -135,7 +146,6 @@ pub enum DRep {
     NoConfidence,
 }
 
-#[cfg(feature = "unstable")]
 crate::flat_enum::decode_flat_enum!(DRep,
     0 => Key(hash),
     1 => Script(hash),
@@ -410,12 +420,11 @@ pub struct VotingProcedure {
     #[n(0)]
     pub vote: Vote,
     #[n(1)]
-    #[cfg_attr(
-        feature = "unstable",
-        cbor(
-            encode_with = "minicbor::Encode::encode",
-            is_nil = "pallas_codec::utils::never_nil"
-        )
+    // The ledger reads this field at its position, so an absent value is
+    // written as a null instead of being left out.
+    #[cbor(
+        encode_with = "minicbor::Encode::encode",
+        is_nil = "pallas_codec::utils::never_nil"
     )]
     pub anchor: Option<Anchor>,
 }
@@ -432,7 +441,7 @@ pub struct ProposalProcedure {
     pub anchor: Anchor,
 }
 
-#[derive(Encode, Decode, Serialize, Deserialize, Debug, PartialEq, Eq, Clone)]
+#[derive(Encode, Serialize, Deserialize, Debug, PartialEq, Eq, Clone)]
 #[cbor(flat)]
 pub enum GovAction {
     #[n(0)]
@@ -463,23 +472,31 @@ pub enum GovAction {
     Information,
 }
 
+crate::flat_enum::decode_flat_enum!(GovAction,
+    0 => ParameterChange(previous, update, policy),
+    1 => HardForkInitiation(previous, version: crate::protocol_version::decode),
+    2 => TreasuryWithdrawals(withdrawals, policy),
+    3 => NoConfidence(previous),
+    4 => UpdateCommittee(previous, removed, added, threshold),
+    5 => NewConstitution(previous, constitution),
+    6 => Information,
+);
+
 #[derive(Encode, Decode, Serialize, Deserialize, Debug, PartialEq, Eq, Clone)]
 pub struct Constitution {
     #[n(0)]
     pub anchor: Anchor,
     #[n(1)]
-    #[cfg_attr(
-        feature = "unstable",
-        cbor(
-            encode_with = "minicbor::Encode::encode",
-            is_nil = "pallas_codec::utils::never_nil"
-        )
+    // The ledger reads this field at its position, so an absent value is
+    // written as a null instead of being left out.
+    #[cbor(
+        encode_with = "minicbor::Encode::encode",
+        is_nil = "pallas_codec::utils::never_nil"
     )]
     pub guardrail_script: Option<ScriptHash>,
 }
 
 #[derive(Encode, Serialize, Deserialize, Debug, PartialEq, PartialOrd, Eq, Ord, Clone)]
-#[cfg_attr(not(feature = "unstable"), derive(Decode))]
 #[cbor(flat)]
 pub enum Voter {
     #[n(1)]
@@ -494,7 +511,6 @@ pub enum Voter {
     StakePoolKey(#[n(0)] AddrKeyhash),
 }
 
-#[cfg(feature = "unstable")]
 crate::flat_enum::decode_flat_enum!(Voter,
     0 => ConstitutionalCommitteeKey(hash),
     1 => ConstitutionalCommitteeScript(hash),
@@ -691,7 +707,7 @@ pub type PlutusV3Script = PlutusScript<3>;
 
 // script = [0, native_script // 1, plutus_v1_script // 2, plutus_v2_script //
 // 3, plutus_v3_script]
-#[derive(Encode, Decode, Serialize, Deserialize, Debug, PartialEq, Eq, Clone)]
+#[derive(Encode, Serialize, Deserialize, Debug, PartialEq, Eq, Clone)]
 #[cbor(flat)]
 pub enum ScriptRef<'b> {
     #[n(0)]
@@ -703,6 +719,13 @@ pub enum ScriptRef<'b> {
     #[n(3)]
     PlutusV3Script(#[n(0)] PlutusScript<3>),
 }
+
+crate::flat_enum::decode_flat_enum!(ScriptRef<'b>,
+    0 => NativeScript(script),
+    1 => PlutusV1Script(script),
+    2 => PlutusV2Script(script),
+    3 => PlutusV3Script(script),
+);
 
 // TODO: Remove in favour of multierascriptref
 impl<'b> From<babbage::ScriptRef<'b>> for ScriptRef<'b> {
@@ -784,12 +807,12 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "unstable")]
     mod unstable_build {
         use super::super::{
-            Certificate, Constitution, DRep, DatumOption, GovAction, RationalNumber, Relay,
-            StakeCredential, TransactionBody, TransactionOutput, Value, Vote, Voter,
+            Certificate, DRep, DatumOption, RationalNumber, Relay, StakeCredential,
+            TransactionBody, TransactionOutput, Value, Voter,
         };
+        use super::super::{Constitution, GovAction, Vote};
         use crate::flat_enum::{assert_reads_either_length_form, decode_all};
         use pallas_codec::minicbor;
         use pallas_codec::utils::CborWrap;
@@ -810,6 +833,88 @@ mod tests {
         #[test]
         fn a_value_in_an_indefinite_array_short_of_its_fields_is_refused() {
             assert!(minicbor::decode::<Value>(&hex::decode("9f01ff").unwrap()).is_err());
+        }
+
+        #[test]
+        fn certificates_read_either_length_form() {
+            let credential = format!("8200{HASH}");
+            let drep = format!("8201{HASH}");
+            let anchor = format!("826161 5820{}", "55".repeat(32)).replace(' ', "");
+            let pool = format!(
+                "8a03{HASH}5820{vrf}0001d81e820102581de0{account}d9010281{HASH}80{anchor}",
+                vrf = "99".repeat(32),
+                account = "77".repeat(28),
+            );
+            assert_reads_either_length_form::<Certificate>(&[
+                format!("8200{credential}"),
+                format!("8201{credential}"),
+                format!("8302{credential}{HASH}"),
+                pool,
+                format!("8304{HASH}1903e8"),
+                format!("8307{credential}1a001e8480"),
+                format!("8308{credential}1a001e8480"),
+                format!("8309{credential}{drep}"),
+                format!("840a{credential}{HASH}8102"),
+                format!("840b{credential}{HASH}00"),
+                format!("840c{credential}{drep}00"),
+                format!("850d{credential}{HASH}{drep}00"),
+                format!("830e{credential}{credential}"),
+                format!("830f{credential}{anchor}"),
+                format!("8410{credential}1a000f4240{anchor}"),
+                format!("8311{credential}1a000f4240"),
+                format!("8312{credential}{anchor}"),
+            ]);
+            for refused in ["9f05ff", "9f13f6ff", "9f0e8200ff", "8105"] {
+                assert!(
+                    minicbor::decode::<Certificate>(&hex::decode(refused).unwrap()).is_err(),
+                    "{refused} must be refused"
+                );
+            }
+        }
+
+        #[test]
+        fn governance_actions_read_either_length_form() {
+            use super::super::GovAction;
+
+            let id = format!("825820{}00", "66".repeat(32));
+            let account = format!("581de0{}", "77".repeat(28));
+            let anchor = format!("826161 5820{}", "55".repeat(32)).replace(' ', "");
+            assert_reads_either_length_form::<GovAction>(&[
+                format!("8400{id}a100182c{HASH}"),
+                format!("8301{id}820a00"),
+                format!("8302a1{account}01{HASH}"),
+                format!("8203{id}"),
+                format!("8305{id}82{anchor}{HASH}"),
+                "8106".to_string(),
+            ]);
+            // The version of a hard fork is itself read in either length form.
+            let definite: GovAction = decode_all(&hex::decode("8301f6820b01").unwrap());
+            let indefinite: GovAction = decode_all(&hex::decode("9f01f69f0b01ffff").unwrap());
+            assert_eq!(definite, indefinite);
+            assert_eq!(definite, GovAction::HardForkInitiation(None, (11, 1)));
+        }
+
+        #[test]
+        fn reference_scripts_read_either_length_form() {
+            use super::super::ScriptRef;
+
+            assert_reads_either_length_form::<ScriptRef>(&[
+                "8200820500".to_string(),
+                "8201434e4d01".to_string(),
+                "8202434e4d01".to_string(),
+                "8203434e4d01".to_string(),
+            ]);
+            // A native script keeps its bytes as written, whatever the pair.
+            let script: ScriptRef = decode_all(&[0x9f, 0x00, 0x9f, 0x05, 0x00, 0xff, 0xff]);
+            match script {
+                ScriptRef::NativeScript(script) => {
+                    assert_eq!(script.raw_cbor(), [0x9f, 0x05, 0x00, 0xff])
+                }
+                other => panic!("expected a native script, got {other:?}"),
+            }
+            assert!(
+                minicbor::decode::<ScriptRef>(&hex::decode("9f04434e4d01ff").unwrap()).is_err()
+            );
         }
 
         #[test]
