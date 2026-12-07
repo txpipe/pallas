@@ -1844,3 +1844,25 @@ fn certificates_decode_in_either_array_length() {
         assert_eq!(both.len(), 2);
     }
 }
+
+#[test]
+fn a_certificate_is_read_to_the_end_of_its_array() {
+    let credential = format!("8200581c{}", "22".repeat(28));
+    // An item past the fields, and a missing optional anchor, in either form.
+    for (list, expected) in [
+        (format!("82 84 07{credential}00 f6 83 07{credential}00"), 2),
+        (
+            format!("82 9f 07{credential}00 f6 ff 83 07{credential}00"),
+            2,
+        ),
+        (format!("82 82 12{credential} 83 07{credential}00"), 2),
+        (format!("82 9f 12{credential} ff 83 07{credential}00"), 2),
+    ] {
+        let cbor = hex::decode(list.replace(' ', "")).unwrap();
+        let certificates: Vec<Certificate> = minicbor::decode(&cbor).expect(&list);
+        assert_eq!(certificates.len(), expected, "{list}");
+    }
+    // A required field is not read from past the end of the array.
+    let short = hex::decode(format!("82 82 07{credential} 00").replace(' ', "")).unwrap();
+    assert!(minicbor::decode::<Vec<Certificate>>(&short).is_err());
+}
