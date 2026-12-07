@@ -19,7 +19,7 @@ use pallas_primitives::conway::{
     ScriptRef, StakeCredential, TransactionInput, TransactionOutput, Value, Vote, Voter,
     VotingProcedure,
 };
-use pallas_traverse::ComputeHash;
+use pallas_traverse::{ComputeHash, OriginalHash};
 
 pub fn convert_tag_to_constr(tag: u64) -> Option<u64> {
     if (121..=127).contains(&tag) {
@@ -516,6 +516,11 @@ fn coin_to_plutus_data(coin: &Coin) -> (PlutusData, PlutusData) {
 impl ToPlutusData for ScriptRef<'_> {
     fn to_plutus_data(&self) -> PlutusData {
         match &self {
+            // The ledger hashes a native script's bytes as written, which a
+            // re-encoding need not reproduce.
+            ScriptRef::NativeScript(native_script) if !native_script.raw_cbor().is_empty() => {
+                native_script.original_hash().to_plutus_data()
+            }
             ScriptRef::NativeScript(native_script) => native_script.compute_hash().to_plutus_data(),
             ScriptRef::PlutusV1Script(plutus_v1) => plutus_v1.compute_hash().to_plutus_data(),
             ScriptRef::PlutusV2Script(plutus_v2) => plutus_v2.compute_hash().to_plutus_data(),
@@ -1518,5 +1523,30 @@ impl ToPlutusData for ScriptContext<'_> {
                 ],
             ),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pallas_codec::minicbor;
+    use pallas_crypto::hash::Hasher;
+
+    #[test]
+    fn a_reference_native_script_hashes_its_bytes_as_written() {
+        // [0, [_ 5, 0]]: InvalidHereafter(0) as an indefinite-length array,
+        // whose re-encoding is the definite [5, 0].
+        let written = [0x9f, 0x05, 0x00, 0xff];
+        let mut cbor = vec![0x82, 0x00];
+        cbor.extend_from_slice(&written);
+        let script: ScriptRef = minicbor::decode(&cbor).unwrap();
+
+        let committed = Hasher::<224>::hash_tagged(&written, 0);
+        assert_eq!(script.to_plutus_data(), committed.to_plutus_data());
+        assert_ne!(
+            Hasher::<224>::hash_tagged(&[0x82, 0x05, 0x00], 0),
+            committed,
+            "the re-encoding hashes differently"
+        );
     }
 }

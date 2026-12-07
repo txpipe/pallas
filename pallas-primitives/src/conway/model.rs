@@ -37,11 +37,7 @@ pub enum Value {
     Multiasset(Coin, Multiasset<PositiveCoin>),
 }
 
-codec_by_datatype! {
-    Value,
-    U8 | U16 | U32 | U64 => Coin,
-    (coin, multi => Multiasset)
-}
+crate::alonzo::value_codec!(Value);
 
 pub use crate::alonzo::TransactionOutput as LegacyTransactionOutput;
 
@@ -49,7 +45,7 @@ pub type Withdrawals = BTreeMap<RewardAccount, Coin>;
 
 pub type RequiredSigners = NonEmptySet<AddrKeyhash>;
 
-#[derive(Encode, Decode, Serialize, Deserialize, Debug, PartialEq, Eq, Clone)]
+#[derive(Encode, Serialize, Deserialize, Debug, PartialEq, Eq, Clone)]
 #[cbor(flat)]
 pub enum Certificate {
     #[n(0)]
@@ -117,7 +113,27 @@ pub enum Certificate {
     UpdateDRepCert(#[n(0)] DRepCredential, #[n(1)] Option<Anchor>),
 }
 
-#[derive(Encode, Decode, Serialize, Deserialize, Debug, PartialEq, PartialOrd, Eq, Ord, Clone)]
+crate::flat_enum::decode_flat_enum!(Certificate,
+    0 => StakeRegistration(credential),
+    1 => StakeDeregistration(credential),
+    2 => StakeDelegation(credential, pool),
+    3 => PoolRegistration { operator, vrf_keyhash, pledge, cost, margin, reward_account, pool_owners, relays, pool_metadata },
+    4 => PoolRetirement(pool, epoch),
+    7 => Reg(credential, deposit),
+    8 => UnReg(credential, deposit),
+    9 => VoteDeleg(credential, drep),
+    10 => StakeVoteDeleg(credential, pool, drep),
+    11 => StakeRegDeleg(credential, pool, deposit),
+    12 => VoteRegDeleg(credential, drep, deposit),
+    13 => StakeVoteRegDeleg(credential, pool, drep, deposit),
+    14 => AuthCommitteeHot(cold, hot),
+    15 => ResignCommitteeCold(cold, anchor),
+    16 => RegDRepCert(credential, deposit, anchor),
+    17 => UnRegDRepCert(credential, deposit),
+    18 => UpdateDRepCert(credential, anchor),
+);
+
+#[derive(Encode, Serialize, Deserialize, Debug, PartialEq, PartialOrd, Eq, Ord, Clone)]
 #[cbor(flat)]
 pub enum DRep {
     #[n(0)]
@@ -129,6 +145,13 @@ pub enum DRep {
     #[n(3)]
     NoConfidence,
 }
+
+crate::flat_enum::decode_flat_enum!(DRep,
+    0 => Key(hash),
+    1 => Script(hash),
+    2 => Abstain,
+    3 => NoConfidence,
+);
 
 pub type DRepCredential = StakeCredential;
 
@@ -397,6 +420,12 @@ pub struct VotingProcedure {
     #[n(0)]
     pub vote: Vote,
     #[n(1)]
+    // The ledger reads this field at its position, so an absent value is
+    // written as a null instead of being left out.
+    #[cbor(
+        encode_with = "minicbor::Encode::encode",
+        is_nil = "pallas_codec::utils::never_nil"
+    )]
     pub anchor: Option<Anchor>,
 }
 
@@ -412,7 +441,7 @@ pub struct ProposalProcedure {
     pub anchor: Anchor,
 }
 
-#[derive(Encode, Decode, Serialize, Deserialize, Debug, PartialEq, Eq, Clone)]
+#[derive(Encode, Serialize, Deserialize, Debug, PartialEq, Eq, Clone)]
 #[cbor(flat)]
 pub enum GovAction {
     #[n(0)]
@@ -443,15 +472,31 @@ pub enum GovAction {
     Information,
 }
 
+crate::flat_enum::decode_flat_enum!(GovAction,
+    0 => ParameterChange(previous, update, policy),
+    1 => HardForkInitiation(previous, version: crate::protocol_version::decode),
+    2 => TreasuryWithdrawals(withdrawals, policy),
+    3 => NoConfidence(previous),
+    4 => UpdateCommittee(previous, removed, added, threshold),
+    5 => NewConstitution(previous, constitution),
+    6 => Information,
+);
+
 #[derive(Encode, Decode, Serialize, Deserialize, Debug, PartialEq, Eq, Clone)]
 pub struct Constitution {
     #[n(0)]
     pub anchor: Anchor,
     #[n(1)]
+    // The ledger reads this field at its position, so an absent value is
+    // written as a null instead of being left out.
+    #[cbor(
+        encode_with = "minicbor::Encode::encode",
+        is_nil = "pallas_codec::utils::never_nil"
+    )]
     pub guardrail_script: Option<ScriptHash>,
 }
 
-#[derive(Encode, Decode, Serialize, Deserialize, Debug, PartialEq, PartialOrd, Eq, Ord, Clone)]
+#[derive(Encode, Serialize, Deserialize, Debug, PartialEq, PartialOrd, Eq, Ord, Clone)]
 #[cbor(flat)]
 pub enum Voter {
     #[n(1)]
@@ -465,6 +510,14 @@ pub enum Voter {
     #[n(4)]
     StakePoolKey(#[n(0)] AddrKeyhash),
 }
+
+crate::flat_enum::decode_flat_enum!(Voter,
+    0 => ConstitutionalCommitteeKey(hash),
+    1 => ConstitutionalCommitteeScript(hash),
+    2 => DRepKey(hash),
+    3 => DRepScript(hash),
+    4 => StakePoolKey(hash),
+);
 
 #[derive(Encode, Decode, Serialize, Deserialize, Debug, PartialEq, PartialOrd, Eq, Ord, Clone)]
 pub struct Anchor {
@@ -654,7 +707,7 @@ pub type PlutusV3Script = PlutusScript<3>;
 
 // script = [0, native_script // 1, plutus_v1_script // 2, plutus_v2_script //
 // 3, plutus_v3_script]
-#[derive(Encode, Decode, Serialize, Deserialize, Debug, PartialEq, Eq, Clone)]
+#[derive(Encode, Serialize, Deserialize, Debug, PartialEq, Eq, Clone)]
 #[cbor(flat)]
 pub enum ScriptRef<'b> {
     #[n(0)]
@@ -666,6 +719,13 @@ pub enum ScriptRef<'b> {
     #[n(3)]
     PlutusV3Script(#[n(0)] PlutusScript<3>),
 }
+
+crate::flat_enum::decode_flat_enum!(ScriptRef<'b>,
+    0 => NativeScript(script),
+    1 => PlutusV1Script(script),
+    2 => PlutusV2Script(script),
+    3 => PlutusV3Script(script),
+);
 
 // TODO: Remove in favour of multierascriptref
 impl<'b> From<babbage::ScriptRef<'b>> for ScriptRef<'b> {
@@ -731,7 +791,7 @@ pub type MintedTx<'b> = Tx<'b>;
 
 #[cfg(test)]
 mod tests {
-    use super::{Anchor, Block};
+    use super::{Anchor, Block, Certificate, TransactionBody};
     use pallas_codec::minicbor;
 
     type BlockWrapper<'b> = (u16, Block<'b>);
@@ -744,6 +804,294 @@ mod tests {
             let anchor: Anchor = minicbor::decode(&raw).unwrap();
             assert_eq!(anchor.url, "abc", "{url}");
             assert_eq!(anchor.content_hash, crate::Hash::new([0x11; 32]), "{url}");
+        }
+    }
+
+    mod unstable_build {
+        use super::super::{
+            Certificate, DRep, DatumOption, RationalNumber, Relay, StakeCredential,
+            TransactionBody, TransactionOutput, Value, Voter,
+        };
+        use super::super::{Constitution, GovAction, Vote};
+        use crate::flat_enum::{assert_reads_either_length_form, decode_all};
+        use pallas_codec::minicbor;
+        use pallas_codec::utils::CborWrap;
+
+        const HASH: &str = "581c11111111111111111111111111111111111111111111111111111111";
+
+        #[test]
+        fn a_value_reads_either_length_form_to_its_end() {
+            let multi = format!("a1{HASH}a14001");
+            let definite = format!("8201{multi}");
+            assert_reads_either_length_form::<Value>(std::slice::from_ref(&definite));
+
+            let expected: Value = decode_all(&hex::decode(&definite).unwrap());
+            let extra: Value = decode_all(&hex::decode(format!("8301{multi}00")).unwrap());
+            assert_eq!(extra, expected);
+        }
+
+        #[test]
+        fn a_value_in_an_indefinite_array_short_of_its_fields_is_refused() {
+            assert!(minicbor::decode::<Value>(&hex::decode("9f01ff").unwrap()).is_err());
+        }
+
+        #[test]
+        fn certificates_read_either_length_form() {
+            let credential = format!("8200{HASH}");
+            let drep = format!("8201{HASH}");
+            let anchor = format!("826161 5820{}", "55".repeat(32)).replace(' ', "");
+            let pool = format!(
+                "8a03{HASH}5820{vrf}0001d81e820102581de0{account}d9010281{HASH}80{anchor}",
+                vrf = "99".repeat(32),
+                account = "77".repeat(28),
+            );
+            assert_reads_either_length_form::<Certificate>(&[
+                format!("8200{credential}"),
+                format!("8201{credential}"),
+                format!("8302{credential}{HASH}"),
+                pool,
+                format!("8304{HASH}1903e8"),
+                format!("8307{credential}1a001e8480"),
+                format!("8308{credential}1a001e8480"),
+                format!("8309{credential}{drep}"),
+                format!("840a{credential}{HASH}8102"),
+                format!("840b{credential}{HASH}00"),
+                format!("840c{credential}{drep}00"),
+                format!("850d{credential}{HASH}{drep}00"),
+                format!("830e{credential}{credential}"),
+                format!("830f{credential}{anchor}"),
+                format!("8410{credential}1a000f4240{anchor}"),
+                format!("8311{credential}1a000f4240"),
+                format!("8312{credential}{anchor}"),
+            ]);
+            for refused in ["9f05ff", "9f13f6ff", "9f0e8200ff", "8105"] {
+                assert!(
+                    minicbor::decode::<Certificate>(&hex::decode(refused).unwrap()).is_err(),
+                    "{refused} must be refused"
+                );
+            }
+        }
+
+        #[test]
+        fn governance_actions_read_either_length_form() {
+            use super::super::GovAction;
+
+            let id = format!("825820{}00", "66".repeat(32));
+            let account = format!("581de0{}", "77".repeat(28));
+            let anchor = format!("826161 5820{}", "55".repeat(32)).replace(' ', "");
+            assert_reads_either_length_form::<GovAction>(&[
+                format!("8400{id}a100182c{HASH}"),
+                format!("8301{id}820a00"),
+                format!("8302a1{account}01{HASH}"),
+                format!("8203{id}"),
+                format!("8305{id}82{anchor}{HASH}"),
+                "8106".to_string(),
+            ]);
+            // The version of a hard fork is itself read in either length form.
+            let definite: GovAction = decode_all(&hex::decode("8301f6820b01").unwrap());
+            let indefinite: GovAction = decode_all(&hex::decode("9f01f69f0b01ffff").unwrap());
+            assert_eq!(definite, indefinite);
+            assert_eq!(definite, GovAction::HardForkInitiation(None, (11, 1)));
+        }
+
+        #[test]
+        fn reference_scripts_read_either_length_form() {
+            use super::super::ScriptRef;
+
+            assert_reads_either_length_form::<ScriptRef>(&[
+                "8200820500".to_string(),
+                "8201434e4d01".to_string(),
+                "8202434e4d01".to_string(),
+                "8203434e4d01".to_string(),
+            ]);
+            // A native script keeps its bytes as written, whatever the pair.
+            let script: ScriptRef = decode_all(&[0x9f, 0x00, 0x9f, 0x05, 0x00, 0xff, 0xff]);
+            match script {
+                ScriptRef::NativeScript(script) => {
+                    assert_eq!(script.raw_cbor(), [0x9f, 0x05, 0x00, 0xff])
+                }
+                other => panic!("expected a native script, got {other:?}"),
+            }
+            assert!(
+                minicbor::decode::<ScriptRef>(&hex::decode("9f04434e4d01ff").unwrap()).is_err()
+            );
+        }
+
+        #[test]
+        fn a_drep_reads_either_length_form() {
+            assert_reads_either_length_form::<DRep>(&[
+                format!("8200{HASH}"),
+                format!("8201{HASH}"),
+                "8102".to_string(),
+                "8103".to_string(),
+            ]);
+        }
+
+        #[test]
+        fn a_voter_reads_either_length_form() {
+            assert_reads_either_length_form::<Voter>(&[
+                format!("8200{HASH}"),
+                format!("8201{HASH}"),
+                format!("8202{HASH}"),
+                format!("8203{HASH}"),
+                format!("8204{HASH}"),
+            ]);
+        }
+
+        /// Decodes a generated transaction body that ends exactly where its bytes do.
+        fn generated_body(hex: &str) -> TransactionBody<'static> {
+            let bytes: &'static [u8] = Box::leak(hex::decode(hex).unwrap().into_boxed_slice());
+            let mut d = minicbor::Decoder::new(bytes);
+            let body = d
+                .decode()
+                .unwrap_or_else(|e| panic!("the body must decode: {e}"));
+            assert_eq!(
+                d.position(),
+                bytes.len(),
+                "the body must be read to its end"
+            );
+            body
+        }
+
+        #[test]
+        fn generated_enums_in_indefinite_arrays_decode() {
+            let body = generated_body(include_str!(
+                "../../../test_data/dijkstra-generated/body-credential-indefinite.hex"
+            ));
+            assert_eq!(
+                body.certificates.unwrap().to_vec(),
+                vec![Certificate::StakeDelegation(
+                    StakeCredential::ScriptHash(
+                        "17ab434af5e4d2fcc4815897879f52d2068af2dc2630974ac0333a2b"
+                            .parse()
+                            .unwrap()
+                    ),
+                    "bc7069ba4ab9909c4b1517f3bd9ccbb45b075569c163820971dbe63e"
+                        .parse()
+                        .unwrap(),
+                )]
+            );
+
+            let body = generated_body(include_str!(
+                "../../../test_data/dijkstra-generated/body-drep-indefinite.hex"
+            ));
+            let dreps: Vec<_> = body
+                .certificates
+                .unwrap()
+                .to_vec()
+                .into_iter()
+                .map(|certificate| match certificate {
+                    Certificate::VoteRegDeleg(_, drep, _) => drep,
+                    other => panic!("{other:?} is not a vote delegation"),
+                })
+                .collect();
+            assert_eq!(dreps, vec![DRep::NoConfidence, DRep::Abstain]);
+
+            let body = generated_body(include_str!(
+                "../../../test_data/dijkstra-generated/body-datum-option-indefinite.hex"
+            ));
+            let datums: Vec<_> = body
+                .outputs
+                .iter()
+                .map(|output| match output {
+                    TransactionOutput::PostAlonzo(output) => output.datum_option.clone().unwrap(),
+                    TransactionOutput::Legacy(_) => panic!("the outputs are in map form"),
+                })
+                .collect();
+            assert!(matches!(
+                &*datums[0],
+                DatumOption::Hash(hash)
+                    if hash.to_string() == "f76479ff10b1f158e4b6c98049836b3bd0abe3fcceab1a5d646fdaa8f0d312fb"
+            ));
+            assert!(matches!(
+                &*datums[1],
+                DatumOption::Data(CborWrap(data)) if data.raw_cbor() == [0x80]
+            ));
+
+            let body = generated_body(include_str!(
+                "../../../test_data/dijkstra-generated/body-voter-indefinite.hex"
+            ));
+            let voters: Vec<_> = body.voting_procedures.unwrap().into_keys().collect();
+            assert_eq!(
+                voters,
+                vec![Voter::ConstitutionalCommitteeKey(
+                    "7ff244d677b8920e733c5117a58478eb164d06298ca4bde583ac1e76"
+                        .parse()
+                        .unwrap()
+                )]
+            );
+        }
+
+        #[test]
+        fn a_relay_in_an_indefinite_array_reads_to_its_break() {
+            let bytes = hex::decode(include_str!(
+                "../../../test_data/dijkstra-generated/relay-indefinite.hex"
+            ))
+            .unwrap();
+            let relay: Relay = decode_all(&bytes);
+            assert_eq!(
+                relay,
+                Relay::MultiHostName("\u{241a}\u{3bdc1}\u{d0}".to_string())
+            );
+        }
+
+        #[test]
+        fn a_rational_in_an_indefinite_array_reads_to_its_break() {
+            let ratio: RationalNumber = decode_all(&hex::decode("d81e9f0102ff").unwrap());
+            assert_eq!(
+                ratio,
+                RationalNumber {
+                    numerator: 1,
+                    denominator: 2
+                }
+            );
+        }
+
+        #[test]
+        fn governance_ending_in_an_absent_value_reencodes_as_the_ledger_wrote_it() {
+            let bytes = hex::decode(include_str!(
+                "../../../test_data/dijkstra-generated/body-governance-ending-in-null.hex"
+            ))
+            .unwrap();
+            let body: TransactionBody = minicbor::decode(&bytes).unwrap();
+
+            let votes = body.voting_procedures.as_ref().unwrap();
+            let (_, procedures) = votes.iter().next().unwrap();
+            let (id, procedure) = procedures.iter().next().unwrap();
+            assert_eq!(id.action_index, 41156);
+            assert_eq!(procedure.vote, Vote::Abstain);
+            assert_eq!(procedure.anchor, None);
+
+            let actions: Vec<_> = body
+                .proposal_procedures
+                .as_ref()
+                .unwrap()
+                .iter()
+                .map(|proposal| &proposal.gov_action)
+                .collect();
+            assert!(matches!(
+                actions[0],
+                GovAction::NewConstitution(
+                    Some(_),
+                    Constitution {
+                        guardrail_script: None,
+                        ..
+                    }
+                )
+            ));
+            assert!(matches!(
+                actions[1],
+                GovAction::ParameterChange(None, _, None)
+            ));
+            assert!(matches!(
+                actions[2],
+                GovAction::TreasuryWithdrawals(_, None)
+            ));
+            assert!(matches!(actions[3], GovAction::NoConfidence(None)));
+            assert_eq!(
+                hex::encode(minicbor::to_vec(&body).unwrap()),
+                hex::encode(&bytes)
+            );
         }
     }
 
@@ -826,6 +1174,40 @@ mod tests {
 
             assert!(bytes.eq(&bytes2), "re-encoded bytes didn't match original");
         }
+    }
+
+    #[test]
+    fn certificates_ending_in_an_absent_value_reencode_as_the_ledger_wrote_them() {
+        let bytes = hex::decode(include_str!(
+            "../../../test_data/dijkstra-generated/body-certificates-ending-in-null.hex"
+        ))
+        .unwrap();
+        let body: TransactionBody = minicbor::decode(&bytes).unwrap();
+
+        let certificates = body.certificates.as_ref().unwrap();
+        assert!(matches!(
+            certificates[0],
+            Certificate::PoolRegistration {
+                pool_metadata: None,
+                ..
+            }
+        ));
+        assert!(matches!(
+            certificates[1],
+            Certificate::ResignCommitteeCold(_, None)
+        ));
+        assert!(matches!(
+            certificates[2],
+            Certificate::RegDRepCert(_, 12887877104563797838, None)
+        ));
+        assert!(matches!(
+            certificates[3],
+            Certificate::UpdateDRepCert(_, None)
+        ));
+        assert_eq!(
+            hex::encode(minicbor::to_vec(&body).unwrap()),
+            hex::encode(&bytes)
+        );
     }
 
     // #[test]

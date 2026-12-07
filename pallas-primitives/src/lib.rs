@@ -60,6 +60,7 @@
 //!
 //! [`pallas`]: https://crates.io/crates/pallas
 
+mod flat_enum;
 mod framework;
 mod metadatum;
 mod native_script;
@@ -88,8 +89,9 @@ pub use pallas_codec::utils::{
 };
 pub use pallas_crypto::hash::Hash;
 
+use num_bigint as big;
 use pallas_codec::minicbor::{self, Decode, Encode, data::Tag};
-use pallas_codec::utils::decode_text_def_or_indef;
+use pallas_codec::utils::{decode_text_def_or_indef, skip_array_rest};
 use serde::{Deserialize, Serialize};
 
 use std::collections::BTreeMap;
@@ -280,6 +282,33 @@ pub type PositiveInterval = RationalNumber;
 /// Protocol version: `(major, minor)`.
 pub type ProtocolVersion = (u64, u64);
 
+/// Decoders for a [`ProtocolVersion`] field written as an array of either length form.
+pub(crate) mod protocol_version {
+    use super::ProtocolVersion;
+    use pallas_codec::minicbor::{self, data::Type, decode::Error};
+    use pallas_codec::utils::decode_array;
+
+    /// Decodes a [`ProtocolVersion`].
+    pub fn decode<Ctx>(
+        d: &mut minicbor::Decoder<'_>,
+        ctx: &mut Ctx,
+    ) -> Result<ProtocolVersion, Error> {
+        decode_array(d, |a| Ok((a.decode_with(ctx)?, a.decode_with(ctx)?)))
+    }
+
+    /// Decodes an optional [`ProtocolVersion`], reading a null as `None`.
+    pub fn decode_option<Ctx>(
+        d: &mut minicbor::Decoder<'_>,
+        ctx: &mut Ctx,
+    ) -> Result<Option<ProtocolVersion>, Error> {
+        if d.datatype()? == Type::Null {
+            d.skip()?;
+            return Ok(None);
+        }
+        decode(d, ctx).map(Some)
+    }
+}
+
 /// On-chain rational number, encoded as a CBOR tag-30 array of `[num, den]`.
 #[derive(Serialize, Deserialize, Debug, PartialEq, Eq, Clone)]
 pub struct RationalNumber {
@@ -289,15 +318,103 @@ pub struct RationalNumber {
     pub denominator: u64,
 }
 
+// The ledger reads a rational (`decodeRationalWithTag`) as a definite or an
+// indefinite-length array of two integers of any size, big integers under
+// tags 2 and 3 included, and reduces the fraction before checking that it
+// fits. Numerator and denominator that already fit are kept as written.
 impl<'b, C> minicbor::decode::Decode<'b, C> for RationalNumber {
-    fn decode(d: &mut minicbor::Decoder<'b>, ctx: &mut C) -> Result<Self, minicbor::decode::Error> {
-        // TODO: Enforce tag == 30 & array of size 2
+    fn decode(d: &mut minicbor::Decoder<'b>, _: &mut C) -> Result<Self, minicbor::decode::Error> {
+        // TODO: Enforce tag == 30
         d.tag()?;
-        d.array()?;
+        let start = d.position();
+        let len = d.array()?;
+        let numerator = decode_integer(d)?;
+        let denominator = decode_integer(d)?;
+        skip_array_rest(d, len, 2)?;
+
+        let fits = |n: &big::BigInt, d: &big::BigInt| {
+            Some((u64::try_from(n).ok()?, u64::try_from(d).ok()?))
+        };
+        let (numerator, denominator) = fits(&numerator, &denominator)
+            .or_else(|| {
+                let (n, d) = reduce(numerator, denominator)?;
+                fits(&n, &d)
+            })
+            .ok_or_else(|| {
+                minicbor::decode::Error::message("rational out of the range of u64").at(start)
+            })?;
+
         Ok(RationalNumber {
-            numerator: d.decode_with(ctx)?,
-            denominator: d.decode_with(ctx)?,
+            numerator,
+            denominator,
         })
+    }
+}
+
+/// Decodes a CBOR integer of any size: major types 0 and 1, or a big integer
+/// under tag 2 (non-negative) or tag 3 (negative).
+fn decode_integer(d: &mut minicbor::Decoder<'_>) -> Result<big::BigInt, minicbor::decode::Error> {
+    use minicbor::data::{IanaTag, Type};
+
+    match d.datatype()? {
+        Type::Tag => {
+            let start = d.position();
+            let tag = d.tag()?;
+            let mut bytes = Vec::new();
+            for chunk in d.bytes_iter()? {
+                bytes.extend_from_slice(chunk?);
+            }
+            let magnitude = big::BigInt::from(big::BigUint::from_bytes_be(&bytes));
+            if tag == Tag::from(IanaTag::PosBignum) {
+                Ok(magnitude)
+            } else if tag == Tag::from(IanaTag::NegBignum) {
+                Ok(big::BigInt::from(-1) - magnitude)
+            } else {
+                Err(minicbor::decode::Error::message("expected an integer").at(start))
+            }
+        }
+        _ => Ok(big::BigInt::from(i128::from(d.int()?))),
+    }
+}
+
+/// The most division steps Euclid's algorithm is given. A fraction whose
+/// lowest terms fit in `u64` never needs more than 93: the steps depend only
+/// on the reduced pair, and the slowest pairs are consecutive Fibonacci
+/// numbers, of which the largest below 2^64 are the 92nd and 93rd.
+const MAX_REDUCE_STEPS: usize = 128;
+
+/// The fraction in lowest terms with a positive denominator, as Haskell's
+/// `%` gives it; `None` for a zero denominator, or once it is certain that
+/// the lowest terms do not fit in `u64`.
+///
+/// Every quotient Euclid's algorithm finds is at most the larger of the two
+/// reduced terms, so a quotient of more than 64 bits, like a step past
+/// [`MAX_REDUCE_STEPS`], means the result is out of range. Stopping there
+/// keeps the work linear in the size of the input.
+fn reduce(numerator: big::BigInt, denominator: big::BigInt) -> Option<(big::BigInt, big::BigInt)> {
+    let (mut a, mut b) = (
+        numerator.magnitude().clone(),
+        denominator.magnitude().clone(),
+    );
+    if b.bits() == 0 {
+        return None;
+    }
+    let mut steps = 0;
+    while b.bits() != 0 {
+        if steps == MAX_REDUCE_STEPS || a.bits().saturating_sub(b.bits()) > 65 {
+            return None;
+        }
+        steps += 1;
+        let r = &a % &b;
+        a = b;
+        b = r;
+    }
+    let gcd = big::BigInt::from(a);
+    let (n, d) = (numerator / &gcd, denominator / &gcd);
+    if d.sign() == big::Sign::Minus {
+        Some((-n, -d))
+    } else {
+        Some((n, d))
     }
 }
 
@@ -328,24 +445,32 @@ pub enum Relay {
 
 impl<'b, C> minicbor::decode::Decode<'b, C> for Relay {
     fn decode(d: &mut minicbor::Decoder<'b>, ctx: &mut C) -> Result<Self, minicbor::decode::Error> {
-        d.array()?;
+        let len = d.array()?;
         let variant = d.u16()?;
 
-        match variant {
-            0 => Ok(Relay::SingleHostAddr(
-                d.decode_with(ctx)?,
-                d.decode_with(ctx)?,
-                d.decode_with(ctx)?,
-            )),
-            1 => Ok(Relay::SingleHostName(
-                d.decode_with(ctx)?,
-                decode_text_def_or_indef(d, ctx)?,
-            )),
-            2 => Ok(Relay::MultiHostName(decode_text_def_or_indef(d, ctx)?)),
-            _ => Err(minicbor::decode::Error::message(
-                "invalid variant id for Relay",
-            )),
-        }
+        let (relay, read) = match variant {
+            0 => (
+                Relay::SingleHostAddr(
+                    d.decode_with(ctx)?,
+                    d.decode_with(ctx)?,
+                    d.decode_with(ctx)?,
+                ),
+                4,
+            ),
+            1 => (
+                Relay::SingleHostName(d.decode_with(ctx)?, decode_text_def_or_indef(d, ctx)?),
+                3,
+            ),
+            2 => (Relay::MultiHostName(decode_text_def_or_indef(d, ctx)?), 2),
+            _ => {
+                return Err(minicbor::decode::Error::message(
+                    "invalid variant id for Relay",
+                ));
+            }
+        };
+
+        skip_array_rest(d, len, read)?;
+        Ok(relay)
     }
 }
 
@@ -390,9 +515,7 @@ pub type RewardAccount = Bytes;
 /// Hash of a script (Blake2b-224).
 pub type ScriptHash = Hash<28>;
 
-#[derive(
-    Serialize, Deserialize, Debug, PartialEq, PartialOrd, Eq, Ord, Clone, Hash, Encode, Decode,
-)]
+#[derive(Serialize, Deserialize, Debug, PartialEq, PartialOrd, Eq, Ord, Clone, Hash, Encode)]
 // !! NOTE / IMPORTANT !!
 // It is tempting to swap the order of the two constructors so that AddrKeyHash
 // comes first. This indeed nicely maps the binary representation which
@@ -413,6 +536,11 @@ pub enum StakeCredential {
     #[n(0)]
     AddrKeyhash(#[n(0)] AddrKeyhash),
 }
+
+flat_enum::decode_flat_enum!(StakeCredential,
+    0 => AddrKeyhash(hash),
+    1 => ScriptHash(hash),
+);
 
 /// Index of a transaction within its containing block.
 pub type TransactionIndex = u32;
@@ -460,7 +588,7 @@ pub type VrfKeyhash = Hash<32>;
 
 #[cfg(test)]
 mod tests {
-    use super::{PoolMetadata, Relay};
+    use super::{PoolMetadata, RationalNumber, Relay};
     use pallas_codec::minicbor;
 
     const ABC: [&str; 2] = ["63616263", "7f6161626263ff"];
@@ -485,6 +613,143 @@ mod tests {
             let raw = hex::decode(format!("8202{name}")).unwrap();
             let relay: Relay = minicbor::decode(&raw).unwrap();
             assert_eq!(relay, Relay::MultiHostName("abc".into()), "{name}");
+        }
+    }
+
+    #[test]
+    fn rationals_decode_as_the_ledger_reads_them() {
+        let two_70 = format!("c249 40{}", "00".repeat(8));
+        let two_71 = format!("c249 80{}", "00".repeat(8));
+        let cases = [
+            ("820102", (1, 2)),
+            ("9f0102ff", (1, 2)),
+            // Kept as written when both fit.
+            ("820204", (2, 4)),
+            ("9f0204ff", (2, 4)),
+            ("82c2410102", (1, 2)),
+            // Negative, or too large, then reduced.
+            ("822021", (1, 2)),
+            ("9f2021ff", (1, 2)),
+            ("82c3410021", (1, 2)),
+            (&format!("82{two_70}{two_71}"), (1, 2)),
+            (&format!("9f{two_70}{two_71}ff"), (1, 2)),
+            (
+                &format!("82{two_70}c2490{}", "1".to_string() + &"00".repeat(8)),
+                (64, 1),
+            ),
+        ];
+        for (pair, (numerator, denominator)) in cases {
+            let cbor = hex::decode(format!("d81e{pair}").replace(' ', "")).unwrap();
+            let rational: RationalNumber = minicbor::decode(&cbor).expect(pair);
+            assert_eq!(
+                rational,
+                RationalNumber {
+                    numerator,
+                    denominator
+                },
+                "{pair}"
+            );
+        }
+
+        for pair in [
+            // Out of range once reduced, negative, or a zero denominator
+            // that has to be reduced.
+            format!("8201{two_70}"),
+            "822002".to_string(),
+            "822000".to_string(),
+            // Short of two integers, or not closed.
+            "9f01ff".to_string(),
+            "9f0102".to_string(),
+            "82c4410102".to_string(),
+        ] {
+            let cbor = hex::decode(format!("d81e{pair}").replace(' ', "")).unwrap();
+            assert!(minicbor::decode::<RationalNumber>(&cbor).is_err(), "{pair}");
+        }
+
+        // Encoding writes the definite form of the value kept.
+        let rational: RationalNumber =
+            minicbor::decode(&hex::decode("d81e9f2021ff").unwrap()).unwrap();
+        assert_eq!(
+            minicbor::to_vec(&rational).unwrap(),
+            hex::decode("d81e820102").unwrap()
+        );
+    }
+
+    /// A rational of two big integers, `d81e82 c2.. c2..`.
+    fn big_rational(numerator: &num_bigint::BigUint, denominator: &num_bigint::BigUint) -> Vec<u8> {
+        let mut cbor = vec![0xd8, 0x1e, 0x82];
+        for n in [numerator, denominator] {
+            let bytes = n.to_bytes_be();
+            cbor.push(0xc2);
+            cbor.push(0x5a);
+            cbor.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
+            cbor.extend_from_slice(&bytes);
+        }
+        cbor
+    }
+
+    #[test]
+    fn large_rationals_reduce_in_bounded_work() {
+        use num_bigint::BigUint;
+
+        // The two largest consecutive Fibonacci numbers below 2^64 take the
+        // most steps of any pair that fits.
+        let (mut a, mut b) = (1u64, 1u64);
+        while let Some(c) = a.checked_add(b) {
+            (a, b) = (b, c);
+        }
+        let factor = (BigUint::from(1u8) << 20_000) + 12_345u32;
+        for (numerator, denominator) in [(a, b), (b, a), (0, b), (u64::MAX, 1), (1, u64::MAX)] {
+            let cbor = big_rational(&(&factor * numerator), &(&factor * denominator));
+            let rational: RationalNumber = minicbor::decode(&cbor).unwrap();
+            let expected = if numerator == 0 {
+                (0, 1)
+            } else {
+                (numerator, denominator)
+            };
+            assert_eq!((rational.numerator, rational.denominator), expected);
+        }
+
+        // Pairs that cannot fit are refused without running to the end:
+        // consecutive Fibonacci numbers far past 2^64, a quotient too wide,
+        // and one that only shows up after the first step.
+        let (mut x, mut y) = (BigUint::from(1u8), BigUint::from(1u8));
+        while y.bits() < 60_000 {
+            let z = &x + &y;
+            x = y;
+            y = z;
+        }
+        let one = BigUint::from(1u8);
+        let wide = &one << 60_000;
+        for (numerator, denominator) in [
+            (&x, &y),
+            (&y, &x),
+            (&wide, &(&one << 100)),
+            (&(&wide + &one), &wide),
+        ] {
+            let started = std::time::Instant::now();
+            let cbor = big_rational(numerator, denominator);
+            assert!(minicbor::decode::<RationalNumber>(&cbor).is_err());
+            assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        }
+    }
+
+    #[test]
+    fn a_rational_reads_its_denominator_past_the_end_of_a_short_definite_array() {
+        let mut d = minicbor::Decoder::new(&[0xd8, 0x1e, 0x81, 0x01, 0x02]);
+        let rational: RationalNumber = d.decode().unwrap();
+        assert_eq!((rational.numerator, rational.denominator), (1, 2));
+        assert_eq!(d.position(), 5);
+    }
+
+    #[test]
+    fn a_version_of_two_numbers_decodes_in_either_length_form() {
+        for version in ["82031a8a26c280", "9f031a8a26c280ff"] {
+            let raw = hex::decode(version).unwrap();
+            let mut d = minicbor::Decoder::new(&raw);
+            let decoded = super::protocol_version::decode(&mut d, &mut ()).unwrap();
+            assert_eq!(decoded, (3, 2317795968), "{version}");
+            assert_eq!(d.position(), raw.len(), "{version}");
         }
     }
 }

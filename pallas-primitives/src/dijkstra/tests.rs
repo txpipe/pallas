@@ -1792,3 +1792,77 @@ fn an_account_balance_interval_is_two_elements_or_none() {
         );
     }
 }
+
+// The same items as a definite then an indefinite array.
+fn both_lengths(items: u8, body: &[u8]) -> [Vec<u8>; 2] {
+    assert!(items < 24);
+    let mut definite = vec![0x80 + items];
+    definite.extend_from_slice(body);
+    let mut indefinite = vec![0x9f];
+    indefinite.extend_from_slice(body);
+    indefinite.push(0xff);
+    [definite, indefinite]
+}
+
+#[test]
+fn governance_actions_and_scripts_decode_in_either_array_length() {
+    use super::{GovAction, ScriptRef};
+
+    for (items, body) in [
+        (3, "01f6820b00".to_string()),
+        (3, "01f69f0c00ff".to_string()),
+        (2, "03f6".to_string()),
+        (1, "06".to_string()),
+    ] {
+        let [definite, indefinite] = both_lengths(items, &hex::decode(&body).unwrap());
+        let a: GovAction = minicbor::decode(&definite).expect(&body);
+        let b: GovAction = minicbor::decode(&indefinite).expect(&body);
+        assert_eq!(a, b, "{body}");
+    }
+
+    for body in ["009f0500ff", "04434e4d01"] {
+        let [definite, indefinite] = both_lengths(2, &hex::decode(body).unwrap());
+        let a: ScriptRef = minicbor::decode(&definite).expect(body);
+        let b: ScriptRef = minicbor::decode(&indefinite).expect(body);
+        assert_eq!(a, b, "{body}");
+    }
+}
+
+#[test]
+fn certificates_decode_in_either_array_length() {
+    let credential = format!("8200581c{}", "22".repeat(28));
+    for body in [format!("07{credential}00"), format!("09{credential}8102")] {
+        let [definite, indefinite] = both_lengths(3, &hex::decode(&body).unwrap());
+        let a: Certificate = minicbor::decode(&definite).expect(&body);
+        let b: Certificate = minicbor::decode(&indefinite).expect(&body);
+        assert_eq!(a, b, "{body}");
+
+        let mut list = vec![0x82];
+        list.extend_from_slice(&indefinite);
+        list.extend_from_slice(&definite);
+        let both: Vec<Certificate> = minicbor::decode(&list).expect(&body);
+        assert_eq!(both.len(), 2);
+    }
+}
+
+#[test]
+fn a_certificate_is_read_to_the_end_of_its_array() {
+    let credential = format!("8200581c{}", "22".repeat(28));
+    // An item past the fields, and a missing optional anchor, in either form.
+    for (list, expected) in [
+        (format!("82 84 07{credential}00 f6 83 07{credential}00"), 2),
+        (
+            format!("82 9f 07{credential}00 f6 ff 83 07{credential}00"),
+            2,
+        ),
+        (format!("82 82 12{credential} 83 07{credential}00"), 2),
+        (format!("82 9f 12{credential} ff 83 07{credential}00"), 2),
+    ] {
+        let cbor = hex::decode(list.replace(' ', "")).unwrap();
+        let certificates: Vec<Certificate> = minicbor::decode(&cbor).expect(&list);
+        assert_eq!(certificates.len(), expected, "{list}");
+    }
+    // A required field is not read from past the end of the array.
+    let short = hex::decode(format!("82 82 07{credential} 00").replace(' ', "")).unwrap();
+    assert!(minicbor::decode::<Vec<Certificate>>(&short).is_err());
+}
