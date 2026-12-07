@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.5.2] - 2026-12-07
+
+### 🐛 Bug Fixes
+
+- *(primitives)* Read arrays of either length form (#912)
+
 ## [1.5.1] - 2026-11-28
 
 ### 🐛 Bug Fixes
@@ -9,6 +15,10 @@ All notable changes to this project will be documented in this file.
 - *(validate)* Reject vkey witnesses of the wrong length instead of panicking (#887)
 - *(validate)* Verify vkey witnesses with the node's strict Ed25519 rules (#888)
 - *(validate)* Check every unclaimed vkey witness, not only the first (#889)
+
+### ⚙️ Miscellaneous Tasks
+
+- Release v1.5.1
 
 ## [1.5.0] - 2026-11-26
 
