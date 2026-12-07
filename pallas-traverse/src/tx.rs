@@ -39,17 +39,17 @@ impl<'b> MultiEraTx<'b> {
     }
 
     #[cfg(feature = "unstable")]
-    pub fn from_dijkstra(tx: &'b dijkstra::BlockTransaction<'b>) -> Self {
+    pub fn from_dijkstra(tx: &'b dijkstra::Tx<'b>) -> Self {
         Self::Dijkstra(Box::new(Cow::Borrowed(tx)))
     }
 
     #[cfg(feature = "unstable")]
     pub fn from_dijkstra_sub(
         tx: &'b dijkstra::SubTransaction<'b>,
-        top: &'b dijkstra::BlockTransaction<'b>,
+        top: &'b dijkstra::Tx<'b>,
     ) -> Self {
         let top = TopLevelFacts {
-            success: top.success,
+            success: MultiEraTx::from_dijkstra(top).is_valid(),
             plutus_data: top
                 .transaction_witness_set
                 .plutus_data
@@ -104,14 +104,11 @@ impl<'b> MultiEraTx<'b> {
             Era::Dijkstra => match probe::tx_shape(cbor) {
                 probe::TxShape::DijkstraMempool | probe::TxShape::ValidityThird => {
                     let tx: dijkstra::MempoolTransaction = minicbor::decode(cbor)?;
-                    Ok(MultiEraTx::Dijkstra(Box::new(Cow::Owned(
-                        dijkstra::BlockTransaction::from(tx),
-                    ))))
+                    Ok(MultiEraTx::Dijkstra(Box::new(Cow::Owned(tx.into()))))
                 }
                 probe::TxShape::DijkstraBlock | probe::TxShape::Other => {
-                    let tx = minicbor::decode(cbor)?;
-                    let tx = Box::new(Cow::Owned(tx));
-                    Ok(MultiEraTx::Dijkstra(tx))
+                    let tx: dijkstra::BlockTransaction = minicbor::decode(cbor)?;
+                    Ok(MultiEraTx::Dijkstra(Box::new(Cow::Owned(tx.into()))))
                 }
             },
         }
@@ -121,20 +118,38 @@ impl<'b> MultiEraTx<'b> {
     /// the most recent and returning on first success, or None if none are
     /// successful
     ///
-    /// Dijkstra is recognised by its block form, four elements with the
-    /// validity flag last, which is the one shape no other era writes. Its
-    /// three element mempool form is the same shape a Shelley, Allegra or Mary
-    /// transaction takes, so this entry point does not distinguish it and
-    /// decodes it only when the caller names the era.
+    /// With the `unstable` feature, the top-level CBOR layout selects between
+    /// Dijkstra and earlier eras before decoding: `[body, witnesses, aux, bool]`
+    /// decodes as a Dijkstra block transaction, `[body, witnesses, aux]` as a
+    /// Dijkstra mempool transaction (Shelley to Mary wrote that shape too, but
+    /// pallas has no decoder for it outside Dijkstra), and `[body, witnesses,
+    /// bool, aux]` goes to Conway, Babbage and Alonzo. Dijkstra's legacy
+    /// mempool form `[body, witnesses, true, aux]` therefore stays with the
+    /// earlier eras; use `decode_for_era` to read it as Dijkstra.
     pub fn decode(cbor: &'b [u8]) -> Result<Self, Error> {
         #[cfg(feature = "unstable")]
         match probe::tx_shape(cbor) {
             probe::TxShape::DijkstraBlock => {
-                return Self::decode_for_era(Era::Dijkstra, cbor).map_err(Error::invalid_cbor);
+                return match minicbor::decode::<dijkstra::BlockTransaction>(cbor) {
+                    Ok(tx) => Ok(MultiEraTx::Dijkstra(Box::new(Cow::Owned(tx.into())))),
+                    Err(_) => Err(Error::unknown_cbor(cbor)),
+                };
             }
-            probe::TxShape::DijkstraMempool
-            | probe::TxShape::ValidityThird
-            | probe::TxShape::Other => (),
+            probe::TxShape::DijkstraMempool => {
+                return match minicbor::decode::<dijkstra::MempoolTransaction>(cbor) {
+                    Ok(tx) if !tx.is_valid_supplied => {
+                        Ok(MultiEraTx::Dijkstra(Box::new(Cow::Owned(tx.into()))))
+                    }
+                    _ => Err(Error::unknown_cbor(cbor)),
+                };
+            }
+            probe::TxShape::ValidityThird => {}
+            probe::TxShape::Other => {
+                return match minicbor::decode(cbor) {
+                    Ok(tx) => Ok(MultiEraTx::Byron(Box::new(Cow::Owned(tx)))),
+                    Err(_) => Err(Error::unknown_cbor(cbor)),
+                };
+            }
         }
 
         if let Ok(tx) = minicbor::decode(cbor) {
@@ -1029,7 +1044,9 @@ impl<'b> MultiEraTx<'b> {
     }
 
     /// Returns the producer's verdict on the transaction, which for a sub
-    /// transaction is the verdict on the transaction whose body lists it.
+    /// transaction is the verdict on the transaction whose body lists it. A
+    /// Dijkstra transaction read in the mempool form carries no verdict and is
+    /// reported valid.
     pub fn is_valid(&self) -> bool {
         match self {
             MultiEraTx::AlonzoCompatible(x, _) => x.success,
@@ -1037,7 +1054,21 @@ impl<'b> MultiEraTx<'b> {
             MultiEraTx::Byron(_) => true,
             MultiEraTx::Conway(x) => x.success,
             #[cfg(feature = "unstable")]
-            MultiEraTx::Dijkstra(x) => x.success,
+            MultiEraTx::Dijkstra(x) => match x.form {
+                dijkstra::TxForm::Block { success } => success,
+                // TODO: a Dijkstra mempool transaction is reported valid,
+                // which may be wrong. The node admits a phase 2 invalid
+                // transaction from a remote peer with its flag set to false,
+                // so its collateral is collected, but CIP-0167 removed the
+                // flag from the mempool encoding, so LocalTxMonitor serves
+                // such a transaction without its verdict. Valid is the
+                // ledger's reading of a flagless transaction and the only
+                // answer the bytes allow. The verdict shows up once the
+                // transaction is in an endorser block or a ranking block.
+                // Drop this assumption if N2C ever exposes the node's
+                // verdict on mempool transactions; nothing plans it yet.
+                dijkstra::TxForm::Mempool => true,
+            },
             #[cfg(feature = "unstable")]
             MultiEraTx::DijkstraSub(_, top) => top.success,
         }
@@ -1170,7 +1201,7 @@ impl<'b> MultiEraTx<'b> {
     }
 
     #[cfg(feature = "unstable")]
-    pub fn as_dijkstra(&self) -> Option<&dijkstra::BlockTransaction<'_>> {
+    pub fn as_dijkstra(&self) -> Option<&dijkstra::Tx<'_>> {
         match self {
             MultiEraTx::Dijkstra(x) => Some(x),
             _ => None,
@@ -1178,7 +1209,7 @@ impl<'b> MultiEraTx<'b> {
     }
 
     /// A Dijkstra sub transaction reports the Dijkstra era but is not a
-    /// `BlockTransaction`, so `as_dijkstra` returns nothing for one and this
+    /// `dijkstra::Tx`, so `as_dijkstra` returns nothing for one and this
     /// method is how a caller reaches it.
     #[cfg(feature = "unstable")]
     pub fn as_dijkstra_sub(&self) -> Option<&dijkstra::SubTransaction<'_>> {
@@ -1192,7 +1223,7 @@ impl<'b> MultiEraTx<'b> {
 #[cfg(all(test, feature = "unstable"))]
 mod tests {
     use super::*;
-    use crate::{MultiEraBlock, probe::TxShape, testing};
+    use crate::{MultiEraBlock, testing};
     use pallas_crypto::hash::Hasher;
 
     fn fixture_tx(block_str: &str) -> Vec<u8> {
@@ -1208,8 +1239,6 @@ mod tests {
             &testing::empty_witness_set(),
             None,
         );
-
-        assert_eq!(probe::tx_shape(&cbor), TxShape::DijkstraMempool);
 
         let tx = MultiEraTx::decode_for_era(Era::Dijkstra, &cbor)
             .expect("the three element form must decode");
@@ -1233,8 +1262,6 @@ mod tests {
                 valid,
             );
 
-            assert_eq!(probe::tx_shape(&cbor), TxShape::DijkstraBlock);
-
             let tx = MultiEraTx::decode_for_era(Era::Dijkstra, &cbor)
                 .expect("the four element form must decode");
 
@@ -1257,14 +1284,12 @@ mod tests {
         );
         assert_eq!(MultiEraTx::decode(&block).unwrap().era(), Era::Dijkstra);
 
-        // The three element mempool form is the shape Shelley, Allegra and
-        // Mary write too, so no era follows from it and the caller has to say.
         let mempool = testing::dijkstra_mempool_tx(
             &testing::minimal_body(),
             &testing::empty_witness_set(),
             None,
         );
-        assert!(MultiEraTx::decode(&mempool).is_err());
+        assert_eq!(MultiEraTx::decode(&mempool).unwrap().era(), Era::Dijkstra);
         assert_eq!(
             MultiEraTx::decode_for_era(Era::Dijkstra, &mempool)
                 .unwrap()
@@ -1623,11 +1648,10 @@ mod tests {
 
     /// Shelley, Allegra and Mary write `[body, witness_set, auxiliary_data/
     /// nil]`, which is Dijkstra's three element mempool rule byte for byte.
-    /// The era agnostic entry point cannot tell them apart, so it decodes
-    /// neither and leaves the three element form to a caller that names the
-    /// era.
+    /// No earlier era decodes that form, so the era agnostic entry point reads
+    /// it as Dijkstra.
     #[test]
-    fn a_three_element_transaction_is_not_guessed_as_dijkstra() {
+    fn a_three_element_transaction_is_read_as_dijkstra() {
         for tx_str in [
             include_str!("../../test_data/mary1.tx"),
             include_str!("../../test_data/shelley1.tx"),
@@ -1643,9 +1667,26 @@ mod tests {
             let three = three_element_form(tx_str);
             assert_eq!(three[0], 0x83, "the rebuild is three elements");
 
-            assert!(
-                MultiEraTx::decode(&three).is_err(),
-                "a pre Alonzo transaction must not be guessed as Dijkstra: {}",
+            for other in [
+                Era::Byron,
+                Era::Shelley,
+                Era::Allegra,
+                Era::Mary,
+                Era::Alonzo,
+                Era::Babbage,
+                Era::Conway,
+            ] {
+                assert!(
+                    MultiEraTx::decode_for_era(other, &three).is_err(),
+                    "{other:?} reads the three element form: {}",
+                    &tx_str[..16]
+                );
+            }
+
+            assert_eq!(
+                MultiEraTx::decode(&three).expect("invalid cbor").era(),
+                Era::Dijkstra,
+                "{}",
                 &tx_str[..16]
             );
 
@@ -1695,6 +1736,224 @@ mod tests {
         assert!(MultiEraTx::decode_for_era(Era::Dijkstra, &with_false).is_err());
     }
 
+    fn first_dijkstra_block_transaction<'b>(
+        block: &'b MultiEraBlock<'b>,
+    ) -> dijkstra::BlockTransaction<'b> {
+        block
+            .as_dijkstra()
+            .expect("a Dijkstra block")
+            .block_body
+            .transactions
+            .first()
+            .expect("dijkstra3 carries a transaction")
+            .clone()
+    }
+
+    #[test]
+    fn a_mempool_transaction_encodes_back_to_the_bytes_it_was_read_from() {
+        let cbor = dijkstra_block_bytes();
+        let block = MultiEraBlock::decode(&cbor).expect("invalid cbor");
+        let source = first_dijkstra_block_transaction(&block);
+        let wire = minicbor::to_vec(source.to_mempool_transaction()).expect("infallible");
+
+        let tx = MultiEraTx::decode_for_era(Era::Dijkstra, &wire)
+            .expect("the mempool form is legal Dijkstra");
+
+        assert_eq!(tx.encode(), wire);
+    }
+
+    /// Mempool form fixtures, and the block forms built from them by writing a
+    /// flag last, read through both entry points.
+    #[test]
+    fn a_transaction_encodes_back_in_the_form_it_was_read_in() {
+        for tx_str in [
+            include_str!("../../test_data/dijkstra-sub-batch.tx"),
+            include_str!("../../test_data/dijkstra-sub-output-top-datum.tx"),
+        ] {
+            let mempool = hex::decode(tx_str.trim()).expect("invalid hex");
+            assert_eq!(mempool[0], 0x83, "the fixture is the mempool form");
+            let block = |flag: u8| [&[0x84][..], &mempool[1..], &[flag]].concat();
+
+            let hash = MultiEraTx::decode_for_era(Era::Dijkstra, &mempool)
+                .expect("the mempool form is legal Dijkstra")
+                .hash();
+
+            for (form, wire, valid) in [
+                ("mempool", mempool.clone(), true),
+                ("valid block", block(0xf5), true),
+                ("invalid block", block(0xf4), false),
+            ] {
+                for tx in [
+                    MultiEraTx::decode_for_era(Era::Dijkstra, &wire).expect(form),
+                    MultiEraTx::decode(&wire).expect(form),
+                ] {
+                    assert_eq!(tx.era(), Era::Dijkstra, "{form}");
+                    assert_eq!(tx.encode(), wire, "{form}");
+                    assert_eq!(tx.is_valid(), valid, "{form}");
+                    assert_eq!(tx.hash(), hash, "{form}");
+                }
+            }
+        }
+    }
+
+    /// No Dijkstra fixture read above has auxiliary data, so without this a form
+    /// that dropped it on the way out would go unnoticed.
+    #[test]
+    fn a_transaction_with_auxiliary_data_encodes_back_in_the_form_it_was_read_in() {
+        let (body, witnesses) = (testing::minimal_body(), testing::empty_witness_set());
+        let aux = testing::post_alonzo_aux_data(&testing::native_script_pubkey(1), None);
+
+        for (form, wire) in [
+            (
+                "mempool",
+                testing::dijkstra_mempool_tx(&body, &witnesses, Some(&aux)),
+            ),
+            (
+                "valid block",
+                testing::dijkstra_block_tx(&body, &witnesses, Some(&aux), true),
+            ),
+            (
+                "invalid block",
+                testing::dijkstra_block_tx(&body, &witnesses, Some(&aux), false),
+            ),
+        ] {
+            for tx in [
+                MultiEraTx::decode_for_era(Era::Dijkstra, &wire).expect(form),
+                MultiEraTx::decode(&wire).expect(form),
+            ] {
+                assert_eq!(tx.era(), Era::Dijkstra, "{form}");
+                assert!(tx.has_aux_data(), "{form}");
+                assert_eq!(tx.encode(), wire, "{form}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_legacy_flagged_mempool_transaction_encodes_without_its_flag_as_the_node_does() {
+        let cbor = dijkstra_block_bytes();
+        let block = MultiEraBlock::decode(&cbor).expect("invalid cbor");
+        let source = first_dijkstra_block_transaction(&block);
+        let without_flag = minicbor::to_vec(source.to_mempool_transaction()).expect("infallible");
+        let mut legacy = source.to_mempool_transaction();
+        legacy.is_valid_supplied = true;
+        let with_flag = minicbor::to_vec(&legacy).expect("infallible");
+
+        let tx = MultiEraTx::decode_for_era(Era::Dijkstra, &with_flag)
+            .expect("the legacy mempool form is legal Dijkstra");
+
+        assert_eq!(tx.encode(), without_flag);
+    }
+
+    #[test]
+    fn a_block_transaction_still_encodes_in_block_form() {
+        let cbor = dijkstra_block_bytes();
+        let block = MultiEraBlock::decode(&cbor).expect("invalid cbor");
+        let source = first_dijkstra_block_transaction(&block);
+        let txs = block.txs();
+        let from_block = txs.first().expect("dijkstra3 carries a transaction");
+
+        let encoded = from_block.encode();
+
+        assert_eq!(encoded, minicbor::to_vec(&source).expect("infallible"));
+    }
+
+    #[test]
+    fn both_forms_of_one_transaction_share_hash_validity_and_size() {
+        let cbor = dijkstra_block_bytes();
+        let block = MultiEraBlock::decode(&cbor).expect("invalid cbor");
+        let txs = block.txs();
+        let from_block = txs.first().expect("dijkstra3 carries a transaction");
+        let source = first_dijkstra_block_transaction(&block);
+
+        let three = minicbor::to_vec(source.to_mempool_transaction()).expect("infallible");
+        let from_mempool = MultiEraTx::decode_for_era(Era::Dijkstra, &three)
+            .expect("the three element mempool form is legal Dijkstra");
+
+        assert_eq!(from_mempool.hash(), from_block.hash());
+        assert!(from_mempool.is_valid());
+        assert_eq!(from_mempool.size(), from_block.size());
+    }
+
+    #[test]
+    fn an_indefinite_block_form_decodes_for_the_dijkstra_era_with_its_flag() {
+        let cbor = dijkstra_block_bytes();
+        let block = MultiEraBlock::decode(&cbor).expect("invalid cbor");
+        let source = first_dijkstra_block_transaction(&block);
+        let body = source.transaction_body.raw_cbor();
+        let witnesses = source.transaction_witness_set.raw_cbor();
+        let aux: &[u8] = match &source.auxiliary_data {
+            pallas_codec::utils::Nullable::Some(aux) => aux.raw_cbor(),
+            _ => &[0xf6],
+        };
+
+        for (flag, valid) in [(0xf5, true), (0xf4, false)] {
+            let items = [body, witnesses, aux, &[flag]].concat();
+            let indefinite = [&[0x9f][..], &items, &[0xff]].concat();
+
+            let tx = MultiEraTx::decode_for_era(Era::Dijkstra, &indefinite)
+                .expect("an indefinite length block form is legal Dijkstra");
+
+            assert_eq!(tx.hash(), source.transaction_body.original_hash());
+            assert_eq!(tx.is_valid(), valid);
+        }
+    }
+
+    #[test]
+    fn a_value_neither_dijkstra_form_describes_is_rejected() {
+        let cbor = dijkstra_block_bytes();
+        let block = MultiEraBlock::decode(&cbor).expect("invalid cbor");
+        let source = first_dijkstra_block_transaction(&block);
+        let body = source.transaction_body.raw_cbor();
+        let witnesses = source.transaction_witness_set.raw_cbor();
+        let aux: &[u8] = match &source.auxiliary_data {
+            pallas_codec::utils::Nullable::Some(aux) => aux.raw_cbor(),
+            _ => &[0xf6],
+        };
+        let not_a_flag: &[u8] = &[0x01];
+
+        for (label, items) in [
+            ("no element", vec![]),
+            ("two elements", vec![body, witnesses]),
+            (
+                "a third element that is a flag",
+                vec![body, witnesses, &[0xf5]],
+            ),
+            (
+                "a fourth element that is no flag",
+                vec![body, witnesses, aux, not_a_flag],
+            ),
+            ("a false third flag", vec![body, witnesses, &[0xf4], aux]),
+        ] {
+            let definite = [&[0x80 + items.len() as u8][..], &items.concat()].concat();
+            let indefinite = [&[0x9f][..], &items.concat(), &[0xff]].concat();
+
+            for bytes in [definite, indefinite] {
+                assert!(
+                    MultiEraTx::decode_for_era(Era::Dijkstra, &bytes).is_err(),
+                    "{label}: {}",
+                    hex::encode(&bytes)
+                );
+            }
+        }
+
+        let items = [body, witnesses, aux].concat();
+        for (label, bytes) in [
+            ("a map rather than an array", [&[0xa3][..], &items].concat()),
+            ("truncated after the array head", vec![0x83]),
+            ("truncated after the body", [&[0x83][..], body].concat()),
+            (
+                "an indefinite array with no break",
+                [&[0x9f][..], &items].concat(),
+            ),
+        ] {
+            assert!(
+                MultiEraTx::decode_for_era(Era::Dijkstra, &bytes).is_err(),
+                "{label}: {}",
+                hex::encode(&bytes)
+            );
+        }
+    }
+
     #[test]
     fn an_indefinite_mempool_form_decodes_for_the_dijkstra_era() {
         let cbor = dijkstra_block_bytes();
@@ -1741,7 +2000,7 @@ mod tests {
                 definite_tx.transaction_witness_set
             );
             assert_eq!(tx.auxiliary_data, definite_tx.auxiliary_data);
-            assert!(tx.success);
+            assert!(decoded.is_valid());
         }
     }
 
@@ -1779,7 +2038,7 @@ mod tests {
     }
 
     #[test]
-    fn an_indefinite_three_element_transaction_is_not_guessed_as_dijkstra() {
+    fn an_indefinite_three_element_transaction_is_read_like_the_definite_one() {
         for tx_str in [
             include_str!("../../test_data/mary1.tx"),
             include_str!("../../test_data/shelley1.tx"),
@@ -1793,20 +2052,10 @@ mod tests {
                 MultiEraTx::decode_for_era(Era::Dijkstra, &three).expect("invalid cbor");
             assert_eq!(named.hash(), definite_named.hash(), "{}", &tx_str[..16]);
 
-            let definite = MultiEraTx::decode(&three).expect_err("the definite form is refused");
-            let decoded = MultiEraTx::decode(&indefinite)
-                .expect_err("the indefinite form is refused like the definite one");
-            assert!(
-                matches!(decoded, Error::UnknownCbor(_)),
-                "{}: {decoded}",
-                &tx_str[..16]
-            );
-            assert_eq!(
-                std::mem::discriminant(&decoded),
-                std::mem::discriminant(&definite),
-                "{}",
-                &tx_str[..16]
-            );
+            let definite = MultiEraTx::decode(&three).expect("invalid cbor");
+            let decoded = MultiEraTx::decode(&indefinite).expect("invalid cbor");
+            assert_eq!(decoded.era(), Era::Dijkstra, "{}", &tx_str[..16]);
+            assert_eq!(decoded.hash(), definite.hash(), "{}", &tx_str[..16]);
         }
     }
 
@@ -1828,6 +2077,201 @@ mod tests {
         assert_eq!(tx.hash(), definite.hash());
         assert_eq!(tx.hash(), from_block.hash());
         assert!(tx.is_valid());
+    }
+
+    #[cfg(debug_assertions)]
+    fn drain_tx_plutus_data(tx: MultiEraTx<'_>) {
+        use pallas_codec::utils::{KeyValuePairs, MaybeIndefArray};
+        use pallas_primitives::PlutusData;
+
+        let mut stack = Vec::new();
+        match tx {
+            MultiEraTx::Conway(cow) => {
+                if let Cow::Owned(tx) = *cow
+                    && let Some(datums) = tx.transaction_witness_set.unwrap().plutus_data
+                {
+                    for datum in datums.unwrap().to_vec() {
+                        stack.push(datum.unwrap());
+                    }
+                }
+            }
+            MultiEraTx::Dijkstra(cow) => {
+                if let Cow::Owned(tx) = *cow
+                    && let Some(datums) = tx.transaction_witness_set.unwrap().plutus_data
+                {
+                    for datum in datums.unwrap().into_vec() {
+                        stack.push(datum.unwrap());
+                    }
+                }
+            }
+            _ => {}
+        }
+        while let Some(node) = stack.pop() {
+            match node {
+                PlutusData::Array(MaybeIndefArray::Def(xs) | MaybeIndefArray::Indef(xs)) => {
+                    stack.extend(xs);
+                }
+                PlutusData::Map(KeyValuePairs::Def(kvs) | KeyValuePairs::Indef(kvs)) => {
+                    for (k, v) in kvs {
+                        stack.push(k);
+                        stack.push(v);
+                    }
+                }
+                PlutusData::Constr(c) => match c.fields {
+                    MaybeIndefArray::Def(xs) | MaybeIndefArray::Indef(xs) => stack.extend(xs),
+                },
+                PlutusData::BigInt(_) | PlutusData::BoundedBytes(_) => {}
+            }
+        }
+    }
+
+    fn deep_plutus_data_cbor(depth: usize, indefinite: bool) -> Vec<u8> {
+        if indefinite {
+            let mut out = Vec::with_capacity(depth * 2 + 1);
+            out.resize(depth, 0x9f);
+            out.push(0x00);
+            out.resize(depth * 2 + 1, 0xff);
+            out
+        } else {
+            let mut out = Vec::with_capacity(depth + 1);
+            out.resize(depth, 0x81);
+            out.push(0x00);
+            out
+        }
+    }
+
+    #[test]
+    fn deep_witness_plutus_data_decodes_in_either_era_family_on_a_2mib_stack() {
+        let body = testing::minimal_body();
+        let aux = testing::post_alonzo_aux_data(&testing::native_script_pubkey(1), None);
+        let expected_hash = Hasher::<256>::hash(&body);
+
+        for (nesting, indefinite_datum) in [("definite", false), ("indefinite", true)] {
+            let datum = deep_plutus_data_cbor(8_000, indefinite_datum);
+            let witnesses = testing::witness_set_with_plutus_data(&[&datum]);
+
+            let conway_valid = testing::conway_tx(&body, &witnesses, Some(&aux), true);
+            let conway_invalid = testing::conway_tx(&body, &witnesses, None, false);
+            let dijkstra_block_valid =
+                testing::dijkstra_block_tx(&body, &witnesses, Some(&aux), true);
+            let dijkstra_block_invalid = testing::dijkstra_block_tx(&body, &witnesses, None, false);
+            let dijkstra_mempool = testing::dijkstra_mempool_tx(&body, &witnesses, Some(&aux));
+
+            let cases = [
+                (
+                    "conway valid",
+                    conway_valid.clone(),
+                    Era::Conway,
+                    true,
+                    conway_valid.clone(),
+                ),
+                (
+                    "conway valid indefinite",
+                    indefinite_form(&conway_valid),
+                    Era::Conway,
+                    true,
+                    conway_valid.clone(),
+                ),
+                (
+                    "conway invalid",
+                    conway_invalid.clone(),
+                    Era::Conway,
+                    false,
+                    conway_invalid,
+                ),
+                (
+                    "dijkstra block valid",
+                    dijkstra_block_valid.clone(),
+                    Era::Dijkstra,
+                    true,
+                    dijkstra_block_valid.clone(),
+                ),
+                (
+                    "dijkstra block valid indefinite",
+                    indefinite_form(&dijkstra_block_valid),
+                    Era::Dijkstra,
+                    true,
+                    dijkstra_block_valid.clone(),
+                ),
+                (
+                    "dijkstra block invalid",
+                    dijkstra_block_invalid.clone(),
+                    Era::Dijkstra,
+                    false,
+                    dijkstra_block_invalid,
+                ),
+                (
+                    "dijkstra mempool",
+                    dijkstra_mempool.clone(),
+                    Era::Dijkstra,
+                    true,
+                    dijkstra_mempool.clone(),
+                ),
+                (
+                    "dijkstra mempool indefinite",
+                    indefinite_form(&dijkstra_mempool),
+                    Era::Dijkstra,
+                    true,
+                    dijkstra_mempool.clone(),
+                ),
+            ];
+
+            for (label, cbor, expected_era, expected_valid, expected_wire) in cases {
+                std::thread::Builder::new()
+                    .stack_size(2 * 1024 * 1024)
+                    .spawn(move || {
+                        let tx = MultiEraTx::decode(&cbor)
+                            .unwrap_or_else(|e| panic!("{nesting} {label}: {e}"));
+                        assert_eq!(tx.era(), expected_era, "{nesting} {label}");
+                        assert_eq!(tx.is_valid(), expected_valid, "{nesting} {label}");
+                        assert_eq!(tx.hash(), expected_hash, "{nesting} {label}");
+                        assert_eq!(tx.plutus_data().len(), 1, "{nesting} {label}");
+                        assert_eq!(tx.encode(), expected_wire, "{nesting} {label}");
+                        #[cfg(debug_assertions)]
+                        drain_tx_plutus_data(tx);
+                    })
+                    .expect("spawn 2 MiB thread")
+                    .join()
+                    .unwrap_or_else(|_| panic!("{nesting} {label} panicked on 2 MiB stack"));
+            }
+
+            // Explicit Era::Dijkstra entry point must also avoid speculative
+            // decoding on deep mempool and legacy flagged mempool forms.
+            for (label, cbor, expected_wire) in [
+                (
+                    "decode_for_era dijkstra block",
+                    dijkstra_block_valid.clone(),
+                    dijkstra_block_valid,
+                ),
+                (
+                    "decode_for_era dijkstra mempool",
+                    dijkstra_mempool.clone(),
+                    dijkstra_mempool.clone(),
+                ),
+                (
+                    "decode_for_era dijkstra legacy flagged",
+                    conway_valid,
+                    dijkstra_mempool,
+                ),
+            ] {
+                std::thread::Builder::new()
+                    .stack_size(2 * 1024 * 1024)
+                    .spawn(move || {
+                        let tx = MultiEraTx::decode_for_era(Era::Dijkstra, &cbor)
+                            .unwrap_or_else(|e| panic!("{nesting} {label}: {e}"));
+                        assert_eq!(tx.era(), Era::Dijkstra, "{nesting} {label}");
+                        assert!(tx.is_valid(), "{nesting} {label}");
+                        assert_eq!(tx.hash(), expected_hash, "{nesting} {label}");
+                        assert_eq!(tx.plutus_data().len(), 1, "{nesting} {label}");
+                        assert_eq!(tx.encode(), expected_wire, "{nesting} {label}");
+                        #[cfg(debug_assertions)]
+                        drain_tx_plutus_data(tx);
+                    })
+                    .expect("spawn 2 MiB thread")
+                    .join()
+                    .unwrap_or_else(|_| panic!("{nesting} {label} panicked on 2 MiB stack"));
+            }
+        }
     }
 
     type Accessor = fn(&MultiEraTx);
@@ -2069,6 +2513,32 @@ mod tests {
     }
 
     #[test]
+    fn a_sub_transaction_of_a_mempool_transaction_is_valid_and_reads_its_datums() {
+        let datum: &[u8] = &[0x01];
+        let sub = testing::sub_body_with_hashes_and_treasury(5);
+        let cbor = testing::dijkstra_mempool_tx(
+            &testing::body_with_witnessed_sub_transactions(&[(
+                &sub,
+                &testing::empty_witness_set(),
+            )]),
+            &testing::witness_set_with_plutus_data(&[datum]),
+            None,
+        );
+
+        let top = MultiEraTx::decode(&cbor).expect("the mempool form decodes");
+        let subs = top.sub_transactions();
+        let sub = subs.first().expect("body key 23 holds one sub transaction");
+
+        assert!(sub.is_valid());
+        let data: Vec<_> = sub
+            .top_level_plutus_data()
+            .iter()
+            .map(|x| x.raw_cbor())
+            .collect();
+        assert_eq!(data, [datum]);
+    }
+
+    #[test]
     fn a_sub_transaction_reads_each_top_level_datum_in_order_apart_from_its_own() {
         let (first, second, own): (&[u8], &[u8], &[u8]) = (&[0x01], &[0x02], &[0x03]);
         let sub = testing::sub_body_with_hashes_and_treasury(5);
@@ -2255,7 +2725,7 @@ mod tests {
 
         for (success, expected) in [(true, (1, 1)), (false, (0, 0))] {
             let mut flagged = parent.clone();
-            flagged.success = success;
+            flagged.form = dijkstra::TxForm::Block { success };
             let tx = MultiEraTx::from_dijkstra(&flagged);
 
             let subs = tx.sub_transactions();

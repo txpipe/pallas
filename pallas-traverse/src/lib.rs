@@ -234,9 +234,9 @@ pub enum MultiEraTx<'b> {
     Byron(Box<Cow<'b, byron::TxPayload<'b>>>),
     /// Conway transaction.
     Conway(Box<Cow<'b, conway::Tx<'b>>>),
-    /// Dijkstra transaction, whose `success` flag is written last.
+    /// Dijkstra transaction, in the block or the mempool form it was read in.
     #[cfg(feature = "unstable")]
-    Dijkstra(Box<Cow<'b, dijkstra::BlockTransaction<'b>>>),
+    Dijkstra(Box<Cow<'b, dijkstra::Tx<'b>>>),
     /// A Dijkstra sub transaction with the facts it reads from the transaction whose body lists it.
     #[cfg(feature = "unstable")]
     DijkstraSub(

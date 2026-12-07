@@ -161,7 +161,7 @@ impl<'b> MultiEraBlock<'b> {
             #[cfg(feature = "unstable")]
             MultiEraBlock::Dijkstra(x) => support::clone_dijkstra_txs(x)
                 .into_iter()
-                .map(|x| MultiEraTx::Dijkstra(Box::new(Cow::Owned(x))))
+                .map(|x| MultiEraTx::Dijkstra(Box::new(Cow::Owned(dijkstra::Tx::from(x)))))
                 .collect(),
             MultiEraBlock::EpochBoundary(_) => vec![],
         }
