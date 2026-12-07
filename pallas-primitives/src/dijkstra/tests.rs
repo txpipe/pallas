@@ -4,7 +4,7 @@ use super::{
     Guards, Header, HeaderBody, HeaderVersionInfo, MempoolTransaction, NativeScript, NonEmptySet,
     OperationalCert, PlutusData, ProposalProcedure, ProtocolParamUpdate, RationalNumber, Relay,
     ScriptRef, Set, SetArm, StakeCredential, SubTransactionBody, TransactionBody,
-    TransactionOutput, Value, Voter, VrfCert, WitnessSet,
+    TransactionOutput, Tx, Value, Voter, VrfCert, WitnessSet,
 };
 use crate::flat_enum::{assert_reads_either_length_form, decode_all};
 use crate::{BigInt, Nonce, NonceVariant};
@@ -1599,6 +1599,39 @@ fn a_pool_registration_re_encodes_each_bls_key_state() {
         encodings[1].1, encodings[2].1,
         "a nil slot and an absent slot must not encode alike"
     );
+}
+
+/// A transaction read from an indefinite array leaves the decoder past the
+/// array's break, so what follows it decodes in turn.
+#[test]
+fn an_indefinite_transaction_is_read_up_to_its_break() {
+    let bytes = hex::decode(TEST_BLOCKS[WITH_TRANSACTIONS].1).unwrap();
+    let (_, block): BlockWrapper = minicbor::decode(&bytes).unwrap();
+    let tx = block
+        .block_body
+        .transactions
+        .first()
+        .expect("this fixture must carry at least one transaction");
+    let body = tx.transaction_body.raw_cbor();
+    let witnesses = tx.transaction_witness_set.raw_cbor();
+    let aux: &[u8] = match &tx.auxiliary_data {
+        Nullable::Some(aux) => aux.raw_cbor(),
+        _ => &[0xf6],
+    };
+    let next_value = 0x07;
+
+    for (form, items) in [
+        ("mempool", vec![body, witnesses, aux]),
+        ("legacy mempool", vec![body, witnesses, &[0xf5], aux]),
+        ("block", vec![body, witnesses, aux, &[0xf5]]),
+    ] {
+        let cbor = [&[0x9f][..], &items.concat(), &[0xff, next_value]].concat();
+        let mut d = minicbor::Decoder::new(&cbor);
+
+        let _: Tx = d.decode().expect(form);
+
+        assert_eq!(d.u8().expect(form), next_value, "{form}");
+    }
 }
 
 /// No fixture carries either shape, so without this the encoder's four

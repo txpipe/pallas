@@ -1614,3 +1614,91 @@ impl<C> minicbor::Encode<C> for MempoolTransaction<'_> {
 }
 
 impl Eq for MempoolTransaction<'_> {}
+
+/// A top level transaction, with the form it was read in so that it encodes
+/// back in that form.
+#[derive(Clone, Serialize, Deserialize, Debug, PartialEq)]
+pub struct Tx<'b> {
+    pub transaction_body: KeepRaw<'b, TransactionBody<'b>>,
+    pub transaction_witness_set: KeepRaw<'b, WitnessSet<'b>>,
+    pub auxiliary_data: Nullable<KeepRaw<'b, AuxiliaryData>>,
+    pub form: TxForm,
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize, Debug, PartialEq, Eq)]
+pub enum TxForm {
+    Block {
+        /// Set by the block producer, not by the transaction author.
+        success: bool,
+    },
+    Mempool,
+}
+
+impl Eq for Tx<'_> {}
+
+impl<'b> From<BlockTransaction<'b>> for Tx<'b> {
+    fn from(tx: BlockTransaction<'b>) -> Self {
+        Tx {
+            transaction_body: tx.transaction_body,
+            transaction_witness_set: tx.transaction_witness_set,
+            auxiliary_data: tx.auxiliary_data,
+            form: TxForm::Block {
+                success: tx.success,
+            },
+        }
+    }
+}
+
+impl<'b> From<MempoolTransaction<'b>> for Tx<'b> {
+    fn from(tx: MempoolTransaction<'b>) -> Self {
+        Tx {
+            transaction_body: tx.transaction_body,
+            transaction_witness_set: tx.transaction_witness_set,
+            auxiliary_data: tx.auxiliary_data,
+            form: TxForm::Mempool,
+        }
+    }
+}
+
+/// Reads either form. The validity flag is last in the block form and absent,
+/// or third and `true`, in the mempool form, and auxiliary data is never a
+/// bool, so at most one of the two decoders accepts a given value.
+impl<'b, C> minicbor::Decode<'b, C> for Tx<'b> {
+    fn decode(d: &mut minicbor::Decoder<'b>, ctx: &mut C) -> Result<Self, minicbor::decode::Error> {
+        let start = d.position();
+
+        match d.decode_with::<C, BlockTransaction>(ctx) {
+            Ok(tx) => Ok(Tx::from(tx)),
+            Err(_) => {
+                d.set_position(start);
+                d.decode_with::<C, MempoolTransaction>(ctx).map(Tx::from)
+            }
+        }
+    }
+}
+
+impl<C> minicbor::Encode<C> for Tx<'_> {
+    fn encode<W: minicbor::encode::Write>(
+        &self,
+        e: &mut minicbor::Encoder<W>,
+        ctx: &mut C,
+    ) -> Result<(), minicbor::encode::Error<W::Error>> {
+        match self.form {
+            TxForm::Block { success } => {
+                e.array(4)?;
+                e.encode_with(&self.transaction_body, ctx)?;
+                e.encode_with(&self.transaction_witness_set, ctx)?;
+                e.encode_with(&self.auxiliary_data, ctx)?;
+                e.bool(success)?;
+            }
+            TxForm::Mempool => {
+                e.array(3)?;
+                e.encode_with(&self.transaction_body, ctx)?;
+                e.encode_with(&self.transaction_witness_set, ctx)?;
+                e.encode_with(&self.auxiliary_data, ctx)?;
+            }
+        }
+
+        Ok(())
+    }
+}
