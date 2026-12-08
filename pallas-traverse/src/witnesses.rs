@@ -11,8 +11,8 @@ use pallas_primitives::{
 use pallas_primitives::dijkstra;
 
 use crate::{
-    ComputeHash as _, Era, MultiEraNativeClause, MultiEraNativeScript, MultiEraRedeemer,
-    MultiEraRedeemerTag, MultiEraTx, OriginalHash as _,
+    Era, MultiEraNativeClause, MultiEraNativeScript, MultiEraRedeemer, MultiEraRedeemerTag,
+    MultiEraTx, OriginalHash as _,
 };
 
 /// Reads the six clauses every era's native script type names, under the era
@@ -87,21 +87,9 @@ impl<'b> MultiEraNativeScript<'b> {
     /// Returns the script hash, blake2b-224 behind a zero language tag.
     pub fn hash(&self) -> Hash<28> {
         match self {
-            Self::AlonzoCompatible(x) => {
-                if x.raw_cbor().is_empty() {
-                    x.deref().deref().compute_hash()
-                } else {
-                    x.deref().original_hash()
-                }
-            }
+            Self::AlonzoCompatible(x) => x.deref().original_hash(),
             #[cfg(feature = "unstable")]
-            Self::Dijkstra(x) => {
-                if x.raw_cbor().is_empty() {
-                    x.deref().deref().compute_hash()
-                } else {
-                    x.deref().original_hash()
-                }
-            }
+            Self::Dijkstra(x) => x.deref().original_hash(),
         }
     }
 
@@ -582,6 +570,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(deprecated)]
     fn an_auxiliary_data_script_hashes_this_crates_own_encoding() {
         let wire = testing::native_script_invalid_before_long_form(5);
         let canonical = testing::native_script_invalid_before(5);
@@ -608,6 +597,106 @@ mod tests {
         );
     }
 
+    #[test]
+    fn an_auxiliary_data_script_with_bytes_hashes_the_bytes_it_arrived_in() {
+        let wire = testing::native_script_invalid_before_long_form(5);
+        let canonical = testing::native_script_invalid_before(5);
+        assert_ne!(
+            Hasher::<224>::hash_tagged(&wire, 0),
+            Hasher::<224>::hash_tagged(&canonical, 0),
+            "the two encodings of this script must hash differently, or this test proves nothing"
+        );
+
+        for aux in [
+            testing::post_alonzo_aux_data(&wire, None),
+            testing::shelley_ma_aux_data(&wire),
+        ] {
+            let cbor = testing::conway_tx(
+                &testing::minimal_body(),
+                &testing::empty_witness_set(),
+                Some(&aux),
+                true,
+            );
+            let tx = MultiEraTx::decode_for_era(Era::Conway, &cbor).expect("must decode");
+            let scripts = tx.multi_era_aux_native_scripts_with_bytes();
+            assert_eq!(scripts.len(), 1, "the auxiliary data carries one script");
+
+            assert_eq!(
+                scripts[0].hash(),
+                Hasher::<224>::hash_tagged(&wire, 0),
+                "the script is hashed over the bytes it arrived in"
+            );
+            assert_eq!(
+                hex::encode(scripts[0].encode()),
+                hex::encode(&wire),
+                "and it re-encodes to those same bytes"
+            );
+        }
+    }
+
+    #[test]
+    #[allow(deprecated)]
+    fn an_auxiliary_data_script_with_bytes_has_the_decoded_value_of_the_deprecated_reader() {
+        let wire = testing::native_script_invalid_before_long_form(5);
+        let cbor = testing::conway_tx(
+            &testing::minimal_body(),
+            &testing::empty_witness_set(),
+            Some(&testing::post_alonzo_aux_data(&wire, None)),
+            true,
+        );
+        let tx = MultiEraTx::decode_for_era(Era::Conway, &cbor).expect("must decode");
+        let with_bytes = tx.multi_era_aux_native_scripts_with_bytes();
+        let decoded = tx.multi_era_aux_native_scripts();
+
+        assert_ne!(
+            with_bytes[0], decoded[0],
+            "the two scripts differ in their bytes, or this test proves nothing"
+        );
+        assert_eq!(
+            with_bytes[0].as_alonzo_compatible(),
+            decoded[0].as_alonzo_compatible(),
+            "the decoded values are equal"
+        );
+        assert_eq!(
+            hex::encode(
+                pallas_codec::minicbor::to_vec(with_bytes[0].as_alonzo_compatible().unwrap())
+                    .unwrap()
+            ),
+            hex::encode(decoded[0].encode()),
+            "and encoding the decoded value gives the deprecated reader's encoding"
+        );
+    }
+
+    #[test]
+    fn an_auxiliary_data_script_built_in_code_hashes_its_encoding() {
+        use pallas_codec::{minicbor, utils::KeepRaw, utils::Nullable};
+        use pallas_primitives::{alonzo, conway};
+
+        let cbor = testing::conway_tx(
+            &testing::minimal_body(),
+            &testing::empty_witness_set(),
+            None,
+            true,
+        );
+        let mut tx: conway::Tx = minicbor::decode(&cbor).expect("must decode");
+        tx.auxiliary_data = Nullable::Some(KeepRaw::from(alonzo::AuxiliaryData::PostAlonzo(
+            alonzo::PostAlonzoAuxiliaryData {
+                metadata: None,
+                native_scripts: Some(vec![alonzo::NativeScript::InvalidBefore(5)]),
+                plutus_scripts: None,
+            },
+        )));
+        let tx = MultiEraTx::from_conway(&tx);
+        let scripts = tx.multi_era_aux_native_scripts_with_bytes();
+        assert_eq!(scripts.len(), 1, "the auxiliary data carries one script");
+
+        assert_eq!(
+            scripts[0].hash(),
+            Hasher::<224>::hash_tagged(&testing::native_script_invalid_before(5), 0),
+            "a script built in code is hashed over its encoding"
+        );
+    }
+
     /// Auxiliary data with a native script, a V2 script at key 3 and a V3 at key 4.
     fn aux_data_with_v2_and_v3() -> Vec<u8> {
         testing::post_alonzo_aux_data_with_plutus(
@@ -630,7 +719,7 @@ mod tests {
         let tx = MultiEraTx::decode_for_era(Era::Conway, &cbor).expect("must decode");
 
         assert_eq!(
-            tx.multi_era_aux_native_scripts().len(),
+            tx.multi_era_aux_native_scripts_with_bytes().len(),
             1,
             "the auxiliary data this transaction carries is readable, so an empty answer below is about the key and not about the data"
         );
@@ -652,7 +741,7 @@ mod tests {
         let tx = MultiEraTx::decode_for_era(Era::Dijkstra, &cbor).expect("must decode");
 
         assert_eq!(
-            tx.multi_era_aux_native_scripts().len(),
+            tx.multi_era_aux_native_scripts_with_bytes().len(),
             1,
             "the same auxiliary data reaches this era too"
         );
@@ -720,7 +809,7 @@ mod tests {
         );
 
         let tx = MultiEraTx::decode_for_era(Era::Conway, &cbor).expect("must decode");
-        let scripts = tx.multi_era_aux_native_scripts();
+        let scripts = tx.multi_era_aux_native_scripts_with_bytes();
 
         assert_eq!(scripts.len(), 1, "the auxiliary data carries one script");
         assert_eq!(scripts[0].era(), Era::Alonzo);
@@ -747,7 +836,7 @@ mod tests {
 
         let tx = MultiEraTx::decode_for_era(Era::Conway, &cbor).expect("must decode");
         assert!(tx.multi_era_native_scripts().is_empty());
-        assert!(tx.multi_era_aux_native_scripts().is_empty());
+        assert!(tx.multi_era_aux_native_scripts_with_bytes().is_empty());
     }
 
     /// A script whose root clause holds one of every other clause the Alonzo
@@ -909,6 +998,7 @@ mod tests {
 mod dijkstra_tests {
     use super::*;
     use crate::{MultiEraBlock, testing};
+    use pallas_crypto::hash::Hasher;
 
     #[test]
     fn a_dijkstra_native_script_witness_is_readable() {
@@ -1049,7 +1139,7 @@ mod dijkstra_tests {
         );
         let tx = MultiEraTx::decode_for_era(Era::Dijkstra, &cbor).expect("must decode");
 
-        let scripts = tx.multi_era_aux_native_scripts();
+        let scripts = tx.multi_era_aux_native_scripts_with_bytes();
         assert_eq!(scripts.len(), 1, "the auxiliary data carries one script");
         assert_eq!(scripts[0].era(), Era::Dijkstra);
         assert!(scripts[0].as_dijkstra().is_some());
@@ -1066,6 +1156,43 @@ mod dijkstra_tests {
     }
 
     #[test]
+    fn a_dijkstra_auxiliary_data_script_with_bytes_hashes_the_bytes_it_arrived_in() {
+        let wire = testing::native_script_invalid_before_long_form(5);
+        assert_ne!(
+            Hasher::<224>::hash_tagged(&wire, 0),
+            Hasher::<224>::hash_tagged(&testing::native_script_invalid_before(5), 0),
+            "the two encodings of this script must hash differently, or this test proves nothing"
+        );
+
+        for aux in [
+            testing::post_alonzo_aux_data(&wire, None),
+            testing::shelley_ma_aux_data(&wire),
+        ] {
+            let cbor = testing::dijkstra_block_tx(
+                &testing::minimal_body(),
+                &testing::empty_witness_set(),
+                Some(&aux),
+                true,
+            );
+            let tx = MultiEraTx::decode_for_era(Era::Dijkstra, &cbor).expect("must decode");
+            let scripts = tx.multi_era_aux_native_scripts_with_bytes();
+            assert_eq!(scripts.len(), 1, "the auxiliary data carries one script");
+            assert_eq!(scripts[0].era(), Era::Dijkstra);
+
+            assert_eq!(
+                scripts[0].hash(),
+                Hasher::<224>::hash_tagged(&wire, 0),
+                "the script is hashed over the bytes it arrived in"
+            );
+            assert_eq!(
+                hex::encode(scripts[0].encode()),
+                hex::encode(&wire),
+                "and it re-encodes to those same bytes"
+            );
+        }
+    }
+
+    #[test]
     fn auxiliary_data_with_no_plutus_v4_script_reports_none() {
         let guard = testing::native_script_require_guard(0x3b);
         let aux = testing::post_alonzo_aux_data(&guard, None);
@@ -1078,7 +1205,7 @@ mod dijkstra_tests {
         );
         let tx = MultiEraTx::decode_for_era(Era::Dijkstra, &cbor).expect("must decode");
 
-        assert_eq!(tx.multi_era_aux_native_scripts().len(), 1);
+        assert_eq!(tx.multi_era_aux_native_scripts_with_bytes().len(), 1);
         assert!(tx.aux_plutus_v4_scripts().is_empty());
         assert!(tx.aux_plutus_v2_scripts().is_empty());
         assert!(tx.aux_plutus_v3_scripts().is_empty());

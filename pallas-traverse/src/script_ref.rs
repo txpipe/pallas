@@ -261,6 +261,55 @@ mod tests {
 
         assert!(tx.outputs()[0].multi_era_script_ref().is_none());
     }
+
+    /// The key of the native reference script on output 1 of mainnet
+    /// transaction `f3bc29c3787014b772be3ede9b0d04683f616f90f2d9bb4f56c28a0489b43eee`.
+    const MAINNET_KEY: &str = "40e3e9c3dcde34a83552f8ef5adc959553603b462eae174fa66d7514";
+    /// The hash mainnet keys that script by.
+    const MAINNET_HASH: &str = "f4d124eaaac12b8958bf62a02a8813d9ea4b87bf94aef009240ecd5f";
+
+    fn native_reference_script_hash(native: &str) -> String {
+        let mut e = pallas_codec::minicbor::Encoder::new(Vec::new());
+        e.array(2).unwrap();
+        e.u8(0).unwrap();
+        e.writer_mut()
+            .extend_from_slice(&hex::decode(native).unwrap());
+        let cbor = conway_output_with_script(&e.into_writer());
+        let tx = MultiEraTx::decode_for_era(Era::Conway, &cbor).expect("must decode");
+
+        tx.outputs()[0]
+            .multi_era_script_ref()
+            .expect("readable")
+            .hash()
+            .to_string()
+    }
+
+    #[test]
+    fn a_read_native_reference_script_hashes_the_bytes_it_arrived_in() {
+        assert_eq!(
+            native_reference_script_hash(&format!("8201818200581c{MAINNET_KEY}")),
+            MAINNET_HASH,
+            "the script as mainnet carries it hashes to the hash mainnet keys it by"
+        );
+        assert_eq!(
+            native_reference_script_hash(&format!("82019f8200581c{MAINNET_KEY}ff")),
+            "bffefcf34609c056e83ded08b486018c92e3737d9e6694d1d5e6b236",
+            "the same script with an indefinite length list hashes those bytes"
+        );
+    }
+
+    #[test]
+    fn a_built_native_reference_script_hashes_its_encoding() {
+        let built = conway::NativeScript::ScriptAll(vec![conway::NativeScript::ScriptPubkey(
+            MAINNET_KEY.parse().unwrap(),
+        )]);
+        let script = conway::ScriptRef::NativeScript(built.into());
+
+        assert_eq!(
+            MultiEraScriptRef::from_conway(&script).hash().to_string(),
+            MAINNET_HASH
+        );
+    }
 }
 
 #[cfg(all(test, feature = "unstable"))]
@@ -343,6 +392,22 @@ mod dijkstra_tests {
             script.hash(),
             Hasher::<224>::hash_tagged(&native, 0),
             "a native script hashes its own CBOR behind tag 0"
+        );
+    }
+
+    #[test]
+    fn a_built_native_reference_script_hashes_its_encoding() {
+        let built = dijkstra::NativeScript::ScriptAll(vec![dijkstra::NativeScript::ScriptPubkey(
+            "40e3e9c3dcde34a83552f8ef5adc959553603b462eae174fa66d7514"
+                .parse()
+                .unwrap(),
+        )]);
+        let script = dijkstra::ScriptRef::NativeScript(built.into());
+
+        assert_eq!(
+            MultiEraScriptRef::from_dijkstra(&script).hash().to_string(),
+            "f4d124eaaac12b8958bf62a02a8813d9ea4b87bf94aef009240ecd5f",
+            "the clauses every era shares hash as they do on mainnet"
         );
     }
 
