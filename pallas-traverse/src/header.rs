@@ -184,15 +184,26 @@ impl<'b> MultiEraHeader<'b> {
         }
     }
 
-    /// The endorser block this header announces. `None` both for an era with
-    /// no announcement field and for a Dijkstra header that left it nil.
+    /// The hash and size of the endorser block references this header
+    /// announces. `None` both for an era with no announcement field and for a
+    /// Dijkstra header that left it nil.
     #[cfg(feature = "unstable")]
-    pub fn eb_announcement(&self) -> Option<&dijkstra::EbAnnouncement> {
+    pub fn eb_references_announcement(&self) -> Option<&dijkstra::EbReferencesAnnouncement> {
         match self {
-            MultiEraHeader::Dijkstra(x) => match &x.header_body.eb_announcement {
+            MultiEraHeader::Dijkstra(x) => match &x.header_body.eb_references_announcement {
                 pallas_primitives::Nullable::Some(a) => Some(a),
                 _ => None,
             },
+            _ => None,
+        }
+    }
+
+    /// The producer's highest supported major version and software tag, or
+    /// None before Dijkstra, the only era whose header body has the field.
+    #[cfg(feature = "unstable")]
+    pub fn header_version_info(&self) -> Option<&dijkstra::HeaderVersionInfo> {
+        match self {
+            MultiEraHeader::Dijkstra(x) => Some(&x.header_body.header_version_info),
             _ => None,
         }
     }
@@ -277,7 +288,23 @@ mod tests {
         assert_eq!(header.era(), Era::Dijkstra);
         assert!(header.as_dijkstra().is_some());
         assert_eq!(header.block_body_contains_leios_cert(), Some(false));
-        assert!(header.eb_announcement().is_none());
+        assert!(header.eb_references_announcement().is_none());
+    }
+
+    #[cfg(feature = "unstable")]
+    #[test]
+    fn a_musashi_header_has_version_info_and_an_announcement() {
+        let raw = hex::decode(include_str!("../../test_data/musashi-11726.header")).unwrap();
+        let header = MultiEraHeader::decode(7, None, &raw).unwrap();
+
+        assert!(
+            header.header_version_info().is_some(),
+            "musashi-11726 has the twelve field body"
+        );
+        assert!(
+            header.eb_references_announcement().is_some(),
+            "musashi-11726 announces endorser block references"
+        );
     }
 
     #[cfg(feature = "unstable")]
@@ -290,9 +317,12 @@ mod tests {
         assert_eq!(header.block_body_contains_leios_cert(), Some(true));
 
         let announcement = header
-            .eb_announcement()
+            .eb_references_announcement()
             .expect("dijkstra8 announces an endorser block");
-        assert_eq!(announcement.eb_size, 39_495);
+        assert_eq!(
+            announcement.eb_size, 39_495,
+            "dijkstra8 is from a ledger 1587f21a chain, where this field is the endorser block's size"
+        );
         assert_eq!(
             hex::encode(announcement.eb_hash),
             "de5f4b812d0e6dc3129510c6663de4ea99bbd6bf019ec2d541853242926fd446"
@@ -306,7 +336,7 @@ mod tests {
         let header = MultiEraHeader::decode(7, None, &raw).unwrap();
         assert_eq!(header.block_body_contains_leios_cert(), Some(true));
         assert!(
-            header.eb_announcement().is_none(),
+            header.eb_references_announcement().is_none(),
             "dijkstra9 certifies without announcing"
         );
 
@@ -314,7 +344,7 @@ mod tests {
         let header = MultiEraHeader::decode(7, None, &raw).unwrap();
         assert_eq!(header.block_body_contains_leios_cert(), Some(false));
         assert!(
-            header.eb_announcement().is_none(),
+            header.eb_references_announcement().is_none(),
             "dijkstra11 neither certifies nor announces"
         );
     }
@@ -331,11 +361,12 @@ mod tests {
             None,
             "a ten field header has no certificate flag to report"
         );
-        assert!(header.eb_announcement().is_none());
+        assert!(header.eb_references_announcement().is_none());
+        assert!(header.header_version_info().is_none());
 
         let dijkstra = header_of(include_str!("../../test_data/dijkstra9.block"));
         let dijkstra = MultiEraHeader::decode(7, None, &dijkstra).unwrap();
-        assert!(dijkstra.eb_announcement().is_none());
+        assert!(dijkstra.eb_references_announcement().is_none());
         assert_ne!(
             dijkstra.block_body_contains_leios_cert(),
             header.block_body_contains_leios_cert(),
