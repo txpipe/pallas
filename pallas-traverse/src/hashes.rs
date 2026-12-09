@@ -75,7 +75,7 @@ impl ComputeHash<28> for alonzo::NativeScript {
 
 impl OriginalHash<28> for KeepRaw<'_, alonzo::NativeScript> {
     fn original_hash(&self) -> Hash<28> {
-        Hasher::<224>::hash_tagged_cbor(self, 0)
+        Hasher::<224>::hash_tagged(self.raw_cbor(), 0)
     }
 }
 
@@ -187,7 +187,7 @@ impl ComputeHash<28> for dijkstra::NativeScript {
 #[cfg(feature = "unstable")]
 impl OriginalHash<28> for KeepRaw<'_, dijkstra::NativeScript> {
     fn original_hash(&self) -> Hash<28> {
-        Hasher::<224>::hash_tagged_cbor(self, 0)
+        Hasher::<224>::hash_tagged(self.raw_cbor(), 0)
     }
 }
 
@@ -339,108 +339,27 @@ mod tests {
         )
     }
 
-    /// Native scripts built with one era's constructors, each paired with the hash
-    /// `cardano-cli hash script` prints for the script's JSON form.
-    macro_rules! scripts_hashed_by_cardano_cli {
-        ($era:ident) => {{
-            use pallas_primitives::$era::NativeScript::{self, *};
-            let key_hash = "4d04380dcb9fbad5aff8e2f4e19394ef4e5e11b37932838f01984a12";
-            let key = |hash: &str| -> NativeScript { ScriptPubkey(hash.parse().unwrap()) };
-
-            vec![
-                (
-                    key(key_hash),
-                    "cb4408fe201b2888ae7969e2a143e72d8fbb71f0a9a361fdfb69091d",
-                ),
-                (
-                    ScriptAll(vec![key(key_hash), InvalidBefore(112500819)]),
-                    "d6a8ced01ecdfbb26c90850010a06fbc20a7c23632fc92f531667f36",
-                ),
-                (
-                    ScriptAny(vec![key(key_hash)]),
-                    "94dc7ba4dfda19f5478a129b71959792992589e8f4d2f534d9a77c1b",
-                ),
-                (
-                    ScriptAll(vec![]),
-                    "d441227553a0f1a965fee7d60a0f724b368dd1bddbc208730fccebcf",
-                ),
-                (
-                    ScriptAny(vec![]),
-                    "52dc3d43b6d2465e96109ce75ab61abe5e9c1d8a3c9ce6ff8a3af528",
-                ),
-                (
-                    ScriptNOfK(0, vec![key(key_hash)]),
-                    "b1d27d8cbdb26fd3aa8e4dad2edf70cd23c0482577e998902a69dd26",
-                ),
-                (
-                    ScriptNOfK(2, vec![key(key_hash), key(MAINNET_KEY)]),
-                    "0e4dd57c583f698ac93594f553276b23c2698a5ba1f4b64cb302d176",
-                ),
-                (
-                    ScriptNOfK(-1, vec![key(key_hash)]),
-                    "08cc4de6fdf7bc3bed28af3d33eaa39d8da76fd46fe41d9167fc5643",
-                ),
-                (
-                    InvalidBefore(0),
-                    "13a0e59ca61ab277e909ffd20def27d296051fbc634cf623c02322a5",
-                ),
-                (
-                    InvalidHereafter(u64::MAX),
-                    "da60fa40290f93b889a88750eb141fd2275e67a1255efb9bac251005",
-                ),
-                (
-                    ScriptAny(vec![
-                        ScriptAll(vec![key(key_hash), InvalidHereafter(1000)]),
-                        ScriptNOfK(1, vec![key(MAINNET_KEY), InvalidBefore(0)]),
-                    ]),
-                    "c22c563d04288201a4b732e16f9670de6db7f2cd0962beb5ecae627c",
-                ),
-            ]
-        }};
-    }
-
-    #[test]
-    fn native_scripts_built_in_code_hash_as_cardano_cli() {
-        for (script, cardano_cli_output) in scripts_hashed_by_cardano_cli!(alonzo) {
-            assert_eq!(
-                KeepRaw::from(script).original_hash().to_string(),
-                cardano_cli_output
-            );
-        }
-    }
-
-    #[cfg(feature = "unstable")]
-    #[test]
-    fn dijkstra_native_scripts_built_in_code_hash_as_cardano_cli() {
-        for (script, cardano_cli_output) in scripts_hashed_by_cardano_cli!(dijkstra) {
-            assert_eq!(
-                KeepRaw::from(script).original_hash().to_string(),
-                cardano_cli_output
-            );
-        }
-    }
-
     /// The key of the native reference script on output 1 of mainnet
     /// transaction `f3bc29c3787014b772be3ede9b0d04683f616f90f2d9bb4f56c28a0489b43eee`.
     const MAINNET_KEY: &str = "40e3e9c3dcde34a83552f8ef5adc959553603b462eae174fa66d7514";
-    /// The hash mainnet keys that script by.
-    const MAINNET_HASH: &str = "f4d124eaaac12b8958bf62a02a8813d9ea4b87bf94aef009240ecd5f";
+    /// The hash of the native script tag over no script bytes.
+    const NO_BYTES_HASH: &str = "0d94e174732ef9aae73f395ab44507bfa983d65023c11a951f0c32e4";
 
     #[test]
-    fn a_native_script_built_in_code_hashes_its_encoding() {
+    fn a_native_script_built_in_code_has_no_original_bytes_to_hash() {
         let built = alonzo::NativeScript::ScriptAll(vec![alonzo::NativeScript::ScriptPubkey(
             MAINNET_KEY.parse().unwrap(),
         )]);
 
         assert_eq!(
             KeepRaw::from(built).original_hash().to_string(),
-            MAINNET_HASH
+            NO_BYTES_HASH
         );
     }
 
     #[cfg(feature = "unstable")]
     #[test]
-    fn a_dijkstra_native_script_built_in_code_hashes_its_encoding() {
+    fn a_dijkstra_native_script_built_in_code_has_no_original_bytes_to_hash() {
         use pallas_primitives::dijkstra;
 
         let built = dijkstra::NativeScript::ScriptAll(vec![dijkstra::NativeScript::ScriptPubkey(
@@ -449,7 +368,7 @@ mod tests {
 
         assert_eq!(
             KeepRaw::from(built).original_hash().to_string(),
-            MAINNET_HASH
+            NO_BYTES_HASH
         );
     }
 

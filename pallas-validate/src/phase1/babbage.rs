@@ -24,7 +24,7 @@ use pallas_primitives::{
         TransactionOutput, Tx, VKeyWitness, Value, WitnessSet,
     },
 };
-use pallas_traverse::{MultiEraInput, MultiEraOutput, OriginalHash};
+use pallas_traverse::{MultiEraInput, MultiEraNativeScript, MultiEraOutput, OriginalHash};
 use std::ops::Deref;
 
 pub fn validate_babbage_tx(
@@ -692,7 +692,9 @@ fn get_script_hash_from_reference_input(
             if let Some(script_ref_cborwrap) = &output.script_ref {
                 match script_ref_cborwrap.clone().unwrap() {
                     ScriptRef::NativeScript(native_script) => {
-                        return Some(native_script.original_hash());
+                        return Some(
+                            MultiEraNativeScript::from_alonzo_compatible(&native_script).hash(),
+                        );
                     }
                     ScriptRef::PlutusV1Script(plutus_v1_script) => {
                         // First, the PlutusV1Script header.

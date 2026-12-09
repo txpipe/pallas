@@ -7,7 +7,7 @@ use pallas_primitives::conway;
 #[cfg(feature = "unstable")]
 use pallas_primitives::dijkstra;
 
-use crate::{ComputeHash as _, Era, MultiEraNativeScript, MultiEraScriptRef, OriginalHash as _};
+use crate::{ComputeHash as _, Era, MultiEraNativeScript, MultiEraScriptRef};
 
 impl<'b> MultiEraScriptRef<'b> {
     /// Read a Babbage or Conway reference script.
@@ -108,14 +108,18 @@ impl<'b> MultiEraScriptRef<'b> {
     pub fn hash(&self) -> Hash<28> {
         match self {
             Self::Conway(x) => match x.deref() {
-                conway::ScriptRef::NativeScript(s) => s.original_hash(),
+                conway::ScriptRef::NativeScript(s) => {
+                    MultiEraNativeScript::from_alonzo_compatible(s).hash()
+                }
                 conway::ScriptRef::PlutusV1Script(s) => s.compute_hash(),
                 conway::ScriptRef::PlutusV2Script(s) => s.compute_hash(),
                 conway::ScriptRef::PlutusV3Script(s) => s.compute_hash(),
             },
             #[cfg(feature = "unstable")]
             Self::Dijkstra(x) => match x.deref() {
-                dijkstra::ScriptRef::NativeScript(s) => s.original_hash(),
+                dijkstra::ScriptRef::NativeScript(s) => {
+                    MultiEraNativeScript::from_dijkstra(s).hash()
+                }
                 dijkstra::ScriptRef::PlutusV1Script(s) => s.compute_hash(),
                 dijkstra::ScriptRef::PlutusV2Script(s) => s.compute_hash(),
                 dijkstra::ScriptRef::PlutusV3Script(s) => s.compute_hash(),

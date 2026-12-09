@@ -14,7 +14,7 @@ use pallas_primitives::{
         TransactionOutput, Tx, Value, Voter, VotingProcedure, WitnessSet,
     },
 };
-use pallas_traverse::{ComputeHash, MultiEraTx, OriginalHash};
+use pallas_traverse::{ComputeHash, MultiEraNativeScript, MultiEraTx, OriginalHash};
 use std::collections::BTreeMap;
 use std::{cmp::Ordering, collections::HashMap, ops::Deref};
 
@@ -128,7 +128,7 @@ impl DataLookupTable {
                         match &script.0 {
                             ScriptRef::NativeScript(ns) => {
                                 scripts.insert(
-                                    ns.original_hash(),
+                                    MultiEraNativeScript::from_alonzo_compatible(ns).hash(),
                                     ScriptVersion::Native(ns.clone().unwrap()),
                                 );
                             }
