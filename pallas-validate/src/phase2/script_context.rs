@@ -14,7 +14,7 @@ use pallas_primitives::{
         TransactionOutput, Tx, Value, Voter, VotingProcedure, WitnessSet,
     },
 };
-use pallas_traverse::{ComputeHash, MultiEraNativeScript, MultiEraTx, OriginalHash};
+use pallas_traverse::{ComputeHash, MultiEraTx, OriginalHash};
 use std::collections::BTreeMap;
 use std::{cmp::Ordering, collections::HashMap, ops::Deref};
 
@@ -128,7 +128,7 @@ impl DataLookupTable {
                         match &script.0 {
                             ScriptRef::NativeScript(ns) => {
                                 scripts.insert(
-                                    MultiEraNativeScript::from_alonzo_compatible(ns).hash(),
+                                    ns.original_hash(),
                                     ScriptVersion::Native(ns.clone().unwrap()),
                                 );
                             }
@@ -1236,7 +1236,7 @@ mod tests {
     }
 
     #[test]
-    fn a_built_reference_native_script_is_keyed_by_the_hash_of_its_encoding() {
+    fn a_built_reference_native_script_is_keyed_by_the_hash_of_its_original_bytes() {
         let key: Hash<28> = "40e3e9c3dcde34a83552f8ef5adc959553603b462eae174fa66d7514"
             .parse()
             .unwrap();
@@ -1255,7 +1255,7 @@ mod tests {
             output,
         }];
 
-        let mainnet: Hash<28> = "f4d124eaaac12b8958bf62a02a8813d9ea4b87bf94aef009240ecd5f"
+        let no_bytes: Hash<28> = "0d94e174732ef9aae73f395ab44507bfa983d65023c11a951f0c32e4"
             .parse()
             .unwrap();
         let cbor = conway_tx_outputting(&COMMITTED_SCRIPT);
@@ -1266,6 +1266,10 @@ mod tests {
             .into_keys()
             .collect();
 
-        assert_eq!(keys, vec![mainnet]);
+        assert_eq!(
+            keys,
+            vec![no_bytes],
+            "a script built in code holds no original bytes"
+        );
     }
 }

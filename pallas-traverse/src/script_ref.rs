@@ -7,7 +7,7 @@ use pallas_primitives::conway;
 #[cfg(feature = "unstable")]
 use pallas_primitives::dijkstra;
 
-use crate::{ComputeHash as _, Era, MultiEraNativeScript, MultiEraScriptRef};
+use crate::{ComputeHash as _, Era, MultiEraNativeScript, MultiEraScriptRef, OriginalHash as _};
 
 impl<'b> MultiEraScriptRef<'b> {
     /// Read a Babbage or Conway reference script.
@@ -108,9 +108,7 @@ impl<'b> MultiEraScriptRef<'b> {
     pub fn hash(&self) -> Hash<28> {
         match self {
             Self::Conway(x) => match x.deref() {
-                conway::ScriptRef::NativeScript(s) => {
-                    MultiEraNativeScript::from_alonzo_compatible(s).hash()
-                }
+                conway::ScriptRef::NativeScript(s) => s.original_hash(),
                 conway::ScriptRef::PlutusV1Script(s) => s.compute_hash(),
                 conway::ScriptRef::PlutusV2Script(s) => s.compute_hash(),
                 conway::ScriptRef::PlutusV3Script(s) => s.compute_hash(),
@@ -271,6 +269,8 @@ mod tests {
     const MAINNET_KEY: &str = "40e3e9c3dcde34a83552f8ef5adc959553603b462eae174fa66d7514";
     /// The hash mainnet keys that script by.
     const MAINNET_HASH: &str = "f4d124eaaac12b8958bf62a02a8813d9ea4b87bf94aef009240ecd5f";
+    /// The hash of the native script tag over no script bytes.
+    const NO_BYTES_HASH: &str = "0d94e174732ef9aae73f395ab44507bfa983d65023c11a951f0c32e4";
 
     fn native_reference_script_hash(native: &str) -> String {
         let mut e = pallas_codec::minicbor::Encoder::new(Vec::new());
@@ -303,7 +303,7 @@ mod tests {
     }
 
     #[test]
-    fn a_built_native_reference_script_hashes_its_encoding() {
+    fn a_built_native_reference_script_hashes_its_original_bytes() {
         let built = conway::NativeScript::ScriptAll(vec![conway::NativeScript::ScriptPubkey(
             MAINNET_KEY.parse().unwrap(),
         )]);
@@ -311,7 +311,19 @@ mod tests {
 
         assert_eq!(
             MultiEraScriptRef::from_conway(&script).hash().to_string(),
-            MAINNET_HASH
+            NO_BYTES_HASH,
+            "a script built in code holds no original bytes"
+        );
+
+        let conway::ScriptRef::NativeScript(native) = &script else {
+            unreachable!()
+        };
+        assert_eq!(
+            MultiEraNativeScript::from_alonzo_compatible(native)
+                .hash()
+                .to_string(),
+            MAINNET_HASH,
+            "the native script it holds hashes its encoding, as mainnet keys it"
         );
     }
 }
