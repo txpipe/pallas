@@ -546,7 +546,7 @@ impl<'b> MultiEraTx<'b> {
 
 #[cfg(test)]
 mod tests {
-    use crate::{Era, MultiEraNativeClause, MultiEraTx, testing};
+    use crate::{Era, MultiEraNativeClause, MultiEraNativeScript, MultiEraTx, testing};
     use pallas_crypto::hash::Hasher;
 
     #[test]
@@ -582,6 +582,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(deprecated)]
     fn an_auxiliary_data_script_hashes_this_crates_own_encoding() {
         let wire = testing::native_script_invalid_before_long_form(5);
         let canonical = testing::native_script_invalid_before(5);
@@ -608,6 +609,234 @@ mod tests {
         );
     }
 
+    #[test]
+    fn an_auxiliary_data_script_with_bytes_hashes_the_bytes_it_arrived_in() {
+        let wire = testing::native_script_invalid_before_long_form(5);
+        let canonical = testing::native_script_invalid_before(5);
+        assert_ne!(
+            Hasher::<224>::hash_tagged(&wire, 0),
+            Hasher::<224>::hash_tagged(&canonical, 0),
+            "the two encodings of this script must hash differently, or this test proves nothing"
+        );
+
+        for aux in [
+            testing::post_alonzo_aux_data(&wire, None),
+            testing::shelley_ma_aux_data(&wire),
+        ] {
+            let cbor = testing::conway_tx(
+                &testing::minimal_body(),
+                &testing::empty_witness_set(),
+                Some(&aux),
+                true,
+            );
+            let tx = MultiEraTx::decode_for_era(Era::Conway, &cbor).expect("must decode");
+            let scripts = tx.multi_era_aux_native_scripts_with_bytes();
+            assert_eq!(scripts.len(), 1, "the auxiliary data carries one script");
+
+            assert_eq!(
+                scripts[0].hash(),
+                Hasher::<224>::hash_tagged(&wire, 0),
+                "the script is hashed over the bytes it arrived in"
+            );
+            assert_eq!(
+                hex::encode(scripts[0].encode()),
+                hex::encode(&wire),
+                "and it re-encodes to those same bytes"
+            );
+        }
+    }
+
+    #[test]
+    #[allow(deprecated)]
+    fn an_auxiliary_data_script_with_bytes_has_the_decoded_value_of_the_deprecated_reader() {
+        let wire = testing::native_script_invalid_before_long_form(5);
+        let cbor = testing::conway_tx(
+            &testing::minimal_body(),
+            &testing::empty_witness_set(),
+            Some(&testing::post_alonzo_aux_data(&wire, None)),
+            true,
+        );
+        let tx = MultiEraTx::decode_for_era(Era::Conway, &cbor).expect("must decode");
+        let with_bytes = tx.multi_era_aux_native_scripts_with_bytes();
+        let decoded = tx.multi_era_aux_native_scripts();
+
+        assert_ne!(
+            with_bytes[0], decoded[0],
+            "the two scripts differ in their bytes, or this test proves nothing"
+        );
+        assert_eq!(
+            with_bytes[0].as_alonzo_compatible(),
+            decoded[0].as_alonzo_compatible(),
+            "the decoded values are equal"
+        );
+        assert_eq!(
+            hex::encode(
+                pallas_codec::minicbor::to_vec(with_bytes[0].as_alonzo_compatible().unwrap())
+                    .unwrap()
+            ),
+            hex::encode(decoded[0].encode()),
+            "and encoding the decoded value gives the deprecated reader's encoding"
+        );
+    }
+
+    #[test]
+    fn an_auxiliary_data_script_built_in_code_hashes_its_encoding() {
+        use pallas_codec::{minicbor, utils::KeepRaw, utils::Nullable};
+        use pallas_primitives::{alonzo, conway};
+
+        let cbor = testing::conway_tx(
+            &testing::minimal_body(),
+            &testing::empty_witness_set(),
+            None,
+            true,
+        );
+        let mut tx: conway::Tx = minicbor::decode(&cbor).expect("must decode");
+        tx.auxiliary_data = Nullable::Some(KeepRaw::from(alonzo::AuxiliaryData::PostAlonzo(
+            alonzo::PostAlonzoAuxiliaryData {
+                metadata: None,
+                native_scripts: Some(vec![alonzo::NativeScript::InvalidBefore(5)]),
+                plutus_scripts: None,
+            },
+        )));
+        let tx = MultiEraTx::from_conway(&tx);
+        let scripts = tx.multi_era_aux_native_scripts_with_bytes();
+        assert_eq!(scripts.len(), 1, "the auxiliary data carries one script");
+
+        assert_eq!(
+            scripts[0].hash(),
+            Hasher::<224>::hash_tagged(&testing::native_script_invalid_before(5), 0),
+            "a script built in code is hashed over its encoding"
+        );
+    }
+
+    /// The key of the native reference script on output 1 of mainnet
+    /// transaction `f3bc29c3787014b772be3ede9b0d04683f616f90f2d9bb4f56c28a0489b43eee`.
+    const MAINNET_KEY: &str = "40e3e9c3dcde34a83552f8ef5adc959553603b462eae174fa66d7514";
+    /// The hash mainnet keys that script by.
+    const MAINNET_HASH: &str = "f4d124eaaac12b8958bf62a02a8813d9ea4b87bf94aef009240ecd5f";
+
+    /// Native scripts built with one era's constructors, each paired with the hash
+    /// `cardano-cli hash script` prints for the script's JSON form.
+    macro_rules! scripts_hashed_by_cardano_cli {
+        ($era:ident) => {{
+            use pallas_primitives::$era::NativeScript::{self, *};
+            let key_hash = "4d04380dcb9fbad5aff8e2f4e19394ef4e5e11b37932838f01984a12";
+            let key = |hash: &str| -> NativeScript { ScriptPubkey(hash.parse().unwrap()) };
+
+            vec![
+                (
+                    key(key_hash),
+                    "cb4408fe201b2888ae7969e2a143e72d8fbb71f0a9a361fdfb69091d",
+                ),
+                (
+                    ScriptAll(vec![key(key_hash), InvalidBefore(112500819)]),
+                    "d6a8ced01ecdfbb26c90850010a06fbc20a7c23632fc92f531667f36",
+                ),
+                (
+                    ScriptAny(vec![key(key_hash)]),
+                    "94dc7ba4dfda19f5478a129b71959792992589e8f4d2f534d9a77c1b",
+                ),
+                (
+                    ScriptAll(vec![]),
+                    "d441227553a0f1a965fee7d60a0f724b368dd1bddbc208730fccebcf",
+                ),
+                (
+                    ScriptAny(vec![]),
+                    "52dc3d43b6d2465e96109ce75ab61abe5e9c1d8a3c9ce6ff8a3af528",
+                ),
+                (
+                    ScriptNOfK(0, vec![key(key_hash)]),
+                    "b1d27d8cbdb26fd3aa8e4dad2edf70cd23c0482577e998902a69dd26",
+                ),
+                (
+                    ScriptNOfK(2, vec![key(key_hash), key(MAINNET_KEY)]),
+                    "0e4dd57c583f698ac93594f553276b23c2698a5ba1f4b64cb302d176",
+                ),
+                (
+                    ScriptNOfK(-1, vec![key(key_hash)]),
+                    "08cc4de6fdf7bc3bed28af3d33eaa39d8da76fd46fe41d9167fc5643",
+                ),
+                (
+                    InvalidBefore(0),
+                    "13a0e59ca61ab277e909ffd20def27d296051fbc634cf623c02322a5",
+                ),
+                (
+                    InvalidHereafter(u64::MAX),
+                    "da60fa40290f93b889a88750eb141fd2275e67a1255efb9bac251005",
+                ),
+                (
+                    ScriptAny(vec![
+                        ScriptAll(vec![key(key_hash), InvalidHereafter(1000)]),
+                        ScriptNOfK(1, vec![key(MAINNET_KEY), InvalidBefore(0)]),
+                    ]),
+                    "c22c563d04288201a4b732e16f9670de6db7f2cd0962beb5ecae627c",
+                ),
+            ]
+        }};
+    }
+
+    #[test]
+    fn native_scripts_built_in_code_hash_as_cardano_cli() {
+        for (script, cardano_cli_output) in scripts_hashed_by_cardano_cli!(alonzo) {
+            let script = pallas_codec::utils::KeepRaw::from(script);
+
+            assert_eq!(
+                MultiEraNativeScript::from_alonzo_compatible(&script)
+                    .hash()
+                    .to_string(),
+                cardano_cli_output
+            );
+        }
+    }
+
+    #[cfg(feature = "unstable")]
+    #[test]
+    fn dijkstra_native_scripts_built_in_code_hash_as_cardano_cli() {
+        for (script, cardano_cli_output) in scripts_hashed_by_cardano_cli!(dijkstra) {
+            let script = pallas_codec::utils::KeepRaw::from(script);
+
+            assert_eq!(
+                MultiEraNativeScript::from_dijkstra(&script)
+                    .hash()
+                    .to_string(),
+                cardano_cli_output
+            );
+        }
+    }
+
+    #[test]
+    fn a_native_script_built_in_code_hashes_its_encoding() {
+        use pallas_primitives::alonzo::NativeScript;
+
+        let built = pallas_codec::utils::KeepRaw::from(NativeScript::ScriptAll(vec![
+            NativeScript::ScriptPubkey(MAINNET_KEY.parse().unwrap()),
+        ]));
+
+        assert_eq!(
+            MultiEraNativeScript::from_alonzo_compatible(&built)
+                .hash()
+                .to_string(),
+            MAINNET_HASH
+        );
+    }
+
+    #[cfg(feature = "unstable")]
+    #[test]
+    fn a_dijkstra_native_script_built_in_code_hashes_its_encoding() {
+        use pallas_primitives::dijkstra::NativeScript;
+
+        let built = pallas_codec::utils::KeepRaw::from(NativeScript::ScriptAll(vec![
+            NativeScript::ScriptPubkey(MAINNET_KEY.parse().unwrap()),
+        ]));
+
+        assert_eq!(
+            MultiEraNativeScript::from_dijkstra(&built)
+                .hash()
+                .to_string(),
+            MAINNET_HASH
+        );
+    }
+
     /// Auxiliary data with a native script, a V2 script at key 3 and a V3 at key 4.
     fn aux_data_with_v2_and_v3() -> Vec<u8> {
         testing::post_alonzo_aux_data_with_plutus(
@@ -630,7 +859,7 @@ mod tests {
         let tx = MultiEraTx::decode_for_era(Era::Conway, &cbor).expect("must decode");
 
         assert_eq!(
-            tx.multi_era_aux_native_scripts().len(),
+            tx.multi_era_aux_native_scripts_with_bytes().len(),
             1,
             "the auxiliary data this transaction carries is readable, so an empty answer below is about the key and not about the data"
         );
@@ -652,7 +881,7 @@ mod tests {
         let tx = MultiEraTx::decode_for_era(Era::Dijkstra, &cbor).expect("must decode");
 
         assert_eq!(
-            tx.multi_era_aux_native_scripts().len(),
+            tx.multi_era_aux_native_scripts_with_bytes().len(),
             1,
             "the same auxiliary data reaches this era too"
         );
@@ -720,7 +949,7 @@ mod tests {
         );
 
         let tx = MultiEraTx::decode_for_era(Era::Conway, &cbor).expect("must decode");
-        let scripts = tx.multi_era_aux_native_scripts();
+        let scripts = tx.multi_era_aux_native_scripts_with_bytes();
 
         assert_eq!(scripts.len(), 1, "the auxiliary data carries one script");
         assert_eq!(scripts[0].era(), Era::Alonzo);
@@ -747,7 +976,7 @@ mod tests {
 
         let tx = MultiEraTx::decode_for_era(Era::Conway, &cbor).expect("must decode");
         assert!(tx.multi_era_native_scripts().is_empty());
-        assert!(tx.multi_era_aux_native_scripts().is_empty());
+        assert!(tx.multi_era_aux_native_scripts_with_bytes().is_empty());
     }
 
     /// A script whose root clause holds one of every other clause the Alonzo
@@ -909,6 +1138,7 @@ mod tests {
 mod dijkstra_tests {
     use super::*;
     use crate::{MultiEraBlock, testing};
+    use pallas_crypto::hash::Hasher;
 
     #[test]
     fn a_dijkstra_native_script_witness_is_readable() {
@@ -1049,7 +1279,7 @@ mod dijkstra_tests {
         );
         let tx = MultiEraTx::decode_for_era(Era::Dijkstra, &cbor).expect("must decode");
 
-        let scripts = tx.multi_era_aux_native_scripts();
+        let scripts = tx.multi_era_aux_native_scripts_with_bytes();
         assert_eq!(scripts.len(), 1, "the auxiliary data carries one script");
         assert_eq!(scripts[0].era(), Era::Dijkstra);
         assert!(scripts[0].as_dijkstra().is_some());
@@ -1066,6 +1296,43 @@ mod dijkstra_tests {
     }
 
     #[test]
+    fn a_dijkstra_auxiliary_data_script_with_bytes_hashes_the_bytes_it_arrived_in() {
+        let wire = testing::native_script_invalid_before_long_form(5);
+        assert_ne!(
+            Hasher::<224>::hash_tagged(&wire, 0),
+            Hasher::<224>::hash_tagged(&testing::native_script_invalid_before(5), 0),
+            "the two encodings of this script must hash differently, or this test proves nothing"
+        );
+
+        for aux in [
+            testing::post_alonzo_aux_data(&wire, None),
+            testing::shelley_ma_aux_data(&wire),
+        ] {
+            let cbor = testing::dijkstra_block_tx(
+                &testing::minimal_body(),
+                &testing::empty_witness_set(),
+                Some(&aux),
+                true,
+            );
+            let tx = MultiEraTx::decode_for_era(Era::Dijkstra, &cbor).expect("must decode");
+            let scripts = tx.multi_era_aux_native_scripts_with_bytes();
+            assert_eq!(scripts.len(), 1, "the auxiliary data carries one script");
+            assert_eq!(scripts[0].era(), Era::Dijkstra);
+
+            assert_eq!(
+                scripts[0].hash(),
+                Hasher::<224>::hash_tagged(&wire, 0),
+                "the script is hashed over the bytes it arrived in"
+            );
+            assert_eq!(
+                hex::encode(scripts[0].encode()),
+                hex::encode(&wire),
+                "and it re-encodes to those same bytes"
+            );
+        }
+    }
+
+    #[test]
     fn auxiliary_data_with_no_plutus_v4_script_reports_none() {
         let guard = testing::native_script_require_guard(0x3b);
         let aux = testing::post_alonzo_aux_data(&guard, None);
@@ -1078,7 +1345,7 @@ mod dijkstra_tests {
         );
         let tx = MultiEraTx::decode_for_era(Era::Dijkstra, &cbor).expect("must decode");
 
-        assert_eq!(tx.multi_era_aux_native_scripts().len(), 1);
+        assert_eq!(tx.multi_era_aux_native_scripts_with_bytes().len(), 1);
         assert!(tx.aux_plutus_v4_scripts().is_empty());
         assert!(tx.aux_plutus_v2_scripts().is_empty());
         assert!(tx.aux_plutus_v3_scripts().is_empty());

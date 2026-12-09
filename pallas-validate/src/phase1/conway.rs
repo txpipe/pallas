@@ -23,7 +23,7 @@ use pallas_primitives::{
         ScriptRef, TransactionBody, TransactionOutput, Tx, VKeyWitness, Value, WitnessSet,
     },
 };
-use pallas_traverse::{MultiEraInput, MultiEraOutput, OriginalHash};
+use pallas_traverse::{MultiEraInput, MultiEraNativeScript, MultiEraOutput, OriginalHash};
 use std::cmp::Ordering;
 use std::ops::Deref;
 
@@ -953,11 +953,9 @@ fn get_script_hash_from_reference_input(
             if let Some(script_ref_cborwrap) = &output.script_ref {
                 match script_ref_cborwrap.clone().unwrap() {
                     ScriptRef::NativeScript(native_script) => {
-                        // First, the NativeScript header.
-                        let mut val_to_hash: Vec<u8> = vec![0];
-                        // Then, the CBOR content.
-                        val_to_hash.extend_from_slice(native_script.raw_cbor());
-                        return Some(pallas_crypto::hash::Hasher::<224>::hash(&val_to_hash));
+                        return Some(
+                            MultiEraNativeScript::from_alonzo_compatible(&native_script).hash(),
+                        );
                     }
                     ScriptRef::PlutusV1Script(plutus_v1_script) => {
                         // First, the PlutusV1Script header.
@@ -1844,6 +1842,53 @@ mod tests {
             get_reference_script_hashes(&body, &utxos),
             vec![expected_native, expected_plutus],
             "the full list keeps both, in reference-input order",
+        );
+    }
+
+    /// The key of the native reference script on output 1 of mainnet
+    /// transaction `f3bc29c3787014b772be3ede9b0d04683f616f90f2d9bb4f56c28a0489b43eee`.
+    const MAINNET_KEY: &str = "40e3e9c3dcde34a83552f8ef5adc959553603b462eae174fa66d7514";
+
+    fn reference_script_hash(script_ref: ScriptRef) -> Option<String> {
+        let output = TransactionOutput::PostAlonzo(KeepRaw::from(
+            pallas_primitives::conway::PostAlonzoTransactionOutput {
+                address: Bytes::from(vec![0x61; 29]),
+                value: Value::Coin(2_000_000),
+                datum_option: None,
+                script_ref: Some(CborWrap(script_ref)),
+            },
+        ));
+        let input = ref_input(0xAA, 0);
+        let mut utxos: UTxOs = HashMap::new();
+        utxos.insert(
+            MultiEraInput::from_alonzo_compatible(&input),
+            MultiEraOutput::from_conway(&output),
+        );
+
+        get_script_hash_from_reference_input(&input, &utxos).map(|hash| hash.to_string())
+    }
+
+    #[test]
+    fn a_read_native_reference_script_hashes_the_bytes_it_arrived_in() {
+        let bytes = hex::decode(format!("820082019f8200581c{MAINNET_KEY}ff")).unwrap();
+        let script: ScriptRef = minicbor::decode(&bytes).unwrap();
+
+        assert_eq!(
+            reference_script_hash(script).as_deref(),
+            Some("bffefcf34609c056e83ded08b486018c92e3737d9e6694d1d5e6b236")
+        );
+    }
+
+    #[test]
+    fn a_built_native_reference_script_hashes_its_encoding() {
+        let script = NativeScript::ScriptAll(vec![NativeScript::ScriptPubkey(
+            MAINNET_KEY.parse().unwrap(),
+        )]);
+
+        assert_eq!(
+            reference_script_hash(ScriptRef::NativeScript(script.into())).as_deref(),
+            Some("f4d124eaaac12b8958bf62a02a8813d9ea4b87bf94aef009240ecd5f"),
+            "the hash mainnet keys that script by"
         );
     }
 }

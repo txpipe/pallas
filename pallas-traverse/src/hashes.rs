@@ -244,7 +244,7 @@ mod tests {
     use crate::{Era, MultiEraTx};
 
     use super::{ComputeHash, OriginalHash};
-    use pallas_codec::utils::{Int, MaybeIndefArray};
+    use pallas_codec::utils::{Int, KeepRaw, MaybeIndefArray};
     use pallas_codec::{minicbor, utils::Bytes};
     use pallas_crypto::hash::Hash;
     use pallas_crypto::key::ed25519::PublicKey;
@@ -337,6 +337,53 @@ mod tests {
             ns.compute_hash(),
             Hash::<28>::from_str(cardano_cli_output).unwrap()
         )
+    }
+
+    /// The key of the native reference script on output 1 of mainnet
+    /// transaction `f3bc29c3787014b772be3ede9b0d04683f616f90f2d9bb4f56c28a0489b43eee`.
+    const MAINNET_KEY: &str = "40e3e9c3dcde34a83552f8ef5adc959553603b462eae174fa66d7514";
+    /// The hash of the native script tag over no script bytes.
+    const NO_BYTES_HASH: &str = "0d94e174732ef9aae73f395ab44507bfa983d65023c11a951f0c32e4";
+
+    #[test]
+    fn a_native_script_built_in_code_has_no_original_bytes_to_hash() {
+        let built = alonzo::NativeScript::ScriptAll(vec![alonzo::NativeScript::ScriptPubkey(
+            MAINNET_KEY.parse().unwrap(),
+        )]);
+
+        assert_eq!(
+            KeepRaw::from(built).original_hash().to_string(),
+            NO_BYTES_HASH
+        );
+    }
+
+    #[cfg(feature = "unstable")]
+    #[test]
+    fn a_dijkstra_native_script_built_in_code_has_no_original_bytes_to_hash() {
+        use pallas_primitives::dijkstra;
+
+        let built = dijkstra::NativeScript::ScriptAll(vec![dijkstra::NativeScript::ScriptPubkey(
+            MAINNET_KEY.parse().unwrap(),
+        )]);
+
+        assert_eq!(
+            KeepRaw::from(built).original_hash().to_string(),
+            NO_BYTES_HASH
+        );
+    }
+
+    #[cfg(feature = "unstable")]
+    #[test]
+    fn a_read_dijkstra_native_script_hashes_the_bytes_it_arrived_in() {
+        let cbor = hex::decode(format!("82019f8200581c{MAINNET_KEY}ff")).unwrap();
+        let script: KeepRaw<pallas_primitives::dijkstra::NativeScript> =
+            minicbor::decode(&cbor).unwrap();
+
+        assert_eq!(
+            script.original_hash().to_string(),
+            "bffefcf34609c056e83ded08b486018c92e3737d9e6694d1d5e6b236",
+            "the script with an indefinite length list hashes those bytes"
+        );
     }
 
     #[test]

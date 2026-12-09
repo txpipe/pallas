@@ -630,7 +630,7 @@ macro_rules! impl_cardano_mapper_shared {
                 tx: &pallas_traverse::MultiEraTx,
             ) -> Vec<u5c::Script> {
                 let ns = tx
-                    .multi_era_aux_native_scripts()
+                    .multi_era_aux_native_scripts_with_bytes()
                     .into_iter()
                     .map(|x| Self::map_any_native_script(&x))
                     .map(|x| u5c::Script {
