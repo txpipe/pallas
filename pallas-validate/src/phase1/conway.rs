@@ -10,11 +10,9 @@ use crate::utils::{
     conway_add_minted_non_zero, conway_add_values, conway_get_val_size_in_words,
     conway_lovelace_diff_or_fail, conway_values_are_equal, get_conway_tx_size,
     get_lovelace_from_conway_val, get_payment_part, get_shelley_address, is_byron_address,
-    mk_alonzo_vk_wits_check_list, verify_signature,
+    mk_alonzo_vk_wits_check_list, sort_reward_accounts, verify_signature,
 };
-use pallas_addresses::{
-    Address, Network, ScriptHash, ShelleyAddress, ShelleyPaymentPart, StakeAddress, StakePayload,
-};
+use pallas_addresses::{Address, ScriptHash, ShelleyAddress, ShelleyPaymentPart, StakeAddress};
 use pallas_codec::utils::{Bytes, KeepRaw, NonEmptySet};
 use pallas_primitives::{
     AddrKeyhash, Hash, PlutusData, PlutusScript, PolicyId, PositiveCoin, TransactionInput, babbage,
@@ -24,7 +22,6 @@ use pallas_primitives::{
     },
 };
 use pallas_traverse::{MultiEraInput, MultiEraOutput, OriginalHash};
-use std::cmp::Ordering;
 use std::ops::Deref;
 
 pub fn validate_conway_tx(
@@ -1229,28 +1226,6 @@ fn sort_inputs(unsorted_inputs: &[TransactionInput]) -> Vec<TransactionInput> {
     let mut res: Vec<TransactionInput> = unsorted_inputs.to_owned();
     res.sort();
     res
-}
-
-// Sorting function for reward accounts (withdrawals).
-fn sort_reward_accounts(a: &StakeAddress, b: &StakeAddress) -> Ordering {
-    fn network_tag(network: Network) -> u8 {
-        match network {
-            Network::Testnet => 0,
-            Network::Mainnet => 1,
-            Network::Other(tag) => tag,
-        }
-    }
-
-    if a.network() != b.network() {
-        return network_tag(a.network()).cmp(&network_tag(b.network()));
-    }
-
-    match (a.payload(), b.payload()) {
-        (StakePayload::Script(..), StakePayload::Stake(..)) => Ordering::Less,
-        (StakePayload::Stake(..), StakePayload::Script(..)) => Ordering::Greater,
-        (StakePayload::Script(hash_a), StakePayload::Script(hash_b)) => hash_a.cmp(hash_b),
-        (StakePayload::Stake(hash_a), StakePayload::Stake(hash_b)) => hash_a.cmp(hash_b),
-    }
 }
 
 fn mk_plutus_script_redeemer_pointers(
