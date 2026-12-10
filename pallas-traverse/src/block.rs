@@ -375,7 +375,7 @@ mod tests {
         assert_eq!(block.tx_count(), 0);
         assert!(block.is_empty());
         assert_eq!(block.header().block_body_contains_leios_cert(), Some(false));
-        assert!(block.header().eb_announcement().is_none());
+        assert!(block.header().eb_references_announcement().is_none());
         assert!(block.leios_certificate().is_none());
         assert!(block.peras_certificate().is_none());
     }
