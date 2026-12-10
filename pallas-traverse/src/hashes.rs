@@ -121,17 +121,22 @@ impl OriginalHash<32> for KeepRaw<'_, babbage::Header> {
     }
 }
 
+/// A Dijkstra header hashes the bytes of its body followed by the bytes of its signature.
 #[cfg(feature = "unstable")]
-impl ComputeHash<32> for dijkstra::Header {
+impl ComputeHash<32> for dijkstra::Header<'_> {
     fn compute_hash(&self) -> Hash<32> {
-        Hasher::<256>::hash_cbor(self)
+        let mut hasher = Hasher::<256>::new();
+        let () =
+            pallas_codec::minicbor::encode(&self.header_body, &mut hasher).expect("Infallible");
+        hasher.input(&self.body_signature);
+        hasher.finalize()
     }
 }
 
 #[cfg(feature = "unstable")]
-impl OriginalHash<32> for KeepRaw<'_, dijkstra::Header> {
+impl OriginalHash<32> for KeepRaw<'_, dijkstra::Header<'_>> {
     fn original_hash(&self) -> Hash<32> {
-        Hasher::<256>::hash(self.raw_cbor())
+        self.compute_hash()
     }
 }
 
@@ -484,128 +489,13 @@ mod tests {
 
     #[test]
     fn every_fixture_block_hashes_as_the_node_recorded_it() {
-        #[allow(unused_mut)]
-        let mut cases = vec![(
+        let cases = [(
             include_str!("../../test_data/conway5.block"),
             "802112126cc600a6afc5193a0150aafd9f6563bec28207df7e6c20cc62e95f8e",
             4254u64,
             86373u64,
             crate::Era::Conway,
         )];
-
-        #[cfg(feature = "unstable")]
-        cases.extend([
-            (
-                include_str!("../../test_data/dijkstra1.block"),
-                "d0c2a26a0192baf397b75cd38137987d82036c269089362842888279f3e19daf",
-                4255,
-                86463,
-                crate::Era::Dijkstra,
-            ),
-            (
-                include_str!("../../test_data/dijkstra2.block"),
-                "adb23531ebb61891912e6a4bdabcbaaa053223d2de342eedbaa9b6af4fb526f3",
-                4277,
-                86855,
-                crate::Era::Dijkstra,
-            ),
-            (
-                include_str!("../../test_data/dijkstra3.block"),
-                "294b3df1e6758e6f17f2b5a09ed469c6ec37c2db4d274264c8ee5edabe31229a",
-                14094,
-                285530,
-                crate::Era::Dijkstra,
-            ),
-            (
-                include_str!("../../test_data/dijkstra4.block"),
-                "f8926da4333a3ce5fdb7b60a00d80eb23da0823c6962f06abfdee149b59dae41",
-                14212,
-                289441,
-                crate::Era::Dijkstra,
-            ),
-            (
-                include_str!("../../test_data/dijkstra5.block"),
-                "7b7c9f48ac331106e9f9ef03856090bc6275f09fca5bb4c789068d04c54b079a",
-                14534,
-                299514,
-                crate::Era::Dijkstra,
-            ),
-            (
-                include_str!("../../test_data/dijkstra6.block"),
-                "dec1d7087ff0191191fd3bac1559ae1b9c40b93ad33ec9cfba1f2e4722019a23",
-                14278,
-                291625,
-                crate::Era::Dijkstra,
-            ),
-            (
-                include_str!("../../test_data/dijkstra7.block"),
-                "920a4883bf663cd3640af8ee87292edd391ff9b99debef2ba556f2f8e9d5761d",
-                14936,
-                311104,
-                crate::Era::Dijkstra,
-            ),
-            (
-                include_str!("../../test_data/dijkstra8.block"),
-                "33a48eee693522320891dd4d1da8ee33c288c854eb25337802dbc4c912571d07",
-                17403,
-                371723,
-                crate::Era::Dijkstra,
-            ),
-            (
-                include_str!("../../test_data/dijkstra9.block"),
-                "112495349409ccaa7a57e810aa59b014337612438a3e07cd5ce1bb3126dfbbea",
-                17512,
-                374306,
-                crate::Era::Dijkstra,
-            ),
-            (
-                include_str!("../../test_data/dijkstra10.block"),
-                "917c72dcd2d2222df5cc82fcebea55c4f9135e5f1491afd66d79d48d52e42f60",
-                17297,
-                369030,
-                crate::Era::Dijkstra,
-            ),
-            (
-                include_str!("../../test_data/dijkstra11.block"),
-                "e45c1dc810ddfb36ffb9647eaf08861b4611fb4e872a227c00337dddf2680b8c",
-                16808,
-                354033,
-                crate::Era::Dijkstra,
-            ),
-            (
-                include_str!("../../test_data/dijkstra12.block"),
-                "3e0e56a9af0cb26e0641747ca835874135d02d35a29820a5e4de6beb37c17914",
-                17794,
-                380643,
-                crate::Era::Dijkstra,
-            ),
-            (
-                include_str!("../../test_data/dijkstra13.block"),
-                "cf522686b27e452b3e261904058c7e323f3723e2f5c629e5a7542579b59474b4",
-                14594,
-                301082,
-                crate::Era::Dijkstra,
-            ),
-            (
-                include_str!("../../test_data/dijkstra14.block"),
-                "9b481f4b4fa46de9a1bde085570b5fc9d90f161f99bde7f63bfe4ed20dbc37bf",
-                28687,
-                620349,
-                crate::Era::Dijkstra,
-            ),
-            (
-                include_str!("../../test_data/dijkstra15.block"),
-                "0db84efa0259153a240cecacd0f9e52f942d40f96b132ebd0d5b3526e19b3a7b",
-                17406,
-                371916,
-                crate::Era::Dijkstra,
-            ),
-        ]);
-
-        #[cfg(feature = "unstable")]
-        assert_eq!(cases.len(), 16, "one Conway fixture and fifteen Dijkstra");
-        #[cfg(not(feature = "unstable"))]
-        assert_eq!(cases.len(), 1, "the Conway fixture alone without the era");
 
         for (block_str, hash, number, slot, era) in cases {
             let cbor = hex::decode(block_str).expect("invalid hex");
@@ -617,6 +507,95 @@ mod tests {
             assert_eq!(block.number(), number, "block number");
             assert_eq!(block.slot(), slot, "slot");
         }
+    }
+
+    #[cfg(feature = "unstable")]
+    #[test]
+    fn dijkstra_headers_hash_as_the_node_recorded_them() {
+        let headers = [
+            (
+                include_str!("../../test_data/musashi-9727.header"),
+                "70632ec964aec93cbb5dc3bf117d55653271b026fab4aaa9546b938cf1d679de",
+            ),
+            (
+                include_str!("../../test_data/musashi-11726.header"),
+                "f44a6322824ace73cf32a5d41a9bee626fe411a72281fb45c24f6c02500ebcb8",
+            ),
+            (
+                include_str!("../../test_data/musashi-12504.header"),
+                "7cf9ed50010f3de587102db638074267c7a7f74a2d07a8d590e7fdf46a739669",
+            ),
+            (
+                include_str!("../../test_data/musashi-13449.header"),
+                "896c99d299ca0cc0127140bac646fb58cb23539aee3ecef9bba94674590db0e3",
+            ),
+        ];
+
+        for (header_str, hash) in headers {
+            let cbor = hex::decode(header_str).expect("invalid hex");
+            let header = crate::MultiEraHeader::decode(7, None, &cbor).expect("invalid cbor");
+            assert_eq!(header.hash().to_string(), hash);
+        }
+    }
+
+    #[cfg(feature = "unstable")]
+    #[test]
+    fn a_leios_header_hash_takes_its_body_bytes_as_read() {
+        let raw = hex::decode(include_str!("../../test_data/musashi-9727.header")).unwrap();
+        let mut d = minicbor::Decoder::new(&raw);
+        d.array().unwrap();
+        let start = d.position();
+        assert_eq!(d.array().unwrap(), Some(12), "a definite twelve field body");
+        let contents = d.position();
+        d.set_position(start);
+        d.skip().unwrap();
+        let end = d.position();
+        let signature = d.bytes().unwrap();
+
+        let mut body = vec![0x9f];
+        body.extend_from_slice(&raw[contents..end]);
+        body.push(0xff);
+        let mut indefinite = raw[..start].to_vec();
+        indefinite.extend_from_slice(&body);
+        indefinite.extend_from_slice(&raw[end..]);
+
+        let header = crate::MultiEraHeader::decode(7, None, &indefinite).expect("invalid cbor");
+        let mut hashed = body;
+        hashed.extend_from_slice(signature);
+        assert_eq!(
+            header.hash(),
+            pallas_crypto::hash::Hasher::<256>::hash(&hashed),
+            "the body bytes as read, in an indefinite array, followed by the raw signature"
+        );
+    }
+
+    #[cfg(feature = "unstable")]
+    #[test]
+    fn a_decoded_or_built_dijkstra_header_computes_its_hash() {
+        use pallas_codec::utils::KeepRaw;
+        use pallas_crypto::hash::Hasher;
+        use pallas_primitives::dijkstra;
+
+        let cbor = hex::decode(include_str!("../../test_data/musashi-9727.header")).unwrap();
+        let leios: dijkstra::Header = minicbor::decode(&cbor).unwrap();
+        assert_eq!(
+            leios.compute_hash().to_string(),
+            "70632ec964aec93cbb5dc3bf117d55653271b026fab4aaa9546b938cf1d679de"
+        );
+
+        let mut body = leios.header_body.clone().unwrap();
+        body.slot += 1;
+        let built = dijkstra::Header {
+            header_body: KeepRaw::from(body.clone()),
+            body_signature: leios.body_signature.clone(),
+        };
+        let mut hashed = minicbor::to_vec(&body).unwrap();
+        hashed.extend_from_slice(&built.body_signature);
+        assert_eq!(
+            built.compute_hash(),
+            Hasher::<256>::hash(&hashed),
+            "a header built in code hashes its body's encoding followed by its raw signature"
+        );
     }
 
     /// The header's body size and hash are the producer's, not this crate's encoder.
