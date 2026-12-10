@@ -18,7 +18,7 @@ pallas-crypto.workspace = true
 pallas-codec.workspace = true
 hex.workspace = true
 thiserror.workspace = true
-paste = "1.0.14"
+pastey = "0.2.3"
 itertools.workspace = true
 
 # TODO: remove once GenesisValue moves into new genesis crate
