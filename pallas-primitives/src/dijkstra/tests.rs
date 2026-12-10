@@ -1,8 +1,8 @@
 use super::{
     AccountBalanceInterval, AccountBalanceIntervals, AuxiliaryData, Block, BlockTransaction,
     Certificate, CostModels, DRep, EndorserBlock, GovAction, Guards, Header, MempoolTransaction,
-    NativeScript, NonEmptySet, ProposalProcedure, Set, SetArm, StakeCredential, TransactionBody,
-    TransactionOutput, Value, WitnessSet,
+    NativeScript, NonEmptySet, ProposalProcedure, ProtocolParamUpdate, Set, SetArm,
+    StakeCredential, TransactionBody, TransactionOutput, Value, WitnessSet,
 };
 use pallas_codec::minicbor;
 use pallas_codec::utils::{KeepRaw, Nullable};
@@ -384,13 +384,13 @@ fn dijkstra_header_is_not_a_babbage_header() {
         let leios_tail = minicbor::to_vec(as_dijkstra.header_body.block_body_contains_leios_cert)
             .unwrap()
             .len()
-            + minicbor::to_vec(&as_dijkstra.header_body.eb_announcement)
+            + minicbor::to_vec(&as_dijkstra.header_body.eb_references_announcement)
                 .unwrap()
                 .len();
         assert_eq!(
             raw.len() - babbage_bytes.len(),
             leios_tail,
-            "{name}: the dropped tail should be exactly block_body_contains_leios_cert plus eb_announcement"
+            "{name}: the dropped tail should be exactly block_body_contains_leios_cert plus eb_references_announcement"
         );
 
         assert_eq!(minicbor::to_vec(&as_dijkstra).unwrap(), raw);
@@ -399,19 +399,19 @@ fn dijkstra_header_is_not_a_babbage_header() {
     let empty: Header = header_of("dijkstra1");
     assert!(!empty.header_body.block_body_contains_leios_cert);
     assert!(matches!(
-        empty.header_body.eb_announcement,
+        empty.header_body.eb_references_announcement,
         crate::Nullable::Null
     ));
 
     let populated: Header = header_of("dijkstra8");
     assert!(populated.header_body.block_body_contains_leios_cert);
     assert!(matches!(
-        populated.header_body.eb_announcement,
+        populated.header_body.eb_references_announcement,
         crate::Nullable::Some(_)
     ));
 
     let width = |h: &Header| {
-        minicbor::to_vec(&h.header_body.eb_announcement)
+        minicbor::to_vec(&h.header_body.eb_references_announcement)
             .unwrap()
             .len()
     };
@@ -624,8 +624,9 @@ const ABSENT_RULES: &[&str] = &[
     "transaction",
     // Renamed to `mempool_transaction`.
     "transaction_mempool",
-    // Renamed to `eb_announcement`.
+    // Renamed to `eb_announcement`, then to `eb_references_announcement`.
     "leios_announcement",
+    "eb_announcement",
     // Renamed to `bls_key`.
     "leios_key",
     // Deleted with `redeemers`' array arm.
@@ -659,8 +660,10 @@ const NOT_RULES: &[&str] = &[
     "deposit",
     "eb_hash",
     "eb_size",
+    "highest_supported_major_version",
     "is_valid",
     "pledge",
+    "self_reported_software_tag",
     "signers",
     "success",
     "ttl",
@@ -898,6 +901,193 @@ fn every_leios_fetch_citation_matches_the_leios_fetch_messages() {
     assert!(!defines_rule(LEIOS_FETCH_CDDL, "block_body"));
 }
 
+const BABBAGE_MODEL_RS: &str = include_str!("../babbage/model.rs");
+
+/// The text of the CDDL rule `name` in `text`, from its name to the next blank line, with comments removed.
+fn rule_text(text: &str, name: &str) -> Option<String> {
+    let mut lines = text.lines().skip_while(|line| {
+        !line
+            .strip_prefix(name)
+            .is_some_and(|rest| rest.trim_start().starts_with('='))
+    });
+    let first = lines.next()?;
+    Some(
+        std::iter::once(first)
+            .chain(lines.take_while(|line| !line.trim().is_empty()))
+            .map(|line| line.split(';').next().unwrap_or_default())
+            .collect::<Vec<_>>()
+            .join(" "),
+    )
+}
+
+/// The entries of the CDDL array rule `name` in `text`, in order, as each one's member name, if it has one, and its type.
+fn rule_entries(text: &str, name: &str) -> Option<Vec<(Option<String>, String)>> {
+    let rule = rule_text(text, name)?;
+    let inner = rule
+        .split_once('=')?
+        .1
+        .trim()
+        .strip_prefix('[')?
+        .strip_suffix(']')?;
+
+    let mut entries = Vec::new();
+    let mut depth = 0;
+    let mut start = 0;
+    for (i, c) in inner.char_indices() {
+        match c {
+            '[' | '(' | '{' => depth += 1,
+            ']' | ')' | '}' => depth -= 1,
+            ',' if depth == 0 => {
+                entries.push(&inner[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    entries.push(&inner[start..]);
+
+    Some(
+        entries
+            .into_iter()
+            .map(|entry| match entry.split_once(':') {
+                Some((member, ty)) => (Some(member.trim().to_string()), ty.trim().to_string()),
+                None => (None, entry.trim().to_string()),
+            })
+            .collect(),
+    )
+}
+
+/// The fields of the struct `name` in the Rust source `text`, in order, as each one's CBOR index, name and type.
+fn struct_fields(text: &str, name: &str) -> Option<Vec<(usize, String, String)>> {
+    let opening = format!("pub struct {name} {{");
+    let mut lines = text
+        .lines()
+        .map(str::trim)
+        .skip_while(|line| *line != opening);
+    lines.next()?;
+
+    let mut fields = Vec::new();
+    let mut index = None;
+    for line in lines.take_while(|line| *line != "}") {
+        if let Some(rest) = line
+            .strip_prefix("#[n(")
+            .or_else(|| line.strip_prefix("#[b("))
+        {
+            index = rest.split(')').next().and_then(|n| n.parse().ok());
+        } else if let Some((field, ty)) = line
+            .strip_prefix("pub ")
+            .and_then(|rest| rest.split_once(':'))
+        {
+            fields.push((
+                index.take()?,
+                field.trim().to_string(),
+                ty.trim().trim_end_matches(',').to_string(),
+            ));
+        }
+    }
+
+    Some(fields)
+}
+
+/// The upper camel case form of a snake case rule name.
+fn upper_camel(rule: &str) -> String {
+    rule.split('_')
+        .map(|word| {
+            let mut chars = word.chars();
+            chars
+                .next()
+                .map(|first| first.to_ascii_uppercase().to_string() + chars.as_str())
+                .unwrap_or_default()
+        })
+        .collect()
+}
+
+/// Each place where a struct's fields differ by position from a rule's entries, each field named by the prefix and the entry's member name.
+fn field_differences(
+    fields: &[(usize, String, String)],
+    entries: &[(Option<String>, String)],
+    prefix: &str,
+) -> Vec<String> {
+    let mut differences = Vec::new();
+    if fields.len() != entries.len() {
+        differences.push(format!(
+            "{} fields for {} entries",
+            fields.len(),
+            entries.len()
+        ));
+    }
+
+    for (position, entry) in entries.iter().enumerate() {
+        // A bare entry names both the field and its type.
+        let (expected_name, expected_type) = match entry {
+            (Some(member), _) => (format!("{prefix}{member}"), None),
+            (None, rule) => (format!("{prefix}{rule}"), Some(upper_camel(rule))),
+        };
+        let expected = match &expected_type {
+            Some(ty) => format!("{expected_name}: {ty}"),
+            None => expected_name.clone(),
+        };
+        match fields.iter().find(|(index, _, _)| *index == position) {
+            None => differences.push(format!(
+                "no field at index {position}, where the rule has {expected}"
+            )),
+            Some((_, name, ty)) => {
+                if *name != expected_name || expected_type.as_ref().is_some_and(|t| t != ty) {
+                    differences.push(format!(
+                        "index {position} is {name}: {ty}, where the rule has {expected}"
+                    ));
+                }
+            }
+        }
+    }
+
+    differences
+}
+
+#[test]
+fn header_types_name_their_fields_as_the_ledger_rules_do() {
+    let pairs = [
+        ("HeaderBody", MODEL_RS, "header_body", ""),
+        ("HeaderVersionInfo", MODEL_RS, "header_version_info", ""),
+        (
+            "EbReferencesAnnouncement",
+            MODEL_RS,
+            "eb_references_announcement",
+            "",
+        ),
+        // Every Praos era shares this type, and its field names carry the rule name as a prefix.
+        (
+            "OperationalCert",
+            BABBAGE_MODEL_RS,
+            "operational_cert",
+            "operational_cert_",
+        ),
+    ];
+
+    let mut differences = Vec::new();
+    for (ty, source, rule, prefix) in pairs {
+        let Some(entries) = rule_entries(DEFS_CDDL, rule) else {
+            differences.push(format!("defs.cddl defines no array rule {rule}"));
+            continue;
+        };
+        let Some(fields) = struct_fields(source, ty) else {
+            differences.push(format!("no struct {ty} with a CBOR index on each field"));
+            continue;
+        };
+        differences.extend(
+            field_differences(&fields, &entries, prefix)
+                .into_iter()
+                .map(|difference| format!("{ty} against {rule}: {difference}")),
+        );
+    }
+    assert!(differences.is_empty(), "{}", differences.join("\n"));
+
+    // `OperationalCert` read without its prefix differs from the rule.
+    let entries = rule_entries(DEFS_CDDL, "operational_cert").unwrap();
+    let fields = struct_fields(BABBAGE_MODEL_RS, "OperationalCert").unwrap();
+    assert!(!field_differences(&fields, &entries, "").is_empty());
+}
+
 #[test]
 fn conway_header_is_refused_as_dijkstra() {
     let conway = hex::decode(include_str!("../../../test_data/conway1.block")).unwrap();
@@ -953,6 +1143,34 @@ fn a_proposal_keeps_the_dijkstra_parameter_keys() {
         ),
         other => panic!("expected a parameter change action, found {other:?}"),
     }
+}
+
+#[test]
+fn a_parameter_update_re_encodes_every_key_and_each_nil() {
+    let cases = [
+        // Key 38 set to a value, the shape every earlier key has.
+        ("38 set", "a11826d81e820301"),
+        // Keys 49 to 56, with 50 and 54 as tag 30 rationals.
+        (
+            "49 to 56",
+            "a8183118711832d81e8207031833187218341873183518741836d81e8201091837187518381876",
+        ),
+        // Keys 38 and 53 set to nil, which the CDDL admits for those two keys alone.
+        ("38 and 53 nil", "a21826f61835f6"),
+    ];
+
+    let mut lost = Vec::new();
+    for (label, hex_str) in cases {
+        let bytes = hex::decode(hex_str).unwrap();
+        let update: ProtocolParamUpdate = minicbor::decode(&bytes)
+            .unwrap_or_else(|e| panic!("{label}: the update did not decode: {e:?}"));
+        let encoded = hex::encode(minicbor::to_vec(&update).unwrap());
+        if encoded != hex_str {
+            lost.push((label, encoded));
+        }
+    }
+
+    assert_eq!(lost, vec![], "these updates lost a key on re-encode");
 }
 
 /// `pool_params` carries `? bls_key : bls_key/ nil` (`defs.cddl`) between
@@ -1282,7 +1500,7 @@ fn a_block_carrying_both_leios_fields_reads_both() {
         "a BLS12-381 signature is 48 bytes"
     );
 
-    let crate::Nullable::Some(announcement) = &header.header_body.eb_announcement else {
+    let crate::Nullable::Some(announcement) = &header.header_body.eb_references_announcement else {
         panic!("dijkstra8 must carry an endorser block announcement");
     };
     assert_eq!(
@@ -1308,7 +1526,10 @@ fn a_certificate_travels_without_an_announcement() {
 
     assert!(header.header_body.block_body_contains_leios_cert);
     assert!(
-        matches!(header.header_body.eb_announcement, crate::Nullable::Null),
+        matches!(
+            header.header_body.eb_references_announcement,
+            crate::Nullable::Null
+        ),
         "dijkstra9 is the block that certifies without announcing"
     );
 
@@ -1340,7 +1561,9 @@ fn a_certificate_travels_without_an_announcement() {
         crate::Nullable::Null
     ));
     assert!(matches!(
-        header_of("dijkstra11").header_body.eb_announcement,
+        header_of("dijkstra11")
+            .header_body
+            .eb_references_announcement,
         crate::Nullable::Null
     ));
     assert!(
@@ -1350,7 +1573,7 @@ fn a_certificate_travels_without_an_announcement() {
     );
 }
 
-/// `eb_announcement = [eb_hash : hash32, eb_size : uint .size 4]` (`defs.cddl`).
+/// `eb_references_announcement = [eb_hash : hash32, eb_size : uint .size 4]` (`defs.cddl`).
 /// dijkstra15 announces 71103 bytes, past what two bytes hold, so the size is
 /// written as a five byte uint where dijkstra8's 39495 is a three byte one.
 #[test]
@@ -1367,7 +1590,8 @@ fn an_announced_size_reaches_the_five_byte_uint() {
         let block = block_of(name);
         let header = header_of(name);
 
-        let crate::Nullable::Some(announcement) = &header.header_body.eb_announcement else {
+        let crate::Nullable::Some(announcement) = &header.header_body.eb_references_announcement
+        else {
             panic!("{name} must carry an endorser block announcement");
         };
         assert_eq!(announcement.eb_size, size, "{name}: the announced size");
@@ -1789,6 +2013,66 @@ fn an_account_balance_interval_is_two_elements_or_none() {
         assert!(
             err.to_string().contains("account_balance_interval"),
             "the {name} array was refused for some other reason: {err}"
+        );
+    }
+}
+
+/// Provenance for this fixture is in `test_data/dijkstra-generated.md`.
+const VERSION_INFO_BLOCK: &str =
+    include_str!("../../../test_data/dijkstra-generated/block-header-version-info.hex");
+
+/// The version info of the generated block's header, as hex.
+const VERSION_INFO: &str = "821a3be658c11aeb03cba5";
+
+fn generated_header_hex() -> String {
+    let block = hex::decode(VERSION_INFO_BLOCK.trim()).unwrap();
+    let mut d = minicbor::Decoder::new(&block);
+    d.array().unwrap();
+    let start = d.position();
+    d.skip().unwrap();
+    hex::encode(&block[start..d.position()])
+}
+
+#[test]
+fn a_version_info_in_an_indefinite_array_reads_to_its_break() {
+    let header = generated_header_hex();
+    let bytes = hex::decode(header.replace(VERSION_INFO, "9f1a3be658c11aeb03cba5ff")).unwrap();
+    let mut d = minicbor::Decoder::new(&bytes);
+    let header: Header = d.decode().expect("an indefinite version info must decode");
+    assert_eq!(d.position(), bytes.len());
+    let info = &header.header_body.header_version_info;
+    assert_eq!(info.highest_supported_major_version, 1004951745);
+    assert_eq!(info.self_reported_software_tag, 3942894501);
+}
+
+#[test]
+fn a_version_info_field_past_four_bytes_is_refused() {
+    let header = generated_header_hex();
+    assert_eq!(header.matches(VERSION_INFO).count(), 1);
+    let at = header.find(VERSION_INFO).unwrap() / 2;
+
+    let widest = hex::decode(header.replace(VERSION_INFO, "821affffffff1affffffff")).unwrap();
+    minicbor::decode::<Header>(&widest).expect("both fields at u32::MAX must decode");
+
+    for (field, info, position) in [
+        (
+            "highest_supported_major_version",
+            "821b00000001000000001aeb03cba5",
+            at + 1,
+        ),
+        (
+            "self_reported_software_tag",
+            "821a3be658c11b0000000100000000",
+            at + 6,
+        ),
+    ] {
+        let mutated = hex::decode(header.replace(VERSION_INFO, info)).unwrap();
+        let err =
+            minicbor::decode::<Header>(&mutated).expect_err("a field of 2^32 must not decode");
+        assert_eq!(
+            err.position(),
+            Some(position),
+            "{field} was refused somewhere else: {err}"
         );
     }
 }

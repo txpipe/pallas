@@ -68,6 +68,8 @@ transaction hash to transaction size in bytes, as leios-fetch delivered it,
 written as lowercase hex with no trailing newline. Each body's blake2b-256 and
 length are the `eb_hash` and `eb_size` of the `eb_announcement` in the header of
 the block named beside it.
+At ledger commit 7e72138b the same header position is `eb_references_announcement`,
+the hash and size of the endorser block references rather than of the endorser block.
 
 `dijkstra-17402.ebbody` was fetched on 2026-09-22 over leios-fetch from a node
 of the chain above, cardano-node `afa091b4af2795d1d9c46e59145ed16127760f7b`, at
@@ -177,3 +179,22 @@ the builder cannot drift apart.
 The two proposal files are read by `pallas-primitives` and by
 `pallas-traverse`, and the two transaction files by `pallas-utxorpc`, so one
 set of bytes serves every crate that needs the shape.
+
+## Musashi headers
+
+Headers from the Musashi chain of the w49 respin. Each file is lowercase hex
+of the header CBOR, no trailing newline, cut from the block at the chunk,
+offset and length below in the relay's ImmutableDB snapshot.
+
+| | |
+| --- | --- |
+| network | Musashi, w49 respin |
+| source | `https://leios2-rel-b-1.play.dev.cardano.org/leios.tar.zst`, last modified 2026-12-07 15:00:58 GMT |
+| snapshot sha256 | `14217841a1174b45e88843e87495e238545332a41d0f8cf63ea4d592e4ebac76` |
+
+| file | slot | block | chunk | offset | block bytes | header bytes | hash | why |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| musashi-11726.header | 241406 | 11726 | 00223 | 272754 | 899 | 892 | `f44a6322824ace73cf32a5d41a9bee626fe411a72281fb45c24f6c02500ebcb8` | an announcement without a certificate |
+
+The hash is the one the node gives, and the previous hash of the next block
+in the snapshot equals it.
