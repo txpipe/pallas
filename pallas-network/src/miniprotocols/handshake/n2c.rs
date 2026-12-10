@@ -158,6 +158,11 @@ impl super::protocol::NegotiateVersionData for VersionData {
 
         Ok(VersionData(self.0, query))
     }
+
+    /// True when the query flag is present and set.
+    fn is_query(&self) -> bool {
+        self.1 == Some(true)
+    }
 }
 
 impl Encode<()> for VersionData {
@@ -218,6 +223,14 @@ mod negotiation_tests {
             theirs.negotiate(&ours).unwrap(),
             VersionData::new(2, Some(true))
         );
+    }
+
+    /// Only a payload whose query flag is present and set asks for query mode.
+    #[test]
+    fn is_query_only_when_the_flag_is_set() {
+        assert!(VersionData::new(2, Some(true)).is_query());
+        assert!(!VersionData::new(2, Some(false)).is_query());
+        assert!(!VersionData::new(2, None).is_query());
     }
 
     /// Versions without a query flag negotiate to a payload without one.
