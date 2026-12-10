@@ -1394,24 +1394,14 @@ mod tests {
         sends_to(&outputs, peer, is_any_range)
     }
 
+    /// A `Sent` for a range the unsent map does not hold, here range 5, does
+    /// not clear the range that waits there.
     #[tokio::test]
     async fn other_range_sent_first_keeps_unsent_range() {
         tokio::time::pause();
         let mut behavior = InitiatorBehavior::default();
         let (pid, other) = (PeerId::test(46), PeerId::test(47));
         push_first_range_to(&mut behavior, &pid, &other);
-        behavior
-            .blockfetch
-            .request_block_batch(&pid, range(5), &mut behavior.outbound);
-        let outputs = drain_outputs(&mut behavior);
-        assert_eq!(
-            outputs
-                .sends()
-                .filter(|&(_, m)| is_range(m, &range(5)))
-                .count(),
-            1,
-            "setup: range 5 pushed by the caller"
-        );
         behavior.handle_io(InterfaceEvent::Sent(
             pid.clone(),
             AnyMessage::BlockFetch(bf::Message::RequestRange(range(5))),
