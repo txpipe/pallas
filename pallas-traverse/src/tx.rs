@@ -19,7 +19,7 @@ use crate::{
 };
 
 #[cfg(feature = "unstable")]
-use crate::probe;
+use crate::{TopLevelFacts, probe};
 
 impl<'b> MultiEraTx<'b> {
     pub fn from_byron(tx: &'b byron::TxPayload<'b>) -> Self {
@@ -44,8 +44,21 @@ impl<'b> MultiEraTx<'b> {
     }
 
     #[cfg(feature = "unstable")]
-    pub fn from_dijkstra_sub(tx: &'b dijkstra::SubTransaction<'b>, parent_success: bool) -> Self {
-        Self::DijkstraSub(Box::new(Cow::Borrowed(tx)), parent_success)
+    pub fn from_dijkstra_sub(
+        tx: &'b dijkstra::SubTransaction<'b>,
+        top: &dijkstra::BlockTransaction<'b>,
+    ) -> Self {
+        let top = TopLevelFacts {
+            success: top.success,
+            plutus_data: top
+                .transaction_witness_set
+                .plutus_data
+                .iter()
+                .flat_map(|x| x.iter().cloned())
+                .collect(),
+        };
+
+        Self::DijkstraSub(Box::new(Cow::Borrowed(tx)), Box::new(top))
     }
 
     pub fn encode(&self) -> Vec<u8> {
@@ -927,6 +940,94 @@ impl<'b> MultiEraTx<'b> {
         }
     }
 
+    /// Returns whether the transaction has auxiliary data.
+    pub fn has_aux_data(&self) -> bool {
+        #[cfg(feature = "unstable")]
+        if matches!(self, MultiEraTx::Dijkstra(..) | MultiEraTx::DijkstraSub(..)) {
+            return self.dijkstra_aux_data().is_some();
+        }
+
+        self.aux_data().is_some()
+    }
+
+    /// Returns the auxiliary data hash at body key 7.
+    pub fn auxiliary_data_hash(&self) -> Option<&[u8]> {
+        match self {
+            MultiEraTx::AlonzoCompatible(x, _) => x
+                .transaction_body
+                .auxiliary_data_hash
+                .as_ref()
+                .map(|x| x.as_slice()),
+            MultiEraTx::Babbage(x) => x
+                .transaction_body
+                .auxiliary_data_hash
+                .as_ref()
+                .map(|x| x.as_slice()),
+            MultiEraTx::Byron(_) => None,
+            MultiEraTx::Conway(x) => x
+                .transaction_body
+                .auxiliary_data_hash
+                .as_ref()
+                .map(|x| x.as_slice()),
+            #[cfg(feature = "unstable")]
+            MultiEraTx::Dijkstra(x) => x
+                .transaction_body
+                .auxiliary_data_hash
+                .as_ref()
+                .map(|x| x.as_slice()),
+            #[cfg(feature = "unstable")]
+            MultiEraTx::DijkstraSub(x, _) => x
+                .sub_transaction_body
+                .auxiliary_data_hash
+                .as_ref()
+                .map(|x| x.as_slice()),
+        }
+    }
+
+    /// Returns the script data hash at body key 11.
+    pub fn script_data_hash(&self) -> Option<&Hash<32>> {
+        match self {
+            MultiEraTx::AlonzoCompatible(x, _) => x.transaction_body.script_data_hash.as_ref(),
+            MultiEraTx::Babbage(x) => x.transaction_body.script_data_hash.as_ref(),
+            MultiEraTx::Byron(_) => None,
+            MultiEraTx::Conway(x) => x.transaction_body.script_data_hash.as_ref(),
+            #[cfg(feature = "unstable")]
+            MultiEraTx::Dijkstra(x) => x.transaction_body.script_data_hash.as_ref(),
+            #[cfg(feature = "unstable")]
+            MultiEraTx::DijkstraSub(x, _) => x.sub_transaction_body.script_data_hash.as_ref(),
+        }
+    }
+
+    /// Returns the current treasury value at body key 21.
+    pub fn treasury_value(&self) -> Option<u64> {
+        match self {
+            MultiEraTx::Conway(x) => x.transaction_body.treasury_value,
+            #[cfg(feature = "unstable")]
+            MultiEraTx::Dijkstra(x) => x.transaction_body.treasury_value,
+            #[cfg(feature = "unstable")]
+            MultiEraTx::DijkstraSub(x, _) => x.sub_transaction_body.treasury_value,
+            MultiEraTx::Byron(_) | MultiEraTx::AlonzoCompatible(..) | MultiEraTx::Babbage(_) => {
+                None
+            }
+        }
+    }
+
+    /// Returns the treasury donation at body key 22.
+    pub fn donation(&self) -> Option<u64> {
+        match self {
+            MultiEraTx::Conway(x) => x.transaction_body.donation.as_ref().map(u64::from),
+            #[cfg(feature = "unstable")]
+            MultiEraTx::Dijkstra(x) => x.transaction_body.donation.as_ref().map(u64::from),
+            #[cfg(feature = "unstable")]
+            MultiEraTx::DijkstraSub(x, _) => {
+                x.sub_transaction_body.donation.as_ref().map(u64::from)
+            }
+            MultiEraTx::Byron(_) | MultiEraTx::AlonzoCompatible(..) | MultiEraTx::Babbage(_) => {
+                None
+            }
+        }
+    }
+
     /// Returns the producer's verdict on the transaction, which for a sub
     /// transaction is the verdict on the transaction whose body lists it.
     pub fn is_valid(&self) -> bool {
@@ -938,7 +1039,7 @@ impl<'b> MultiEraTx<'b> {
             #[cfg(feature = "unstable")]
             MultiEraTx::Dijkstra(x) => x.success,
             #[cfg(feature = "unstable")]
-            MultiEraTx::DijkstraSub(_, success) => *success,
+            MultiEraTx::DijkstraSub(_, top) => top.success,
         }
     }
 
@@ -957,6 +1058,67 @@ impl<'b> MultiEraTx<'b> {
         }
     }
 
+    /// Returns the guards required of the top level transaction at body key 24.
+    #[cfg(feature = "unstable")]
+    pub fn required_top_level_guards(&self) -> Option<&dijkstra::RequiredTopLevelGuards> {
+        match self {
+            MultiEraTx::Dijkstra(x) => x.transaction_body.required_top_level_guards.as_ref(),
+            MultiEraTx::DijkstraSub(x, _) => {
+                x.sub_transaction_body.required_top_level_guards.as_ref()
+            }
+            MultiEraTx::Byron(_)
+            | MultiEraTx::AlonzoCompatible(..)
+            | MultiEraTx::Babbage(_)
+            | MultiEraTx::Conway(_) => None,
+        }
+    }
+
+    /// Returns the deposits into reward accounts at body key 25.
+    #[cfg(feature = "unstable")]
+    pub fn direct_deposits(&self) -> Option<&dijkstra::DirectDeposits> {
+        match self {
+            MultiEraTx::Dijkstra(x) => x.transaction_body.direct_deposits.as_ref(),
+            MultiEraTx::DijkstraSub(x, _) => x.sub_transaction_body.direct_deposits.as_ref(),
+            MultiEraTx::Byron(_)
+            | MultiEraTx::AlonzoCompatible(..)
+            | MultiEraTx::Babbage(_)
+            | MultiEraTx::Conway(_) => None,
+        }
+    }
+
+    /// Returns the reward account balance intervals at body key 26.
+    #[cfg(feature = "unstable")]
+    pub fn account_balance_intervals(&self) -> Option<&dijkstra::AccountBalanceIntervals> {
+        match self {
+            MultiEraTx::Dijkstra(x) => x.transaction_body.account_balance_intervals.as_ref(),
+            MultiEraTx::DijkstraSub(x, _) => {
+                x.sub_transaction_body.account_balance_intervals.as_ref()
+            }
+            MultiEraTx::Byron(_)
+            | MultiEraTx::AlonzoCompatible(..)
+            | MultiEraTx::Babbage(_)
+            | MultiEraTx::Conway(_) => None,
+        }
+    }
+
+    /// Returns the starting reward account balance intervals at body key 27.
+    #[cfg(feature = "unstable")]
+    pub fn starting_account_balance_intervals(
+        &self,
+    ) -> Option<&dijkstra::StartingAccountBalanceIntervals> {
+        match self {
+            MultiEraTx::Dijkstra(x) => x
+                .transaction_body
+                .starting_account_balance_intervals
+                .as_ref(),
+            MultiEraTx::Byron(_)
+            | MultiEraTx::AlonzoCompatible(..)
+            | MultiEraTx::Babbage(_)
+            | MultiEraTx::Conway(_)
+            | MultiEraTx::DijkstraSub(..) => None,
+        }
+    }
+
     /// Returns the sub transactions at body key 23, each read as a transaction
     /// of its own. Empty for every era before Dijkstra, none of which has the
     /// field, and empty for a sub transaction, whose own body has no key 23.
@@ -968,7 +1130,7 @@ impl<'b> MultiEraTx<'b> {
                 .sub_transactions
                 .iter()
                 .flat_map(|subs| subs.iter())
-                .map(|sub| MultiEraTx::from_dijkstra_sub(sub, x.success))
+                .map(|sub| MultiEraTx::from_dijkstra_sub(sub, x))
                 .collect(),
             // The rule admits no nesting, so a sub transaction carries none.
             MultiEraTx::DijkstraSub(..) => vec![],
@@ -1178,6 +1340,244 @@ mod tests {
         );
         let tx = MultiEraTx::decode_for_era(Era::Dijkstra, &cbor).unwrap();
         assert!(tx.voting_procedures().is_none());
+    }
+
+    #[test]
+    fn a_transaction_without_account_fields_reports_none() {
+        let dijkstra = testing::dijkstra_block_tx(
+            &testing::minimal_body(),
+            &testing::empty_witness_set(),
+            None,
+            true,
+        );
+        let conway = testing::conway_tx(
+            &testing::minimal_body(),
+            &testing::empty_witness_set(),
+            None,
+            true,
+        );
+
+        for (era, cbor) in [(Era::Dijkstra, dijkstra), (Era::Conway, conway)] {
+            let tx = MultiEraTx::decode_for_era(era, &cbor).unwrap();
+            assert_eq!(
+                (tx.direct_deposits(), tx.account_balance_intervals()),
+                (None, None),
+                "a {era:?} body without keys 25 and 26 reports neither"
+            );
+            assert_eq!(
+                tx.starting_account_balance_intervals(),
+                None,
+                "a {era:?} body without key 27 reports no starting balance intervals"
+            );
+        }
+    }
+
+    #[test]
+    fn only_the_top_level_body_reports_starting_balance_intervals() {
+        let sub = testing::sub_body_with_account_fields(&[0xe2; 29], 12);
+        let cbor = testing::dijkstra_block_tx(
+            &testing::body_with_starting_balance_interval(&[0xe1; 29], 27, &[&sub]),
+            &testing::empty_witness_set(),
+            None,
+            true,
+        );
+        let tx = MultiEraTx::decode_for_era(Era::Dijkstra, &cbor).unwrap();
+
+        assert_eq!(
+            tx.starting_account_balance_intervals().cloned(),
+            Some(dijkstra::StartingAccountBalanceIntervals::from([(
+                [0xe1; 29].to_vec().into(),
+                dijkstra::AccountBalanceInterval::Exact(27),
+            )])),
+            "the transaction reports key 27 of its own body"
+        );
+
+        let subs = tx.sub_transactions();
+        let sub = subs.first().expect("body key 23 holds one sub transaction");
+        assert_eq!(
+            sub.starting_account_balance_intervals(),
+            None,
+            "a sub transaction body has no key 27, so the sub transaction reports none"
+        );
+    }
+
+    #[test]
+    fn each_transaction_reports_the_account_fields_of_its_own_body() {
+        let sub = testing::sub_body_with_account_fields(&[0xe2; 29], 12);
+        let cbor = testing::dijkstra_block_tx(
+            &testing::body_with_account_fields(&[0xe1; 29], 7, &[&sub]),
+            &testing::empty_witness_set(),
+            None,
+            true,
+        );
+        let tx = MultiEraTx::decode_for_era(Era::Dijkstra, &cbor).unwrap();
+        let subs = tx.sub_transactions();
+        let sub = subs.first().expect("body key 23 holds one sub transaction");
+
+        let read = |tx: &MultiEraTx| {
+            (
+                tx.direct_deposits().cloned(),
+                tx.account_balance_intervals().cloned(),
+            )
+        };
+        let written = |account: [u8; 29], coin: u64| {
+            (
+                Some(dijkstra::DirectDeposits::from([(
+                    account.to_vec().into(),
+                    coin,
+                )])),
+                Some(dijkstra::AccountBalanceIntervals::from([(
+                    account.to_vec().into(),
+                    dijkstra::AccountBalanceInterval::Exact(coin),
+                )])),
+            )
+        };
+
+        assert_eq!(
+            read(&tx),
+            written([0xe1; 29], 7),
+            "the transaction reports keys 25 and 26 of its own body"
+        );
+        assert_eq!(
+            read(sub),
+            written([0xe2; 29], 12),
+            "the sub transaction reports keys 25 and 26 of the sub body, not of the body carrying it"
+        );
+    }
+
+    /// Keys 7, 11, 21 and 22 of a transaction and whether it has auxiliary data.
+    type HashesAndTreasury = (
+        Option<Vec<u8>>,
+        Option<Vec<u8>>,
+        Option<u64>,
+        Option<u64>,
+        bool,
+    );
+
+    /// Reads keys 7, 11, 21 and 22 and the auxiliary data presence of a transaction.
+    fn read_hashes_and_treasury(tx: &MultiEraTx) -> HashesAndTreasury {
+        (
+            tx.auxiliary_data_hash().map(|x| x.to_vec()),
+            tx.script_data_hash().map(|x| x.to_vec()),
+            tx.treasury_value(),
+            tx.donation(),
+            tx.has_aux_data(),
+        )
+    }
+
+    #[test]
+    fn a_transaction_without_hashes_or_treasury_fields_reports_none() {
+        let dijkstra = testing::dijkstra_block_tx(
+            &testing::minimal_body(),
+            &testing::empty_witness_set(),
+            None,
+            true,
+        );
+        let conway = testing::conway_tx(
+            &testing::minimal_body(),
+            &testing::empty_witness_set(),
+            None,
+            true,
+        );
+
+        for (era, cbor) in [(Era::Dijkstra, dijkstra), (Era::Conway, conway)] {
+            let tx = MultiEraTx::decode_for_era(era, &cbor).unwrap();
+            assert_eq!(
+                read_hashes_and_treasury(&tx),
+                (None, None, None, None, false),
+                "a {era:?} body without keys 7, 11, 21 and 22 and with nil auxiliary data reports none of them"
+            );
+        }
+    }
+
+    #[test]
+    fn each_transaction_reports_the_hashes_and_treasury_fields_of_its_own_body() {
+        let aux = testing::post_alonzo_aux_data(&testing::native_script_pubkey(1), None);
+        let sub = testing::sub_body_with_hashes_and_treasury(5);
+        let dijkstra = testing::dijkstra_block_tx(
+            &testing::body_with_hashes_and_treasury(3, &[&sub]),
+            &testing::empty_witness_set(),
+            Some(&aux),
+            true,
+        );
+        let conway = testing::conway_tx(
+            &testing::body_with_hashes_and_treasury(4, &[]),
+            &testing::empty_witness_set(),
+            Some(&aux),
+            true,
+        );
+
+        let written = |fill: u8, aux: bool| {
+            let (aux_hash, script_hash, treasury, donation) = testing::hashes_and_treasury(fill);
+            (
+                Some(aux_hash.to_vec()),
+                Some(script_hash.to_vec()),
+                Some(treasury),
+                Some(donation),
+                aux,
+            )
+        };
+
+        let tx = MultiEraTx::decode_for_era(Era::Dijkstra, &dijkstra).unwrap();
+        assert_eq!(
+            read_hashes_and_treasury(&tx),
+            written(3, true),
+            "a Dijkstra transaction reports keys 7, 11, 21 and 22 of its own body and its auxiliary data"
+        );
+
+        let subs = tx.sub_transactions();
+        let sub = subs.first().expect("body key 23 holds one sub transaction");
+        assert_eq!(
+            read_hashes_and_treasury(sub),
+            written(5, false),
+            "the sub transaction reports keys 7, 11, 21 and 22 of the sub body, and its own nil auxiliary data"
+        );
+
+        let tx = MultiEraTx::decode_for_era(Era::Conway, &conway).unwrap();
+        assert_eq!(
+            read_hashes_and_treasury(&tx),
+            written(4, true),
+            "a Conway transaction reports keys 7, 11, 21 and 22 of its body and its auxiliary data"
+        );
+    }
+
+    #[test]
+    fn an_alonzo_and_a_babbage_transaction_report_the_hashes_of_their_body() {
+        let hash = |x: &str| Some(hex::decode(x).unwrap());
+        let cases = [
+            (
+                include_str!("../../test_data/alonzo2.tx"),
+                Era::Alonzo,
+                (
+                    None,
+                    hash("9667ea60b8359b52724b91d312372d7b711143895c8221e8b42684aa349d73ad"),
+                    None,
+                    None,
+                    false,
+                ),
+            ),
+            (
+                include_str!("../../test_data/babbage5.tx"),
+                Era::Babbage,
+                (
+                    hash("ce6e3db1fe7397d6b3a423ada6ae73cbb5eb080436a61123cfa8b65f81b3b84d"),
+                    hash("5e005a7d39c61cf611c45b00bc8ba1a19b8a12263a5e0a4f3c153e54344e805d"),
+                    None,
+                    None,
+                    true,
+                ),
+            ),
+        ];
+
+        for (tx_str, era, expected) in cases {
+            let cbor = hex::decode(tx_str.trim()).expect("invalid hex");
+            let tx = MultiEraTx::decode_for_era(era, &cbor).unwrap();
+            assert_eq!(
+                read_hashes_and_treasury(&tx),
+                expected,
+                "the {era:?} transaction reports keys 7 and 11 of its body, and has no key 21 or 22"
+            );
+        }
     }
 
     fn dijkstra_block_bytes() -> Vec<u8> {
@@ -1570,6 +1970,102 @@ mod tests {
             empty.sub_transactions().is_empty(),
             "a body without key 23 must report no sub transaction"
         );
+    }
+
+    #[test]
+    fn a_transaction_that_is_no_sub_transaction_reports_no_top_level_datum() {
+        let cbor = hex::decode(include_str!("../../test_data/datum-only.tx")).unwrap();
+        let tx = MultiEraTx::decode_for_era(Era::Conway, &cbor).unwrap();
+        let hashes = |data: &[KeepRaw<'_, pallas_primitives::PlutusData>]| {
+            data.iter()
+                .map(|x| x.original_hash().to_string())
+                .collect::<Vec<_>>()
+        };
+
+        assert_eq!(
+            hashes(tx.plutus_data()),
+            ["9e1199a988ba72ffd6e9c269cadb3b53b5f360ff99f112d9b2ee30c4d74ad88b"]
+        );
+        assert_eq!(hashes(tx.top_level_plutus_data()), Vec::<String>::new());
+    }
+
+    #[test]
+    fn each_sub_transaction_copies_the_verdict_of_its_top_level_transaction() {
+        let mempool = hex::decode(include_str!("../../test_data/dijkstra-sub-batch.tx")).unwrap();
+
+        // The four element form is the three element form with its array
+        // head raised by one and the validity flag written last.
+        for (flag, success) in [(0xf5, true), (0xf4, false)] {
+            let mut cbor = mempool.clone();
+            assert_eq!(cbor[0], 0x83);
+            cbor[0] = 0x84;
+            cbor.push(flag);
+            let top = MultiEraTx::decode_for_era(Era::Dijkstra, &cbor).unwrap();
+            assert_eq!(
+                top.hash().to_string(),
+                "984e5de3a64b4ccfa6fc720efdc1a2c496ef0a8b593cf3bf23df4a395755a82c"
+            );
+            assert_eq!(top.is_valid(), success);
+            assert!(top.plutus_data().is_empty());
+
+            let subs = top.sub_transactions();
+            let hashes = subs
+                .iter()
+                .map(|x| x.hash().to_string())
+                .collect::<Vec<_>>();
+            assert_eq!(
+                hashes,
+                [
+                    "daa4f9bc268e895400c2f4edcef8e137efcf283062ff538412077613865758de",
+                    "94016a2d8436ce4c43fea0f58ddf225343ce56b0f06531ef2d0b8b06d7585477",
+                    "1701ab1f1abac7f789cb8f9bda8d7d554393edbc597c3811a9129894d89f1643",
+                    "d51fcf49a2cd80e49aa71db047b8d6d80a252bfc2bc196d941ec4eedfeaeecbd",
+                    "cb5757e09fe4e9fb349556c68db30abc24056a95b4ac4ac972b2c950822897b0",
+                ]
+            );
+            for sub in &subs {
+                assert_eq!(sub.is_valid(), success, "{}", sub.hash());
+                assert!(sub.top_level_plutus_data().is_empty(), "{}", sub.hash());
+            }
+        }
+    }
+
+    #[test]
+    fn a_sub_transaction_reads_the_datums_of_its_top_level_transaction() {
+        let mempool = hex::decode(include_str!(
+            "../../test_data/dijkstra-sub-output-top-datum.tx"
+        ))
+        .unwrap();
+        assert_eq!(mempool[0], 0x83);
+        let mut block = mempool.clone();
+        block[0] = 0x84;
+        block.push(0xf5);
+
+        for (form, cbor) in [("mempool", mempool), ("block", block)] {
+            let top = MultiEraTx::decode_for_era(Era::Dijkstra, &cbor).unwrap();
+            assert_eq!(
+                top.hash().to_string(),
+                "73d919b0eaa7e106454451d8cafe6c494cf835f717004d7170d112d71aa43e17"
+            );
+            let subs = top.sub_transactions();
+            assert_eq!(subs.len(), 1);
+            let sub = &subs[0];
+            assert_eq!(
+                sub.hash().to_string(),
+                "1d249f2fe86ccf907db1ef5d1ff1b1b125e16d5a3ccd36a12a0c4406cd6fd255"
+            );
+            assert!(sub.plutus_data().is_empty(), "{form}");
+            let top_level = sub
+                .top_level_plutus_data()
+                .iter()
+                .map(|x| x.original_hash().to_string())
+                .collect::<Vec<_>>();
+            assert_eq!(
+                top_level,
+                ["45262f40ee42b0f71855608c466ff80dec3728859a2de93ef71e56d9105510a6"],
+                "{form}"
+            );
+        }
     }
 
     /// The same accessors answer the sub transaction and the transaction

@@ -385,6 +385,20 @@ impl<'b> MultiEraTx<'b> {
             .find(|x| x.original_hash() == *hash)
     }
 
+    /// Returns the datums of the top level transaction whose body lists this
+    /// sub transaction, and none for any other transaction.
+    #[cfg(feature = "unstable")]
+    pub fn top_level_plutus_data(&self) -> &[KeepRaw<'b, PlutusData>] {
+        match self {
+            Self::DijkstraSub(_, top) => &top.plutus_data,
+            Self::Byron(_)
+            | Self::AlonzoCompatible(..)
+            | Self::Babbage(_)
+            | Self::Conway(_)
+            | Self::Dijkstra(_) => &[],
+        }
+    }
+
     pub fn redeemers(&self) -> Vec<MultiEraRedeemer<'_>> {
         match self {
             Self::Byron(_) => vec![],
