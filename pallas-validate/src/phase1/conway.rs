@@ -19,8 +19,9 @@ use pallas_codec::utils::{Bytes, KeepRaw, NonEmptySet};
 use pallas_primitives::{
     AddrKeyhash, Hash, PlutusData, PlutusScript, PolicyId, PositiveCoin, TransactionInput, babbage,
     conway::{
-        DatumOption, Language, LanguageViews, Mint, Redeemers, RedeemersKey, RequiredSigners,
-        ScriptRef, TransactionBody, TransactionOutput, Tx, VKeyWitness, Value, WitnessSet,
+        DatumOption, ExUnits, Language, LanguageViews, Mint, Redeemers, RedeemersKey,
+        RequiredSigners, ScriptRef, TransactionBody, TransactionOutput, Tx, VKeyWitness, Value,
+        WitnessSet,
     },
 };
 use pallas_traverse::{MultiEraInput, MultiEraOutput, OriginalHash};
@@ -525,34 +526,37 @@ fn check_tx_size(size: &u32, prot_pps: &ConwayProtParams) -> ValidationResult {
     Ok(())
 }
 
+// The ex-units of all redeemers add up to no more than the maximum per
+// transaction. Like the ledger's `validateExUnitsTooBigUTxO`, this sums every
+// redeemer in the witness set, whether its script is in the witness set or is
+// reached through a reference input.
 fn check_tx_ex_units(mtx: &Tx, prot_pps: &ConwayProtParams) -> ValidationResult {
     let tx_wits: &WitnessSet = &mtx.transaction_witness_set;
-    if presence_of_plutus_scripts(mtx) {
-        match &tx_wits.redeemer {
-            Some(redeemers_vec) => {
-                let mut steps: u64 = 0;
-                let mut mem: u64 = 0;
-                match redeemers_vec.clone().unwrap() {
-                    Redeemers::List(r) => {
-                        let _ = r.iter().map(|x| {
-                            mem += x.ex_units.mem;
-                            steps += x.ex_units.steps;
-                        });
-                    }
-                    Redeemers::Map(r) => {
-                        let _ = r.iter().map(|x| {
-                            mem += x.1.ex_units.mem;
-                            steps += x.1.ex_units.steps;
-                        });
-                    }
-                }
+    let redeemers = match &tx_wits.redeemer {
+        Some(redeemers) => redeemers,
+        None if presence_of_plutus_scripts(mtx) => return Err(PostAlonzo(RedeemerMissing)),
+        None => return Ok(()),
+    };
 
-                if mem > prot_pps.max_tx_ex_units.mem || steps > prot_pps.max_tx_ex_units.steps {
-                    return Err(PostAlonzo(TxExUnitsExceeded));
-                }
-            }
-            None => return Err(PostAlonzo(RedeemerMissing)),
-        }
+    let ex_units: Vec<&ExUnits> = match redeemers.deref() {
+        Redeemers::List(r) => r.iter().map(|x| &x.ex_units).collect(),
+        Redeemers::Map(r) => r.values().map(|x| &x.ex_units).collect(),
+    };
+
+    let mut mem: u64 = 0;
+    let mut steps: u64 = 0;
+    for units in ex_units {
+        // A total that does not fit in a u64 is over any limit.
+        mem = mem
+            .checked_add(units.mem)
+            .ok_or(PostAlonzo(TxExUnitsExceeded))?;
+        steps = steps
+            .checked_add(units.steps)
+            .ok_or(PostAlonzo(TxExUnitsExceeded))?;
+    }
+
+    if mem > prot_pps.max_tx_ex_units.mem || steps > prot_pps.max_tx_ex_units.steps {
+        return Err(PostAlonzo(TxExUnitsExceeded));
     }
     Ok(())
 }
