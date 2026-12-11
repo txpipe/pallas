@@ -85,7 +85,7 @@ INFO intersection found pid=... point=Specific(2812236, ...) tip=...
 INFO header received pid=... variant=... tip_block=...
 INFO EB offered → fetching body  pid=... eb=2812240@9d8a... size=1234
 INFO EB body fetched             pid=... eb=2812240@9d8a... bytes=1234 txs=42
-INFO txs offered → fetching      pid=... eb=2812240@9d8a... want=42 total=42
+INFO fetching offered txs        pid=... eb=2812240@9d8a... want=42 total=42
 INFO EB transactions fetched     pid=... eb=2812240@9d8a... count=42 bytes=98765
 INFO votes received              pid=... count=7
 ```
@@ -161,9 +161,10 @@ appropriate `leios-fetch` pull:
   pull the body first, because the body tells us how many transactions the EB
   has — which we need to request them correctly later.
 - **`BlockTxsOffer(eb_id)`** → `InitiatorCommand::FetchEbTxs(pid, eb_id, bitmap)`,
-  but **only** if we already fetched that EB's body (so we know its tx count).
-  The transactions are selected with a bitmap, capped at `MAX_TXS_PER_FETCH`
-  (64) per request:
+  once we hold both the offer and that EB's body (so we know its tx count). An
+  offer that arrives before the body is kept until the body arrives. The
+  transactions are selected with a bitmap, capped at
+  `MAX_TXS_PER_FETCH` (64) per request:
 
   ```rust
   let want = n.min(MAX_TXS_PER_FETCH);
@@ -186,8 +187,9 @@ appropriate `leios-fetch` pull:
 How do we know how many transactions an EB has? The EB body is a CBOR
 `{ tx_hash => size }` map, so the number of entries *is* the transaction count.
 `eb_tx_count` decodes the map header (handling both definite- and
-indefinite-length encodings) and the result is stashed in the `eb_tx_counts`
-map, keyed by `EbId`, so it's ready when the peer later offers the transactions.
+indefinite-length encodings) and `TxRequests` keeps the result, keyed by
+`EbId`, beside the offers that arrived before their body. Whichever of the
+count and the offer arrives second sends the request.
 
 ## Configuration
 

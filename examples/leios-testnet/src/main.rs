@@ -26,7 +26,7 @@
 //! RUST_LOG=info cargo run -p leios-testnet --features pallas-network2/unstable
 //! ```
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use pallas_codec::minicbor::{Decoder, data::Type};
@@ -72,12 +72,40 @@ const INTERSECT_HASH: &str = "9d8a43aa5ddfa5e2e379ad14b38c3edf98cb6898ed480726fe
 /// relay's per-response limits. A real client pages across windows as needed.
 const MAX_TXS_PER_FETCH: usize = 64;
 
+/// Transaction counts of fetched EB bodies and the transaction offers that
+/// arrived before their EB's body.
+#[derive(Default)]
+struct TxRequests {
+    counts: HashMap<EbId, usize>,
+    early_offers: HashSet<EbId>,
+}
+
+impl TxRequests {
+    /// Records an EB's transaction count and returns it when the EB's
+    /// transactions are offered and not yet requested.
+    fn counted(&mut self, eb: EbId, n: usize) -> Option<usize> {
+        let offered = self.early_offers.remove(&eb);
+        self.counts.insert(eb, n);
+        Some(n).filter(|n| offered && *n > 0)
+    }
+
+    /// Records an offer of an EB's transactions and returns the EB's transaction
+    /// count when its body is fetched.
+    fn offered(&mut self, eb: EbId) -> Option<usize> {
+        match self.counts.get(&eb) {
+            Some(n) => Some(*n).filter(|n| *n > 0),
+            None => {
+                self.early_offers.insert(eb);
+                None
+            }
+        }
+    }
+}
+
 struct LeiosNode {
     network: Manager<TcpInterface<AnyMessage>, InitiatorBehavior, AnyMessage>,
     housekeeping_interval: Interval,
-    /// Transaction count per EB, learned by decoding the EB body. Used to size a
-    /// correct tx bitmap when the peer later offers that EB's transactions.
-    eb_tx_counts: HashMap<EbId, usize>,
+    tx_requests: TxRequests,
 }
 
 impl LeiosNode {
@@ -104,7 +132,7 @@ impl LeiosNode {
         Self {
             network,
             housekeeping_interval: tokio::time::interval(Duration::from_secs(3)),
-            eb_tx_counts: HashMap::new(),
+            tx_requests: TxRequests::default(),
         }
     }
 
@@ -146,11 +174,13 @@ impl LeiosNode {
             InitiatorEvent::EbFetched(pid, eb, response) => match response {
                 leiosfetch::Response::Block(body) => {
                     // The EB body is a `{ tx_hash => size }` map; its entry count
-                    // is the EB's transaction count. Remember it so we can size a
-                    // correct tx bitmap once the peer offers the transactions.
+                    // is the EB's transaction count, which sizes the tx bitmap of
+                    // the request for the offered transactions.
                     let n = eb_tx_count(body.raw_bytes());
                     tracing::info!(%pid, eb = %fmt_eb(&eb), bytes = body.raw_bytes().len(), txs = n, "EB body fetched");
-                    self.eb_tx_counts.insert(eb, n);
+                    if let Some(n) = self.tx_requests.counted(eb.clone(), n) {
+                        self.fetch_txs(pid, eb, n);
+                    }
                 }
                 leiosfetch::Response::BlockTxs { txs } => {
                     let total: usize = txs.iter().map(|tx| tx.raw_bytes().len()).sum();
@@ -182,19 +212,11 @@ impl LeiosNode {
                 // The peer signals it holds this EB's transaction closure, so it
                 // can serve a BlockTxsRequest. Requesting txs a peer has NOT
                 // offered makes the prototype relay reset the connection, so we
-                // only fetch in response to this offer, sized from the body's tx
-                // count (learned when we fetched the body).
-                match self.eb_tx_counts.get(&eb_id).copied() {
-                    Some(n) if n > 0 => {
-                        let want = n.min(MAX_TXS_PER_FETCH);
-                        tracing::info!(%pid, eb = %fmt_eb(&eb_id), want, total = n, "txs offered → fetching");
-                        self.network.execute(InitiatorCommand::FetchEbTxs(
-                            pid,
-                            eb_id,
-                            leiosfetch::Bitmaps::all(want),
-                        ));
-                    }
-                    _ => {
+                // only fetch once we hold both this offer and the body's tx
+                // count, whichever arrives first.
+                match self.tx_requests.offered(eb_id.clone()) {
+                    Some(n) => self.fetch_txs(pid, eb_id, n),
+                    None => {
                         tracing::info!(%pid, eb = %fmt_eb(&eb_id), "txs offered (body not yet fetched)");
                     }
                 }
@@ -203,6 +225,16 @@ impl LeiosNode {
                 tracing::info!(%pid, count = votes.len(), "votes received");
             }
         }
+    }
+
+    fn fetch_txs(&mut self, pid: PeerId, eb_id: EbId, n: usize) {
+        let want = n.min(MAX_TXS_PER_FETCH);
+        tracing::info!(%pid, eb = %fmt_eb(&eb_id), want, total = n, "fetching offered txs");
+        self.network.execute(InitiatorCommand::FetchEbTxs(
+            pid,
+            eb_id,
+            leiosfetch::Bitmaps::all(want),
+        ));
     }
 
     async fn tick(&mut self) {
@@ -288,4 +320,55 @@ async fn main() {
         .execute(InitiatorCommand::StartSync(vec![intersect]));
 
     node.run_forever().await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn eb() -> EbId {
+        Point::Specific(7, vec![0xAB; 32])
+    }
+
+    #[test]
+    fn an_offer_before_the_body_requests_nothing() {
+        let mut requests = TxRequests::default();
+        assert_eq!(requests.offered(eb()), None);
+    }
+
+    #[test]
+    fn a_body_before_the_offer_requests_nothing() {
+        let mut requests = TxRequests::default();
+        assert_eq!(requests.counted(eb(), 12), None);
+    }
+
+    #[test]
+    fn an_empty_body_requests_nothing() {
+        let mut requests = TxRequests::default();
+        assert_eq!(requests.offered(eb()), None);
+        assert_eq!(requests.counted(eb(), 0), None);
+        assert_eq!(requests.offered(eb()), None);
+    }
+
+    #[test]
+    fn an_offer_after_the_body_requests_its_count() {
+        let mut requests = TxRequests::default();
+        requests.counted(eb(), 12);
+        assert_eq!(requests.offered(eb()), Some(12));
+    }
+
+    #[test]
+    fn a_body_after_the_offer_requests_its_count() {
+        let mut requests = TxRequests::default();
+        requests.offered(eb());
+        assert_eq!(requests.counted(eb(), 12), Some(12));
+    }
+
+    #[test]
+    fn a_late_body_requests_once() {
+        let mut requests = TxRequests::default();
+        requests.offered(eb());
+        requests.counted(eb(), 12);
+        assert_eq!(requests.counted(eb(), 12), None);
+    }
 }
