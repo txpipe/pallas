@@ -66,12 +66,6 @@ const LEIOS_TESTNET_MAGIC: u64 = 164;
 const INTERSECT_SLOT: u64 = 2812236;
 const INTERSECT_HASH: &str = "9d8a43aa5ddfa5e2e379ad14b38c3edf98cb6898ed480726fec9da9b68aa3d0e";
 
-/// How many of an EB's transactions to fetch per request. We only request txs a
-/// peer has offered (so it holds the closure), and bound each request to one
-/// 64-tx bitmap window — requesting a whole large EB at once can exceed the
-/// relay's per-response limits. A real client pages across windows as needed.
-const MAX_TXS_PER_FETCH: usize = 64;
-
 /// Transaction counts of fetched EB bodies and the transaction offers that
 /// arrived before their EB's body.
 #[derive(Default)]
@@ -228,12 +222,11 @@ impl LeiosNode {
     }
 
     fn fetch_txs(&mut self, pid: PeerId, eb_id: EbId, n: usize) {
-        let want = n.min(MAX_TXS_PER_FETCH);
-        tracing::info!(%pid, eb = %fmt_eb(&eb_id), want, total = n, "fetching offered txs");
+        tracing::info!(%pid, eb = %fmt_eb(&eb_id), want = n, "fetching offered txs");
         self.network.execute(InitiatorCommand::FetchEbTxs(
             pid,
             eb_id,
-            leiosfetch::Bitmaps::all(want),
+            leiosfetch::Bitmaps::all(n),
         ));
     }
 
@@ -362,6 +355,20 @@ mod tests {
         let mut requests = TxRequests::default();
         requests.offered(eb());
         assert_eq!(requests.counted(eb(), 12), Some(12));
+    }
+
+    #[test]
+    fn an_offer_requests_every_transaction_of_a_large_body() {
+        let mut requests = TxRequests::default();
+        requests.counted(eb(), 1534);
+        assert_eq!(requests.offered(eb()), Some(1534));
+    }
+
+    #[test]
+    fn a_large_body_requests_every_offered_transaction() {
+        let mut requests = TxRequests::default();
+        requests.offered(eb());
+        assert_eq!(requests.counted(eb(), 1534), Some(1534));
     }
 
     #[test]

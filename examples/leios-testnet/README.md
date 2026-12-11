@@ -85,7 +85,7 @@ INFO intersection found pid=... point=Specific(2812236, ...) tip=...
 INFO header received pid=... variant=... tip_block=...
 INFO EB offered → fetching body  pid=... eb=2812240@9d8a... size=1234
 INFO EB body fetched             pid=... eb=2812240@9d8a... bytes=1234 txs=42
-INFO fetching offered txs        pid=... eb=2812240@9d8a... want=42 total=42
+INFO fetching offered txs        pid=... eb=2812240@9d8a... want=42
 INFO EB transactions fetched     pid=... eb=2812240@9d8a... count=42 bytes=98765
 INFO votes received              pid=... count=7
 ```
@@ -162,23 +162,17 @@ appropriate `leios-fetch` pull:
   has — which we need to request them correctly later.
 - **`BlockTxsOffer(eb_id)`** → `InitiatorCommand::FetchEbTxs(pid, eb_id, bitmap)`,
   once we hold both the offer and that EB's body (so we know its tx count). An
-  offer that arrives before the body is kept until the body arrives. The
-  transactions are selected with a bitmap, capped at
-  `MAX_TXS_PER_FETCH` (64) per request:
+  offer that arrives before the body is kept until the body arrives. One
+  request selects every transaction of the EB with a bitmap:
 
   ```rust
-  let want = n.min(MAX_TXS_PER_FETCH);
   self.network.execute(InitiatorCommand::FetchEbTxs(
-      pid, eb_id, leiosfetch::Bitmaps::all(want),
+      pid, eb_id, leiosfetch::Bitmaps::all(n),
   ));
   ```
 
-  Two subtleties worth understanding:
-  - We only request transactions a peer has **offered**. Requesting txs a peer
-    hasn't offered makes the prototype relay reset the connection.
-  - Each request is bounded to one 64-tx bitmap window. Asking for a whole large
-    EB at once can exceed the relay's per-response limits; a real client would
-    page across windows.
+  We only request transactions a peer has **offered**. Requesting txs a peer
+  hasn't offered makes the prototype relay reset the connection.
 
 - **`BlockAnnouncement(raw)`** and **`Votes(votes)`** are simply logged.
 
@@ -201,7 +195,6 @@ periodically, expect to update these from time to time:
 | `LEIOS_RELAY`          | `leios-node.play.dev.cardano.org:3001` | Connection refused / relay moved — check the docs.          |
 | `LEIOS_TESTNET_MAGIC`  | `164`                                  | If the testnet's network magic changes.                     |
 | `INTERSECT_SLOT` / `INTERSECT_HASH` | slot `2812236`, hash `9d8a43aa…` | Sync stalls / intersection not found — use a current point. |
-| `MAX_TXS_PER_FETCH`    | `64`                                   | Tune how many txs to pull per `leios-fetch` request.        |
 
 ## Troubleshooting
 
@@ -222,9 +215,8 @@ periodically, expect to update these from time to time:
   [`pallas_network2::protocol::{leiosnotify, leiosfetch}`](../../pallas-network2/src/protocol);
   the initiator event loop is in
   [`pallas_network2::behavior::initiator`](../../pallas-network2/src/behavior).
-- Ideas to extend this example: persist fetched EBs and transactions, page
-  across **all** transaction windows of a large EB (not just the first 64),
-  decode and follow the diffused votes, or connect to multiple relays at once.
+- Ideas to extend this example: persist fetched EBs and transactions, decode
+  and follow the diffused votes, or connect to multiple relays at once.
 - Background reading:
   [CIP-0164](https://cips.cardano.org/cip/CIP-0164) and the
   [Leios testnet docs](https://leios.cardano-scaling.org/docs/testnet/getting-started/).
