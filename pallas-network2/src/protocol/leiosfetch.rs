@@ -664,10 +664,8 @@ mod tests {
         }
     }
 
-    /// Window 0 naming its first 3 transactions and window 267 naming all 54
-    /// of its transactions.
     #[cfg(feature = "unstable")]
-    const WINDOWS_AS_BYTES: &[u8] = &[
+    const CDDL_EXAMPLE_WINDOWS: &[u8] = &[
         0xbf, 0x00, 0x48, 0xe0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x19, 0x01, 0x0b, 0x48,
         0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xfc, 0x00, 0xff,
     ];
@@ -676,14 +674,82 @@ mod tests {
     #[test]
     fn each_window_is_written_as_eight_bytes_most_significant_first() {
         let bitmaps = Bitmaps::from_indices((0..3).chain(17088..17142));
-        assert_eq!(minicbor::to_vec(&bitmaps).unwrap(), WINDOWS_AS_BYTES);
+        assert_eq!(minicbor::to_vec(&bitmaps).unwrap(), CDDL_EXAMPLE_WINDOWS);
     }
 
     #[cfg(feature = "unstable")]
     #[test]
     fn windows_written_as_eight_bytes_are_read() {
-        let bitmaps: Bitmaps = minicbor::decode(WINDOWS_AS_BYTES).unwrap();
+        let bitmaps: Bitmaps = minicbor::decode(CDDL_EXAMPLE_WINDOWS).unwrap();
         assert_eq!(bitmaps, Bitmaps::from_indices((0..3).chain(17088..17142)));
+    }
+
+    #[cfg(feature = "unstable")]
+    const W49_BLOCK: &[u8] = include_bytes!("../../../test_data/leios-rc-2026w49/fetch-block.cbor");
+
+    #[cfg(feature = "unstable")]
+    const W49_TXS_REQUEST: &[u8] =
+        include_bytes!("../../../test_data/leios-rc-2026w49/fetch-block-txs-request.cbor");
+
+    #[cfg(feature = "unstable")]
+    const W49_TXS: &[u8] =
+        include_bytes!("../../../test_data/leios-rc-2026w49/fetch-block-txs.cbor");
+
+    #[cfg(feature = "unstable")]
+    fn w49_delivered() -> (EbId, Vec<usize>) {
+        use pallas_codec::utils::KeyValuePairs;
+        use pallas_crypto::hash::Hash;
+
+        let Message::Block(eb) = minicbor::decode(W49_BLOCK).unwrap() else {
+            panic!("fixture precondition");
+        };
+        let point = Point::Specific(765082, Hasher::<256>::hash(eb.raw_bytes()).to_vec());
+        let references: KeyValuePairs<Hash<32>, u32> = minicbor::decode(eb.raw_bytes()).unwrap();
+        let Message::BlockTxs { txs } = minicbor::decode(W49_TXS).unwrap() else {
+            panic!("fixture precondition");
+        };
+
+        let positions: Vec<usize> = txs
+            .iter()
+            .map(|tx| {
+                let id = Hasher::<256>::hash(tx.raw_bytes());
+                references
+                    .iter()
+                    .position(|(reference, _)| *reference == id)
+                    .expect("each delivered transaction is one of the block's")
+            })
+            .collect();
+        assert!(positions.len() < references.len(), "fixture precondition");
+        assert!(
+            positions.is_sorted_by(|a, b| a < b),
+            "delivered once each in the order requested"
+        );
+        (point, positions)
+    }
+
+    #[cfg(feature = "unstable")]
+    #[test]
+    fn the_request_for_the_delivered_transactions_is_the_captured_request() {
+        let (point, positions) = w49_delivered();
+        let bitmaps = Bitmaps::from_indices(positions);
+        assert!(bitmaps.0.len() > 1, "fixture precondition");
+        assert_eq!(
+            reencode(&Message::BlockTxsRequest(point, bitmaps)),
+            W49_TXS_REQUEST
+        );
+    }
+
+    #[cfg(feature = "unstable")]
+    #[test]
+    fn the_captured_request_reads_as_the_delivered_transactions() {
+        let (point, positions) = w49_delivered();
+        match minicbor::decode(W49_TXS_REQUEST).expect("the request decodes") {
+            Message::BlockTxsRequest(requested, bitmaps) => {
+                assert_eq!(requested, point);
+                assert_eq!(bitmaps, Bitmaps::from_indices(positions));
+            }
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]
@@ -718,15 +784,16 @@ mod tests {
     //
     // Each `conforms!` below emits one `#[test]` that encodes a sample message
     // with our `Encode` impl and validates the bytes against the vendored
-    // cardano-blueprint leios-fetch CDDL (via the shared `cddl` helper),
-    // so a spec change (tag, arity, the bitmaps shape) fails the matching test.
+    // leios-fetch CDDL (via the shared `cddl` helper): cardano-blueprint's, or
+    // with `unstable` the w49 node's, so a spec change (tag, arity, the bitmaps
+    // shape) fails the matching test.
     // The EB body / txs are opaque raw CBOR here, so they are validated as `any`.
 
     /// Turns the vendored leios-fetch CDDL into a schema cddl-rs can parse. On top
     /// of the shared preprocessing this relaxes the opaque sub-structures (the EB
     /// body and the included Dijkstra `block_transaction`) to `any`, since the
     /// codec holds them as raw CBOR.
-    #[cfg(feature = "blueprint")]
+    #[cfg(all(feature = "blueprint", not(feature = "unstable")))]
     fn self_contained() -> String {
         let body = cddl::preprocess(include_str!(
             "../../../cardano-blueprint/src/network/node-to-node/leios-fetch/messages.cddl"
@@ -739,12 +806,21 @@ mod tests {
         format!("{body}\n{}block_transaction = any\n", cddl::BASE_PRELUDE)
     }
 
-    /// The [`self_contained`] schema with the endorser block in tag 24.
+    /// Turns the leios-fetch CDDL of the w49 node into a schema cddl-rs can parse.
     #[cfg(all(feature = "blueprint", feature = "unstable"))]
-    fn tagged_self_contained() -> String {
-        self_contained().replace(
-            "msgLeiosBlock                  = [2, endorser_block]",
-            "msgLeiosBlock = [2, #6.24(bytes .cbor endorser_block)]",
+    fn self_contained() -> String {
+        let body = cddl::preprocess(include_str!(
+            "../../../test_data/leios-rc-2026w49/leios-fetch.cddl"
+        ))
+        .replace("dijkstra.", "");
+        // cddl-rs rejects these bitmaps against the `.size 2` key, so the
+        // window key is a plain `uint` here.
+        let key = "{ + uint .size 2 => bytes .size 8 }";
+        assert!(body.contains(key), "the vendored txs_bitmap rule");
+        let body = body.replace(key, "{ + uint => bytes .size 8 }");
+        format!(
+            "{body}\n{}eb_references = any\nblock_transaction = any\n",
+            cddl::BASE_PRELUDE
         )
     }
 
@@ -764,30 +840,13 @@ mod tests {
     #[cfg(feature = "unstable")]
     conforms!(
         block_conforms,
-        tagged_self_contained,
+        self_contained,
         "msgLeiosBlock",
         Message::Block(AnyCbor::from_raw_bytes(CAPTURED_BLOCK[2..].to_vec()))
     );
-    /// The [`self_contained`] schema with each bitmap window as eight bytes.
-    #[cfg(all(feature = "blueprint", feature = "unstable"))]
-    fn byte_windows_self_contained() -> String {
-        let schema = self_contained();
-        let rule = "bitmaps = { * word16 => word64 }";
-        assert!(schema.contains(rule), "the vendored bitmaps rule");
-        schema.replace(rule, "bitmaps = { + uint => bytes .size 8 }")
-    }
-
-    #[cfg(not(feature = "unstable"))]
     conforms!(
         block_txs_request_conforms,
         self_contained,
-        "msgLeiosBlockTxsRequest",
-        Message::BlockTxsRequest(point(), Bitmaps::all(8))
-    );
-    #[cfg(feature = "unstable")]
-    conforms!(
-        block_txs_request_conforms,
-        byte_windows_self_contained,
         "msgLeiosBlockTxsRequest",
         Message::BlockTxsRequest(point(), Bitmaps::all(8))
     );
