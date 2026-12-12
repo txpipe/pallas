@@ -78,7 +78,7 @@ Feature runs:
 ```sh
 cargo test -p pallas-network -p pallas-network2 --features blueprint
 cargo test -p pallas-primitives -p pallas-traverse -p pallas-utxorpc -p pallas-network -p pallas-hardano -p pallas-network2 --features unstable
-cargo test -p pallas-primitives --features unstable,blueprint
+cargo test -p pallas-primitives -p pallas-network2 --features unstable,blueprint
 cargo check --workspace --all-targets --no-default-features
 cargo check --workspace --all-targets --all-features
 ```
