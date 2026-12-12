@@ -50,9 +50,8 @@ relay ──leios-fetch───▶  BlockTxs { txs }      the actual transactio
 - Network access to the public Leios relay.
 
 > **Heads up — this is a throwaway devnet.** The Musashi Dojo testnet is
-> continuously reset. If the connection is refused or sync stalls, the relay
-> address, network magic, or intersection point in `src/main.rs` may simply be
-> stale. Check the
+> continuously reset. If the connection is refused, the relay address or
+> network magic in `src/main.rs` may simply be stale. Check the
 > [Leios testnet getting-started guide](https://leios.cardano-scaling.org/docs/testnet/getting-started/)
 > for current values.
 
@@ -81,7 +80,7 @@ directly to an event handled in `src/main.rs`:
 ```
 INFO connecting to Leios testnet relay="leios-node.play.dev.cardano.org:3001" magic=164
 INFO peer initialized pid=... version=16 leios=true
-INFO intersection found pid=... point=Specific(2812236, ...) tip=...
+INFO intersection found pid=... point=Origin tip=...
 INFO header received pid=... variant=... tip_block=...
 INFO EB offered → fetching body  pid=... eb=2812240@9d8a... size=1234
 INFO EB body fetched             pid=... eb=2812240@9d8a... bytes=1234 txs=42
@@ -148,9 +147,10 @@ select! {
 
 `IntersectionFound`, `BlockHeaderReceived`, and `RollbackReceived` are ordinary
 Praos events. The example just logs them and asks for more with
-`InitiatorCommand::ContinueSync`. Note that chain-sync is started near the tip
-(via an intersection point) rather than from origin — the Leios overlay diffuses
-EBs over the same connection regardless of where you are in chain-sync.
+`InitiatorCommand::ContinueSync`. Chain-sync starts at origin, which every chain
+holds, so a reset of the testnet never leaves it without an intersection. The
+Leios overlay diffuses EBs over the same connection regardless of where you are
+in chain-sync.
 
 ### 4. Reacting to notifications (`handle_notification`)
 
@@ -194,7 +194,6 @@ periodically, expect to update these from time to time:
 | ---------------------- | -------------------------------------- | ----------------------------------------------------------- |
 | `LEIOS_RELAY`          | `leios-node.play.dev.cardano.org:3001` | Connection refused / relay moved — check the docs.          |
 | `LEIOS_TESTNET_MAGIC`  | `164`                                  | If the testnet's network magic changes.                     |
-| `INTERSECT_SLOT` / `INTERSECT_HASH` | slot `2812236`, hash `9d8a43aa…` | Sync stalls / intersection not found — use a current point. |
 
 ## Troubleshooting
 
@@ -202,8 +201,6 @@ periodically, expect to update these from time to time:
   reset). Get the current address from the
   [getting-started guide](https://leios.cardano-scaling.org/docs/testnet/getting-started/)
   and update `LEIOS_RELAY`.
-- **Sync stalls / "intersection not found"** — the chain was reset past your
-  `INTERSECT_SLOT`/`INTERSECT_HASH`. Replace them with a current point.
 - **`peer negotiated a pre-Leios version`**: you connected, but no version
   from v16 up was agreed, so no EBs will be diffused. Check that the example
   was built with `--features pallas-network2/unstable` and that you are

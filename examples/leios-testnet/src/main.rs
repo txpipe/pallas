@@ -58,13 +58,10 @@ const LEIOS_RELAY: &str = "leios-node.play.dev.cardano.org:3001";
 /// Network magic for the Leios testnet (a nod to CIP-0164).
 const LEIOS_TESTNET_MAGIC: u64 = 164;
 
-/// Chain-sync intersection point to start following from, so we sync near the
-/// tip instead of replaying the chain from origin.
-///
-/// The Musashi testnet resets periodically; if sync stalls or the intersection
-/// is not found, replace this with a current point from the chain.
-const INTERSECT_SLOT: u64 = 2812236;
-const INTERSECT_HASH: &str = "9d8a43aa5ddfa5e2e379ad14b38c3edf98cb6898ed480726fec9da9b68aa3d0e";
+/// Returns the points chain sync intersects at, which every chain holds.
+fn sync_start() -> Vec<Point> {
+    vec![Point::Origin]
+}
 
 /// Transaction counts of fetched EB bodies and the transaction offers that
 /// arrived before their EB's body.
@@ -302,15 +299,10 @@ async fn main() {
     );
 
     node.network.execute(InitiatorCommand::IncludePeer(peer));
-    // Start chain-sync near the tip (not origin) so we follow live blocks without
-    // replaying the whole chain. The Leios overlay diffuses EBs over the same
-    // connection independently of where we are in chain-sync.
-    let intersect = Point::Specific(
-        INTERSECT_SLOT,
-        hex::decode(INTERSECT_HASH).expect("INTERSECT_HASH should be valid hex"),
-    );
+    // The Leios overlay diffuses EBs over the same connection independently of
+    // where we are in chain-sync.
     node.network
-        .execute(InitiatorCommand::StartSync(vec![intersect]));
+        .execute(InitiatorCommand::StartSync(sync_start()));
 
     node.run_forever().await;
 }
@@ -321,6 +313,11 @@ mod tests {
 
     fn eb() -> EbId {
         Point::Specific(7, vec![0xAB; 32])
+    }
+
+    #[test]
+    fn chain_sync_starts_at_origin() {
+        assert_eq!(sync_start(), vec![Point::Origin]);
     }
 
     #[test]
