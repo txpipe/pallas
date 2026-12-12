@@ -13,14 +13,13 @@ const PROTOCOL_V12: u64 = 12;
 const PROTOCOL_V13: u64 = 13;
 const PROTOCOL_V14: u64 = 14;
 const PROTOCOL_V15: u64 = 15;
+const PROTOCOL_V16: u64 = 16;
 
 const PEER_SHARING_DISABLED: u8 = 0;
 
-/// Minimum N2N protocol version that carries the Leios overlay (the Dijkstra-era
-/// version 15). When a connection negotiates this version or higher, the
-/// leios-notify / leios-fetch mini-protocols are available. The version data
-/// shape is unchanged from v13/v14.
-pub const LEIOS_MIN_VERSION: u64 = PROTOCOL_V15;
+/// Minimum N2N protocol version on which pallas runs the leios-notify and
+/// leios-fetch mini-protocols.
+pub const LEIOS_MIN_VERSION: u64 = PROTOCOL_V16;
 
 impl VersionTable {
     /// Builds a version table for v4 and above (deprecated, delegates to v7).
@@ -134,6 +133,16 @@ impl VersionTable {
                     Some(query),
                 ),
             ),
+            #[cfg(feature = "unstable")]
+            (
+                PROTOCOL_V16,
+                VersionData::new(
+                    network_magic,
+                    true,
+                    Some(PEER_SHARING_DISABLED),
+                    Some(query),
+                ),
+            ),
         ]
         .into_iter()
         .collect::<HashMap<u64, VersionData>>();
@@ -187,6 +196,16 @@ impl VersionTable {
             ),
             (
                 PROTOCOL_V15,
+                VersionData::new(
+                    network_magic,
+                    true,
+                    Some(PEER_SHARING_DISABLED),
+                    Some(query),
+                ),
+            ),
+            #[cfg(feature = "unstable")]
+            (
+                PROTOCOL_V16,
                 VersionData::new(
                     network_magic,
                     true,
@@ -277,5 +296,35 @@ impl<'b> Decode<'b, ()> for VersionData {
             peer_sharing,
             query,
         })
+    }
+}
+
+#[cfg(all(test, feature = "unstable"))]
+mod tests {
+    use super::*;
+    use crate::protocol::handshake::Message;
+    use pallas_codec::minicbor;
+
+    const ACCEPTED_PROPOSAL: &[u8] =
+        include_bytes!("../../../../test_data/leios-rc-2026w49/handshake-propose.cbor");
+
+    #[test]
+    fn a_v11_proposal_is_the_one_a_leios_relay_accepted() {
+        let proposal = Message::Propose(VersionTable::v11_and_above_with_query(164, false));
+        assert_eq!(minicbor::to_vec(proposal).unwrap(), ACCEPTED_PROPOSAL);
+    }
+
+    #[test]
+    fn every_table_writes_v16_data_as_the_relay_accepted_it() {
+        let v16_data = &ACCEPTED_PROPOSAL[ACCEPTED_PROPOSAL.len() - 6..];
+        for table in [
+            VersionTable::v7_and_above_with_query(164, false),
+            VersionTable::v11_and_above_with_query(164, false),
+        ] {
+            assert_eq!(
+                minicbor::to_vec(&table.values[&PROTOCOL_V16]).unwrap(),
+                v16_data
+            );
+        }
     }
 }

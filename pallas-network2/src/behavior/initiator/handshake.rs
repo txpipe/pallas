@@ -319,6 +319,32 @@ mod tests {
     }
 
     #[test]
+    fn only_v16_and_above_supports_leios() {
+        let mut hs = HandshakeBehavior::default();
+        let pid = PeerId::test(1);
+        let mut outbound = OutboundQueue::new();
+
+        // Every version pallas proposes, with the version data it proposes for it.
+        let mut proposed: Vec<_> = handshake::n2n::VersionTable::v7_and_above(MAINNET_MAGIC)
+            .values
+            .into_iter()
+            .collect();
+        proposed.sort_by_key(|(version, _)| *version);
+
+        for (version, version_data) in proposed {
+            let mut state = InitiatorState::new();
+            state.handshake =
+                handshake::State::Done(handshake::DoneState::Accepted(version, version_data));
+            state.connection = ConnectionState::Connected;
+
+            hs.visit_inbound_msg(&pid, &mut state, &mut outbound);
+
+            assert_eq!(state.connection, ConnectionState::Initialized);
+            assert_eq!(state.supports_leios(), version >= 16, "version {version}");
+        }
+    }
+
+    #[test]
     fn non_connected_state_skips_confirmation() {
         let mut hs = HandshakeBehavior::default();
         let pid = PeerId::test(1);
