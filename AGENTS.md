@@ -78,7 +78,7 @@ Feature runs:
 ```sh
 cargo test -p pallas-network -p pallas-network2 --features blueprint
 cargo test -p pallas-primitives -p pallas-traverse -p pallas-utxorpc -p pallas-network -p pallas-hardano -p pallas-network2 --features unstable
-cargo test -p pallas-primitives --features unstable,blueprint
+cargo test -p pallas-primitives -p pallas-network2 --features unstable,blueprint
 cargo check --workspace --all-targets --no-default-features
 cargo check --workspace --all-targets --all-features
 ```
@@ -187,7 +187,9 @@ Where to start for common jobs:
 - `pallas-hardano/unstable` renders those rejections in the submit-api JSON.
 - `pallas-network2/unstable` adds `InitiatorEvent::PeerDisconnected` and `DisconnectReason`, and
   makes `InitiatorEvent` non-exhaustive, so a match over it needs a wildcard arm. It proposes
-  node-to-node version 16, which the Leios mini-protocols need, with four-field version data.
+  node-to-node version 16, which the Leios mini-protocols need, with four-field version data. It
+  writes a LeiosFetch endorser block in tag 24 and reads one with or without the tag. It writes
+  each LeiosFetch bitmap window as an eight byte string and reads one as bytes or an integer.
 - `pallas/unstable` turns on all six, and also the umbrella's `hardano` feature. It turns on
   `pallas-network2/unstable` only with the `network2` feature.
 
