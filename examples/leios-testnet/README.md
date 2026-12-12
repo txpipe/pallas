@@ -61,7 +61,7 @@ relay ──leios-fetch───▶  BlockTxs { txs }      the actual transactio
 From the repository root:
 
 ```sh
-RUST_LOG=info cargo run -p leios-testnet
+RUST_LOG=info cargo run -p leios-testnet --features pallas-network2/unstable
 ```
 
 There are no command-line arguments — everything is configured by the constants
@@ -70,7 +70,7 @@ detail, including per-transaction fetch logging and otherwise-unhandled events,
 bump the log level:
 
 ```sh
-RUST_LOG=debug cargo run -p leios-testnet
+RUST_LOG=debug cargo run -p leios-testnet --features pallas-network2/unstable
 ```
 
 ## Reading the output
@@ -80,7 +80,7 @@ directly to an event handled in `src/main.rs`:
 
 ```
 INFO connecting to Leios testnet relay="leios-node.play.dev.cardano.org:3001" magic=164
-INFO peer initialized pid=... version=15 leios=true
+INFO peer initialized pid=... version=16 leios=true
 INFO intersection found pid=... point=Specific(2812236, ...) tip=...
 INFO header received pid=... variant=... tip_block=...
 INFO EB offered → fetching body  pid=... eb=2812240@9d8a... size=1234
@@ -109,9 +109,10 @@ Everything lives in the `LeiosNode` struct in `src/main.rs`.
 
 This is the only thing that "enables" Leios. The default `InitiatorBehavior`
 proposes only a mainnet v13 handshake, which does **not** carry the overlay. The
-example swaps in a version table that proposes v11–v15 with the testnet's
-network magic, so the peer can negotiate v15 (`LEIOS_MIN_VERSION`, the Dijkstra
-era) and bring up `leios-notify` / `leios-fetch`:
+example swaps in a version table that proposes v11 to v16 with the testnet's
+network magic, so the peer can negotiate v16 (`LEIOS_MIN_VERSION`) and bring up
+`leios-notify` / `leios-fetch`. v16 is proposed only with the `unstable` feature
+of `pallas-network2`:
 
 ```rust
 let behavior = InitiatorBehavior {
@@ -208,8 +209,10 @@ periodically, expect to update these from time to time:
   and update `LEIOS_RELAY`.
 - **Sync stalls / "intersection not found"** — the chain was reset past your
   `INTERSECT_SLOT`/`INTERSECT_HASH`. Replace them with a current point.
-- **`peer negotiated a pre-Leios version`** — you connected, but the peer only
-  speaks pre-v15; no EBs will be diffused. Confirm you're hitting a Leios relay.
+- **`peer negotiated a pre-Leios version`**: you connected, but no version
+  from v16 up was agreed, so no EBs will be diffused. Check that the example
+  was built with `--features pallas-network2/unstable` and that you are
+  hitting a Leios relay.
 
 ## Going further
 

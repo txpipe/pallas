@@ -82,7 +82,8 @@
 //!   harness for exercising behaviors without real network IO.
 //! - `unstable`: exposes APIs that may change between minor releases. It adds
 //!   `InitiatorEvent::PeerDisconnected` and `DisconnectReason`, and makes
-//!   `InitiatorEvent` non-exhaustive.
+//!   `InitiatorEvent` non-exhaustive. It proposes node-to-node version 16
+//!   (needed for the Leios mini-protocols) with four-field version data.
 //!
 //! # Usage as part of `pallas`
 //!
