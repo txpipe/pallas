@@ -8,12 +8,16 @@
 //! Wire format and state machine follow the authoritative `leios-fetch` CDDL of
 //! cardano-blueprint (protocol id 19), which is the network spec of record while
 //! CIP-0164's network chapter stabilises. With the `unstable` feature an
-//! endorser block is written in tag 24 and read with or without it.
+//! endorser block is written in tag 24 and read with or without it, and each
+//! bitmap window is written as an eight byte string and read as one or as an
+//! integer.
 
 use std::collections::BTreeMap;
 
 #[cfg(feature = "unstable")]
-use pallas_codec::minicbor::data::IanaTag;
+use pallas_codec::minicbor::bytes::ByteArray;
+#[cfg(feature = "unstable")]
+use pallas_codec::minicbor::data::{IanaTag, Type};
 use pallas_codec::minicbor::{Decode, Decoder, Encode, Encoder, decode, encode};
 use pallas_codec::utils::CborWrap;
 #[cfg(feature = "unstable")]
@@ -115,6 +119,9 @@ impl Encode<()> for Bitmaps {
         e.begin_map()?;
         for (k, v) in &self.0 {
             e.u16(*k)?;
+            #[cfg(feature = "unstable")]
+            e.bytes(&v.to_be_bytes())?;
+            #[cfg(not(feature = "unstable"))]
             e.u64(*v)?;
         }
         e.end()?;
@@ -123,9 +130,33 @@ impl Encode<()> for Bitmaps {
     }
 }
 
+/// One window's bitmap, read from eight bytes most significant first or from an integer.
+#[cfg(feature = "unstable")]
+struct Window(u64);
+
+#[cfg(feature = "unstable")]
+impl<'b> Decode<'b, ()> for Window {
+    fn decode(d: &mut Decoder<'b>, ctx: &mut ()) -> Result<Self, decode::Error> {
+        if d.datatype()? == Type::Bytes {
+            let bytes: ByteArray<8> = d.decode_with(ctx)?;
+            Ok(Window(u64::from_be_bytes(*bytes)))
+        } else {
+            Ok(Window(d.u64()?))
+        }
+    }
+}
+
 impl<'b> Decode<'b, ()> for Bitmaps {
     fn decode(d: &mut Decoder<'b>, _ctx: &mut ()) -> Result<Self, decode::Error> {
-        Ok(Bitmaps(d.decode()?))
+        #[cfg(feature = "unstable")]
+        let windows = d
+            .decode::<BTreeMap<u16, Window>>()?
+            .into_iter()
+            .map(|(k, Window(v))| (k, v))
+            .collect();
+        #[cfg(not(feature = "unstable"))]
+        let windows = d.decode()?;
+        Ok(Bitmaps(windows))
     }
 }
 
@@ -449,9 +480,13 @@ mod tests {
             other => panic!("{other:?}"),
         }
 
-        match decode_captured(include_bytes!(
-            "../../../test_data/leios-rc-2026w42/fetch-block-txs-request.cbor"
-        )) {
+        let request =
+            include_bytes!("../../../test_data/leios-rc-2026w42/fetch-block-txs-request.cbor");
+        #[cfg(not(feature = "unstable"))]
+        let request = decode_captured(request);
+        #[cfg(feature = "unstable")]
+        let request = minicbor::decode(request).expect("captured message decodes");
+        match request {
             Message::BlockTxsRequest(point, bitmaps) => {
                 assert_eq!(point, captured_point());
                 assert_eq!(bitmaps, Bitmaps::all(67));
@@ -629,6 +664,28 @@ mod tests {
         }
     }
 
+    /// Window 0 naming its first 3 transactions and window 267 naming all 54
+    /// of its transactions.
+    #[cfg(feature = "unstable")]
+    const WINDOWS_AS_BYTES: &[u8] = &[
+        0xbf, 0x00, 0x48, 0xe0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x19, 0x01, 0x0b, 0x48,
+        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xfc, 0x00, 0xff,
+    ];
+
+    #[cfg(feature = "unstable")]
+    #[test]
+    fn each_window_is_written_as_eight_bytes_most_significant_first() {
+        let bitmaps = Bitmaps::from_indices((0..3).chain(17088..17142));
+        assert_eq!(minicbor::to_vec(&bitmaps).unwrap(), WINDOWS_AS_BYTES);
+    }
+
+    #[cfg(feature = "unstable")]
+    #[test]
+    fn windows_written_as_eight_bytes_are_read() {
+        let bitmaps: Bitmaps = minicbor::decode(WINDOWS_AS_BYTES).unwrap();
+        assert_eq!(bitmaps, Bitmaps::from_indices((0..3).chain(17088..17142)));
+    }
+
     #[test]
     fn a_request_naming_one_window_twice_keeps_its_last_bitmap() {
         let captured =
@@ -711,9 +768,26 @@ mod tests {
         "msgLeiosBlock",
         Message::Block(AnyCbor::from_raw_bytes(CAPTURED_BLOCK[2..].to_vec()))
     );
+    /// The [`self_contained`] schema with each bitmap window as eight bytes.
+    #[cfg(all(feature = "blueprint", feature = "unstable"))]
+    fn byte_windows_self_contained() -> String {
+        let schema = self_contained();
+        let rule = "bitmaps = { * word16 => word64 }";
+        assert!(schema.contains(rule), "the vendored bitmaps rule");
+        schema.replace(rule, "bitmaps = { + uint => bytes .size 8 }")
+    }
+
+    #[cfg(not(feature = "unstable"))]
     conforms!(
         block_txs_request_conforms,
         self_contained,
+        "msgLeiosBlockTxsRequest",
+        Message::BlockTxsRequest(point(), Bitmaps::all(8))
+    );
+    #[cfg(feature = "unstable")]
+    conforms!(
+        block_txs_request_conforms,
+        byte_windows_self_contained,
         "msgLeiosBlockTxsRequest",
         Message::BlockTxsRequest(point(), Bitmaps::all(8))
     );

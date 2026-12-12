@@ -187,7 +187,8 @@ Where to start for common jobs:
 - `pallas-hardano/unstable` renders those rejections in the submit-api JSON.
 - `pallas-network2/unstable` adds `InitiatorEvent::PeerDisconnected` and `DisconnectReason`, and
   makes `InitiatorEvent` non-exhaustive, so a match over it needs a wildcard arm. It writes a
-  LeiosFetch endorser block in tag 24 and reads one with or without the tag.
+  LeiosFetch endorser block in tag 24 and reads one with or without the tag. It writes each
+  LeiosFetch bitmap window as an eight byte string and reads one as bytes or an integer.
 - `pallas/unstable` turns on all six, and also the umbrella's `hardano` feature. It turns on
   `pallas-network2/unstable` only with the `network2` feature.
 

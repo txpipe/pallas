@@ -83,7 +83,9 @@
 //! - `unstable`: exposes APIs that may change between minor releases. It adds
 //!   `InitiatorEvent::PeerDisconnected` and `DisconnectReason`, and makes
 //!   `InitiatorEvent` non-exhaustive. It writes a LeiosFetch endorser block in
-//!   CBOR tag 24 and reads one with or without the tag.
+//!   CBOR tag 24 and reads one with or without the tag. Each LeiosFetch bitmap
+//!   window is written as an eight byte string and read as one or as an
+//!   integer.
 //!
 //! # Usage as part of `pallas`
 //!
