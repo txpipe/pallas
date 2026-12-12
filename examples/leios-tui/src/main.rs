@@ -1,7 +1,7 @@
 //! A terminal dashboard for a Leios initiator node observing the chain.
 //!
 //! Connects to the Cardano **Leios** ("Musashi Dojo") testnet, negotiates the
-//! v15 (Leios) handshake, follows Praos chain-sync, and fetches Endorser Blocks
+//! v16 (Leios) handshake, follows Praos chain-sync, and fetches Endorser Blocks
 //! over leios-notify / leios-fetch — the same flow as the `leios-testnet`
 //! example, but rendered as a live TUI instead of log lines.
 //!
@@ -13,10 +13,11 @@
 //! with full figures for the selected EB in a detail strip; a log panel sits
 //! below. The EB→RB association is a slot heuristic (no on-wire link exists).
 //!
-//! Run with:
+//! v16 is only proposed with the `unstable` feature of `pallas-network2`.
+//! Without it the peer negotiates at most v15 and no EB is fetched. Run with:
 //!
 //! ```sh
-//! cargo run -p leios-tui
+//! cargo run -p leios-tui --features pallas-network2/unstable
 //! ```
 //!
 //! Keys: `q` quit · `←`/`→` select EB · `f` toggle follow-tip · `c` clear log.
@@ -53,11 +54,10 @@ const LEIOS_RELAY: &str = "leios-node.play.dev.cardano.org:3001";
 /// Network magic for the Leios testnet.
 const LEIOS_TESTNET_MAGIC: u64 = 164;
 
-/// Chain-sync intersection point, so we follow near the tip instead of replaying
-/// from origin. The testnet resets periodically; replace with a current point if
-/// the intersection is not found.
-const INTERSECT_SLOT: u64 = 2889961;
-const INTERSECT_HASH: &str = "f0221534bd8fa9ec6c7b8c36348718b6a382c40cc39824681a2003af9c820eeb";
+/// Returns the points chain sync intersects at, which every chain holds.
+fn sync_start() -> Vec<Point> {
+    vec![Point::Origin]
+}
 
 struct LeiosNode {
     network: Manager<TcpInterface<AnyMessage>, InitiatorBehavior, AnyMessage>,
@@ -71,7 +71,7 @@ impl LeiosNode {
     fn new(dashboard: Dashboard) -> Self {
         let interface = TcpInterface::new();
 
-        // Propose v11..=v15 with the testnet magic so the peer can negotiate v15
+        // Propose v11..=v16 with the testnet magic so the peer can negotiate v16
         // and enable the Leios mini-protocols.
         let behavior = InitiatorBehavior {
             handshake: HandshakeBehavior::new(HandshakeConfig {
@@ -159,15 +159,21 @@ async fn main() -> std::io::Result<()> {
     );
 
     node.network.execute(InitiatorCommand::IncludePeer(peer));
-    let intersect = Point::Specific(
-        INTERSECT_SLOT,
-        hex::decode(INTERSECT_HASH).expect("INTERSECT_HASH should be valid hex"),
-    );
     node.network
-        .execute(InitiatorCommand::StartSync(vec![intersect]));
+        .execute(InitiatorCommand::StartSync(sync_start()));
 
     let mut terminal = ratatui::init();
     let result = node.run(&mut terminal).await;
     ratatui::restore();
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chain_sync_starts_at_origin() {
+        assert_eq!(sync_start(), vec![Point::Origin]);
+    }
 }

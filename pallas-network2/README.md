@@ -80,3 +80,9 @@ while let Some(event) = manager.poll_next().await {
 
 - `emulation` — enables the `emulation` module, an in-memory test harness
   for exercising behaviors without real network IO.
+- `unstable`: proposes node-to-node version 16, which the Leios
+  mini-protocols need, with four-field version data. Without it pallas
+  proposes nothing above version 15 and opens no Leios mini-protocol. It
+  also writes a LeiosFetch endorser block in CBOR tag 24 and reads one with
+  or without the tag. Each LeiosFetch bitmap window is written as an eight
+  byte string and read as one or as an integer.

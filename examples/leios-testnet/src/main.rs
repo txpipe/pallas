@@ -15,17 +15,18 @@
 //!   transactions. Surfaced as [`InitiatorEvent::EbFetched`].
 //!
 //! The only thing that "turns Leios on" is the handshake: we must propose an
-//! N2N version `>= LEIOS_MIN_VERSION` (v15, the Dijkstra era) with the testnet's
-//! network magic. The default [`InitiatorBehavior`] only proposes a mainnet v13
-//! handshake, so this example swaps in a v15-capable version table.
+//! N2N version `>= LEIOS_MIN_VERSION` (v16) with the testnet's network magic.
+//! The default [`InitiatorBehavior`] only proposes a mainnet v13 handshake, so
+//! this example swaps in a v16-capable version table.
 //!
-//! Run with:
+//! v16 is only proposed with the `unstable` feature of `pallas-network2`.
+//! Without it the peer negotiates at most v15 and no EB is diffused. Run with:
 //!
 //! ```sh
-//! RUST_LOG=info cargo run -p leios-testnet
+//! RUST_LOG=info cargo run -p leios-testnet --features pallas-network2/unstable
 //! ```
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use pallas_codec::minicbor::{Decoder, data::Type};
@@ -57,26 +58,45 @@ const LEIOS_RELAY: &str = "leios-node.play.dev.cardano.org:3001";
 /// Network magic for the Leios testnet (a nod to CIP-0164).
 const LEIOS_TESTNET_MAGIC: u64 = 164;
 
-/// Chain-sync intersection point to start following from, so we sync near the
-/// tip instead of replaying the chain from origin.
-///
-/// The Musashi testnet resets periodically; if sync stalls or the intersection
-/// is not found, replace this with a current point from the chain.
-const INTERSECT_SLOT: u64 = 2812236;
-const INTERSECT_HASH: &str = "9d8a43aa5ddfa5e2e379ad14b38c3edf98cb6898ed480726fec9da9b68aa3d0e";
+/// Returns the points chain sync intersects at, which every chain holds.
+fn sync_start() -> Vec<Point> {
+    vec![Point::Origin]
+}
 
-/// How many of an EB's transactions to fetch per request. We only request txs a
-/// peer has offered (so it holds the closure), and bound each request to one
-/// 64-tx bitmap window — requesting a whole large EB at once can exceed the
-/// relay's per-response limits. A real client pages across windows as needed.
-const MAX_TXS_PER_FETCH: usize = 64;
+/// Transaction counts of fetched EB bodies and the transaction offers that
+/// arrived before their EB's body.
+#[derive(Default)]
+struct TxRequests {
+    counts: HashMap<EbId, usize>,
+    early_offers: HashSet<EbId>,
+}
+
+impl TxRequests {
+    /// Records an EB's transaction count and returns it when the EB's
+    /// transactions are offered and not yet requested.
+    fn counted(&mut self, eb: EbId, n: usize) -> Option<usize> {
+        let offered = self.early_offers.remove(&eb);
+        self.counts.insert(eb, n);
+        Some(n).filter(|n| offered && *n > 0)
+    }
+
+    /// Records an offer of an EB's transactions and returns the EB's transaction
+    /// count when its body is fetched.
+    fn offered(&mut self, eb: EbId) -> Option<usize> {
+        match self.counts.get(&eb) {
+            Some(n) => Some(*n).filter(|n| *n > 0),
+            None => {
+                self.early_offers.insert(eb);
+                None
+            }
+        }
+    }
+}
 
 struct LeiosNode {
     network: Manager<TcpInterface<AnyMessage>, InitiatorBehavior, AnyMessage>,
     housekeeping_interval: Interval,
-    /// Transaction count per EB, learned by decoding the EB body. Used to size a
-    /// correct tx bitmap when the peer later offers that EB's transactions.
-    eb_tx_counts: HashMap<EbId, usize>,
+    tx_requests: TxRequests,
 }
 
 impl LeiosNode {
@@ -85,7 +105,7 @@ impl LeiosNode {
 
         // The default behavior only proposes a mainnet v13 handshake, which does
         // not carry the Leios overlay. Swap in a version table that proposes
-        // v11..=v15 with the testnet magic so the peer can negotiate v15 and
+        // v11..=v16 with the testnet magic so the peer can negotiate v16 and
         // enable leios-notify / leios-fetch. The rest of the behavior (chain-sync,
         // block-fetch, keepalive, ...) is left at its defaults.
         let behavior = InitiatorBehavior {
@@ -103,7 +123,7 @@ impl LeiosNode {
         Self {
             network,
             housekeeping_interval: tokio::time::interval(Duration::from_secs(3)),
-            eb_tx_counts: HashMap::new(),
+            tx_requests: TxRequests::default(),
         }
     }
 
@@ -145,11 +165,13 @@ impl LeiosNode {
             InitiatorEvent::EbFetched(pid, eb, response) => match response {
                 leiosfetch::Response::Block(body) => {
                     // The EB body is a `{ tx_hash => size }` map; its entry count
-                    // is the EB's transaction count. Remember it so we can size a
-                    // correct tx bitmap once the peer offers the transactions.
+                    // is the EB's transaction count, which sizes the tx bitmap of
+                    // the request for the offered transactions.
                     let n = eb_tx_count(body.raw_bytes());
                     tracing::info!(%pid, eb = %fmt_eb(&eb), bytes = body.raw_bytes().len(), txs = n, "EB body fetched");
-                    self.eb_tx_counts.insert(eb, n);
+                    if let Some(n) = self.tx_requests.counted(eb.clone(), n) {
+                        self.fetch_txs(pid, eb, n);
+                    }
                 }
                 leiosfetch::Response::BlockTxs { txs } => {
                     let total: usize = txs.iter().map(|tx| tx.raw_bytes().len()).sum();
@@ -181,19 +203,11 @@ impl LeiosNode {
                 // The peer signals it holds this EB's transaction closure, so it
                 // can serve a BlockTxsRequest. Requesting txs a peer has NOT
                 // offered makes the prototype relay reset the connection, so we
-                // only fetch in response to this offer, sized from the body's tx
-                // count (learned when we fetched the body).
-                match self.eb_tx_counts.get(&eb_id).copied() {
-                    Some(n) if n > 0 => {
-                        let want = n.min(MAX_TXS_PER_FETCH);
-                        tracing::info!(%pid, eb = %fmt_eb(&eb_id), want, total = n, "txs offered → fetching");
-                        self.network.execute(InitiatorCommand::FetchEbTxs(
-                            pid,
-                            eb_id,
-                            leiosfetch::Bitmaps::all(want),
-                        ));
-                    }
-                    _ => {
+                // only fetch once we hold both this offer and the body's tx
+                // count, whichever arrives first.
+                match self.tx_requests.offered(eb_id.clone()) {
+                    Some(n) => self.fetch_txs(pid, eb_id, n),
+                    None => {
                         tracing::info!(%pid, eb = %fmt_eb(&eb_id), "txs offered (body not yet fetched)");
                     }
                 }
@@ -202,6 +216,15 @@ impl LeiosNode {
                 tracing::info!(%pid, count = votes.len(), "votes received");
             }
         }
+    }
+
+    fn fetch_txs(&mut self, pid: PeerId, eb_id: EbId, n: usize) {
+        tracing::info!(%pid, eb = %fmt_eb(&eb_id), want = n, "fetching offered txs");
+        self.network.execute(InitiatorCommand::FetchEbTxs(
+            pid,
+            eb_id,
+            leiosfetch::Bitmaps::all(n),
+        ));
     }
 
     async fn tick(&mut self) {
@@ -276,15 +299,80 @@ async fn main() {
     );
 
     node.network.execute(InitiatorCommand::IncludePeer(peer));
-    // Start chain-sync near the tip (not origin) so we follow live blocks without
-    // replaying the whole chain. The Leios overlay diffuses EBs over the same
-    // connection independently of where we are in chain-sync.
-    let intersect = Point::Specific(
-        INTERSECT_SLOT,
-        hex::decode(INTERSECT_HASH).expect("INTERSECT_HASH should be valid hex"),
-    );
+    // The Leios overlay diffuses EBs over the same connection independently of
+    // where we are in chain-sync.
     node.network
-        .execute(InitiatorCommand::StartSync(vec![intersect]));
+        .execute(InitiatorCommand::StartSync(sync_start()));
 
     node.run_forever().await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn eb() -> EbId {
+        Point::Specific(7, vec![0xAB; 32])
+    }
+
+    #[test]
+    fn chain_sync_starts_at_origin() {
+        assert_eq!(sync_start(), vec![Point::Origin]);
+    }
+
+    #[test]
+    fn an_offer_before_the_body_requests_nothing() {
+        let mut requests = TxRequests::default();
+        assert_eq!(requests.offered(eb()), None);
+    }
+
+    #[test]
+    fn a_body_before_the_offer_requests_nothing() {
+        let mut requests = TxRequests::default();
+        assert_eq!(requests.counted(eb(), 12), None);
+    }
+
+    #[test]
+    fn an_empty_body_requests_nothing() {
+        let mut requests = TxRequests::default();
+        assert_eq!(requests.offered(eb()), None);
+        assert_eq!(requests.counted(eb(), 0), None);
+        assert_eq!(requests.offered(eb()), None);
+    }
+
+    #[test]
+    fn an_offer_after_the_body_requests_its_count() {
+        let mut requests = TxRequests::default();
+        requests.counted(eb(), 12);
+        assert_eq!(requests.offered(eb()), Some(12));
+    }
+
+    #[test]
+    fn a_body_after_the_offer_requests_its_count() {
+        let mut requests = TxRequests::default();
+        requests.offered(eb());
+        assert_eq!(requests.counted(eb(), 12), Some(12));
+    }
+
+    #[test]
+    fn an_offer_requests_every_transaction_of_a_large_body() {
+        let mut requests = TxRequests::default();
+        requests.counted(eb(), 1534);
+        assert_eq!(requests.offered(eb()), Some(1534));
+    }
+
+    #[test]
+    fn a_large_body_requests_every_offered_transaction() {
+        let mut requests = TxRequests::default();
+        requests.offered(eb());
+        assert_eq!(requests.counted(eb(), 1534), Some(1534));
+    }
+
+    #[test]
+    fn a_late_body_requests_once() {
+        let mut requests = TxRequests::default();
+        requests.offered(eb());
+        requests.counted(eb(), 12);
+        assert_eq!(requests.counted(eb(), 12), None);
+    }
 }
