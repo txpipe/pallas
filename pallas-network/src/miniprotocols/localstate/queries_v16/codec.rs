@@ -862,7 +862,7 @@ impl<'b, C> minicbor::Decode<'b, C> for CostModels {
 
 /// The longest cost model, or map of cost models, the ledger writes with a
 /// definite length.
-const DEFINITE_LENGTH_LIMIT: usize = 23;
+pub(super) const DEFINITE_LENGTH_LIMIT: usize = 23;
 
 impl<Ctx> minicbor::Encode<Ctx> for CostModels {
     fn encode<__W777>(
@@ -909,7 +909,7 @@ impl<Ctx> minicbor::Encode<Ctx> for CostModels {
     }
 }
 
-fn encode_cost_model<W: minicbor::encode::Write>(
+pub(super) fn encode_cost_model<W: minicbor::encode::Write>(
     e: &mut minicbor::Encoder<W>,
     model: &CostModel,
 ) -> Result<(), minicbor::encode::Error<W::Error>> {
