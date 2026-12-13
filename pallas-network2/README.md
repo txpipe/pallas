@@ -84,4 +84,6 @@ while let Some(event) = manager.poll_next().await {
   mini-protocols) to the `v7_and_above`, `v11_and_above` and `v15_and_above`
   version tables; the default handshake behavior still proposes v13 only.
   Upstream may still change version 16, so it is outside this crate's semver
-  promise.
+  promise. It also writes a LeiosFetch endorser block in CBOR tag 24 and
+  reads one with or without the tag. Each LeiosFetch bitmap window is written
+  as an eight byte string and read as one or as an integer.
