@@ -37,6 +37,12 @@ with the block's CRC32 and the header's offset and size.
 | dijkstra14.block | 00574/21 | 620349 | 28687 | `9b481f4b4fa46de9a1bde085570b5fc9d90f161f99bde7f63bfe4ed20dbc37bf` | 1734 | 8 | 1 | a transaction body writing its certificate set as a bare array rather than under tag 258 |
 | dijkstra15.block | 00344/11 | 371916 | 17406 | `0db84efa0259153a240cecacd0f9e52f942d40f96b132ebd0d5b3526e19b3a7b` | 964 | 8 | 0 | an announced endorser block size of 71103, which needs the five byte uint |
 
+These hashes are the ones this chain's node gives, over the whole header CBOR.
+`MultiEraHeader::hash()` hashes a Dijkstra header over the bytes of the body
+followed by the bytes of the signature, as the node of the Musashi headers
+below does, so for `dijkstra1.block` to `dijkstra15.block` it gives other
+values.
+
 The `tag` column is the block wrapper tag. A Dijkstra header arriving on its
 own over chainsync carries envelope tag 7 rather than the wrapper tag 8, and
 that number was observed on a node rather than read from any file here.
@@ -182,9 +188,12 @@ set of bytes serves every crate that needs the shape.
 
 ## Musashi headers
 
-Headers from the Musashi chain of the w49 respin. Each file is lowercase hex
-of the header CBOR, no trailing newline, cut from the block at the chunk,
-offset and length below in the relay's ImmutableDB snapshot.
+Headers from the Musashi chain of the w49 respin, whose node hashes a header
+over the bytes of its body followed by the bytes of its signature. Each file
+is lowercase hex of the header CBOR, no trailing newline, cut from the block
+at the chunk, offset and length below in the relay's ImmutableDB snapshot.
+The four headers hold each pairing of the Leios certificate flag and the
+endorser block announcement.
 
 | | |
 | --- | --- |
@@ -194,7 +203,30 @@ offset and length below in the relay's ImmutableDB snapshot.
 
 | file | slot | block | chunk | offset | block bytes | header bytes | hash | why |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| musashi-9727.header | 194421 | 9727 | 00180 | 0 | 862 | 855 | `70632ec964aec93cbb5dc3bf117d55653271b026fab4aaa9546b938cf1d679de` | neither a certificate nor an announcement |
 | musashi-11726.header | 241406 | 11726 | 00223 | 272754 | 899 | 892 | `f44a6322824ace73cf32a5d41a9bee626fe411a72281fb45c24f6c02500ebcb8` | an announcement without a certificate |
+| musashi-12504.header | 259272 | 12504 | 00240 | 178744 | 964 | 893 | `7cf9ed50010f3de587102db638074267c7a7f74a2d07a8d590e7fdf46a739669` | a Leios certificate and an announcement |
+| musashi-13449.header | 281136 | 13449 | 00260 | 902648 | 928 | 856 | `896c99d299ca0cc0127140bac646fb58cb23539aee3ecef9bba94674590db0e3` | a Leios certificate without an announcement |
 
-The hash is the one the node gives, and the previous hash of the next block
-in the snapshot equals it.
+Each hash is the node's reading below, and the previous hash of the next
+block in the snapshot equals it.
+
+### Header readings
+
+`musashi-header-readings.txt` holds the node's reading of each header above,
+one line per header, its first line naming the columns. Each column after the
+name is the CBOR, as lowercase hex, of one field the Leios header reader of
+the Haskell ledger gives, with the VRF certificate and the operational
+certificate taken apart into their fields. `version` is the header version
+info, `leios_cert` the certificate flag, and `eb` the endorser block
+announcement, or CBOR null when the header announces none. The
+`leader_value` and `nonce_value` columns are the ledger's `vrfLeaderValue`
+and `vrfNonceValue` of the VRF output. The last two columns are the body
+signature and the header hash.
+
+| | |
+| --- | --- |
+| reader | `Cardano.Protocol.Leios.BlockHeader` |
+| ledger commit | `7e72138b4b4979d6b3159ea5c3adcd2c290f9e7f` |
+| producer | the reference writer image tagged `0328738c8e32-7e72138b4b49-4c90ae79ad05`, the hash of its sources, the ledger commit and the hash of its toolchain |
+| image digest | `sha256:b63102fd278115783ec42a2c987375c8d1e6b6bdb929191d2ba8ec8bc134a018` |
