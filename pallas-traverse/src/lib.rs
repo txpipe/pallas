@@ -200,7 +200,7 @@ pub enum MultiEraHeader<'b> {
     Byron(Cow<'b, KeepRaw<'b, byron::BlockHead>>),
     /// Dijkstra header.
     #[cfg(feature = "unstable")]
-    Dijkstra(Cow<'b, KeepRaw<'b, dijkstra::Header>>),
+    Dijkstra(Cow<'b, KeepRaw<'b, dijkstra::Header<'b>>>),
 }
 
 /// A block normalized across eras.
