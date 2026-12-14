@@ -1,11 +1,16 @@
 use super::{
     AccountBalanceInterval, AccountBalanceIntervals, AuxiliaryData, Block, BlockTransaction,
-    Certificate, CostModels, DRep, EndorserBlock, GovAction, Guards, Header, MempoolTransaction,
-    NativeScript, NonEmptySet, ProposalProcedure, ProtocolParamUpdate, Set, SetArm,
-    StakeCredential, TransactionBody, TransactionOutput, Value, WitnessSet,
+    Certificate, CostModels, DRep, EbReferencesAnnouncement, EndorserBlock, GovAction, Guards,
+    Header, HeaderBody, HeaderVersionInfo, MempoolTransaction, NativeScript, NonEmptySet,
+    OperationalCert, ProposalProcedure, ProtocolParamUpdate, Set, SetArm, StakeCredential,
+    TransactionBody, TransactionOutput, Value, VrfCert, WitnessSet,
 };
+use crate::{BigInt, Nonce, NonceVariant};
 use pallas_codec::minicbor;
-use pallas_codec::utils::{KeepRaw, Nullable};
+use pallas_codec::utils::{Bytes, KeepRaw, Nullable};
+use pallas_crypto::hash::{Hash, Hasher};
+use proptest::prelude::*;
+use std::collections::{BTreeMap, BTreeSet};
 
 type BlockWrapper<'b> = (u16, Block<'b>);
 
@@ -116,9 +121,8 @@ fn block_of(name: &str) -> Block<'static> {
     block
 }
 
-fn header_of(name: &str) -> Header {
-    let block = block_of(name);
-    minicbor::decode(block.header.raw_cbor()).unwrap()
+fn header_of(name: &str) -> Header<'static> {
+    block_of(name).header.unwrap()
 }
 
 #[test]
@@ -295,6 +299,204 @@ fn transactions_with_indefinite_length_byte_strings_decode_and_keep_their_ids() 
             *tx_hex,
             "{name}: the transaction should re-encode to the bytes it was read from"
         );
+    }
+}
+
+/// Musashi headers, provenance in `test_data/dijkstra-fixtures.md`.
+const MUSASHI_HEADERS: &[(&str, &str)] = &[
+    (
+        "musashi-9727",
+        include_str!("../../../test_data/musashi-9727.header"),
+    ),
+    (
+        "musashi-11726",
+        include_str!("../../../test_data/musashi-11726.header"),
+    ),
+    (
+        "musashi-12504",
+        include_str!("../../../test_data/musashi-12504.header"),
+    ),
+    (
+        "musashi-13449",
+        include_str!("../../../test_data/musashi-13449.header"),
+    ),
+];
+
+/// The node's reading of each header in a readings file, as the CBOR of each column, by header name.
+fn header_readings(
+    file: &'static str,
+) -> BTreeMap<&'static str, BTreeMap<&'static str, &'static str>> {
+    let mut lines = file.lines();
+    let columns = lines
+        .next()
+        .unwrap_or_default()
+        .split(' ')
+        .collect::<Vec<_>>();
+    lines
+        .map(|line| {
+            let fields = line.split(' ').collect::<Vec<_>>();
+            assert_eq!(
+                fields.len(),
+                columns.len(),
+                "{}: a field for each column",
+                fields[0]
+            );
+            (
+                fields[0],
+                columns[1..]
+                    .iter()
+                    .copied()
+                    .zip(fields[1..].iter().copied())
+                    .collect(),
+            )
+        })
+        .collect()
+}
+
+/// The CBOR of a value, as lowercase hex.
+fn cbor_hex<T: minicbor::Encode<()>>(value: &T) -> String {
+    hex::encode(minicbor::to_vec(value).unwrap())
+}
+
+/// The ledger's leader value, the natural number whose big endian bytes are a leader output.
+fn leader_value(output: &[u8; 32]) -> BigInt {
+    let start = output
+        .iter()
+        .position(|byte| *byte != 0)
+        .unwrap_or(output.len());
+    BigInt::BigUInt(output[start..].to_vec().into())
+}
+
+/// The ledger's nonce value, the Blake2b-256 of a nonce output.
+fn nonce_value(output: &[u8]) -> Nonce {
+    Nonce {
+        variant: NonceVariant::Nonce,
+        hash: Some(Hasher::<256>::hash(output)),
+    }
+}
+
+#[test]
+fn dijkstra_headers_read_as_the_node_reads_them() {
+    let readings = header_readings(include_str!(
+        "../../../test_data/musashi-header-readings.txt"
+    ));
+    let headers = MUSASHI_HEADERS
+        .iter()
+        .map(|(name, header_hex)| (*name, hex::decode(header_hex).unwrap()))
+        .collect::<BTreeMap<_, _>>();
+    assert_eq!(
+        readings.keys().collect::<Vec<_>>(),
+        headers.keys().collect::<Vec<_>>(),
+        "a reading for each header"
+    );
+
+    for (name, bytes) in &headers {
+        let header: KeepRaw<Header> = minicbor::decode(bytes)
+            .unwrap_or_else(|e| panic!("{name} should decode as a Dijkstra header: {e}"));
+        let Header {
+            header_body,
+            body_signature,
+        } = &*header;
+        let HeaderBody {
+            block_number,
+            slot,
+            prev_hash,
+            issuer_vkey,
+            vrf_vkey,
+            vrf_result: VrfCert(vrf_output, vrf_proof),
+            block_body_size,
+            block_body_hash,
+            operational_cert:
+                OperationalCert {
+                    operational_cert_hot_vkey,
+                    operational_cert_sequence_number,
+                    operational_cert_kes_period,
+                    operational_cert_sigma,
+                },
+            header_version_info,
+            block_body_contains_leios_cert,
+            eb_references_announcement,
+        } = &**header_body;
+        let values = vec![
+            (
+                "leader_vrf_output()",
+                "leader_value",
+                cbor_hex(&leader_value(
+                    &header_body.leader_vrf_output().try_into().unwrap_or_else(
+                        |output: Vec<u8>| {
+                            panic!("{name}: leader_vrf_output() of {} bytes", output.len())
+                        },
+                    ),
+                )),
+            ),
+            (
+                "nonce_vrf_output()",
+                "nonce_value",
+                cbor_hex(&nonce_value(&header_body.nonce_vrf_output())),
+            ),
+            ("block_number", "block_no", cbor_hex(block_number)),
+            ("slot", "slot", cbor_hex(slot)),
+            ("prev_hash", "prev", cbor_hex(prev_hash)),
+            ("issuer_vkey", "issuer_vk", cbor_hex(issuer_vkey)),
+            ("vrf_vkey", "vrf_vk", cbor_hex(vrf_vkey)),
+            ("vrf_result output", "vrf_output", cbor_hex(vrf_output)),
+            ("vrf_result proof", "vrf_proof", cbor_hex(vrf_proof)),
+            ("block_body_size", "body_size", cbor_hex(block_body_size)),
+            ("block_body_hash", "body_hash", cbor_hex(block_body_hash)),
+            (
+                "operational_cert_hot_vkey",
+                "ocert_hot_vk",
+                cbor_hex(operational_cert_hot_vkey),
+            ),
+            (
+                "operational_cert_sequence_number",
+                "ocert_n",
+                cbor_hex(operational_cert_sequence_number),
+            ),
+            (
+                "operational_cert_kes_period",
+                "ocert_kes_period",
+                cbor_hex(operational_cert_kes_period),
+            ),
+            (
+                "operational_cert_sigma",
+                "ocert_sigma",
+                cbor_hex(operational_cert_sigma),
+            ),
+            (
+                "header_version_info",
+                "version",
+                cbor_hex(header_version_info),
+            ),
+            (
+                "block_body_contains_leios_cert",
+                "leios_cert",
+                cbor_hex(block_body_contains_leios_cert),
+            ),
+            (
+                "eb_references_announcement",
+                "eb",
+                cbor_hex(eb_references_announcement),
+            ),
+            ("body_signature", "sig", cbor_hex(body_signature)),
+        ];
+
+        let reading = &readings[name];
+        assert_eq!(
+            values
+                .iter()
+                .map(|(_, column, _)| *column)
+                .collect::<BTreeSet<_>>(),
+            reading
+                .keys()
+                .copied()
+                .filter(|column| *column != "hash")
+                .collect(),
+            "{name}: each column of the reading but the header hash, which pallas-traverse computes, is compared"
+        );
+        for (accessor, column, pallas) in values {
+            assert_eq!(pallas, reading[column], "{name}: {accessor}");
+        }
     }
 }
 
@@ -1086,6 +1288,151 @@ fn header_types_name_their_fields_as_the_ledger_rules_do() {
     let entries = rule_entries(DEFS_CDDL, "operational_cert").unwrap();
     let fields = struct_fields(BABBAGE_MODEL_RS, "OperationalCert").unwrap();
     assert!(!field_differences(&fields, &entries, "").is_empty());
+}
+
+const FIXTURES_MD: &str = include_str!("../../../test_data/dijkstra-fixtures.md");
+
+/// The ledger commit a vendored CDDL file names on its first line.
+fn copied_from(text: &str) -> Option<&str> {
+    text.lines()
+        .next()?
+        .strip_prefix("; Copied from cardano-ledger commit ")?
+        .strip_suffix(',')
+}
+
+/// The ledger commit the fixtures record gives for the Musashi header readings.
+fn musashi_readings_commit() -> Option<&'static str> {
+    let mut section = FIXTURES_MD
+        .lines()
+        .skip_while(|line| *line != "## Musashi headers")
+        .skip(1)
+        .take_while(|line| !line.starts_with("## "));
+    section.find(|line| *line == "### Header readings")?;
+    let row = section.find(|line| line.starts_with("| ledger commit |"))?;
+    row.split('`').nth(1)
+}
+
+#[test]
+fn the_header_body_rule_is_from_the_ledger_the_musashi_readings_were_taken_at() {
+    let readings = musashi_readings_commit()
+        .expect("the fixtures record names the ledger commit of the Musashi header readings");
+
+    assert!(defines_rule(DEFS_CDDL, "header_body"));
+    assert_eq!(
+        copied_from(DEFS_CDDL),
+        Some(readings),
+        "defs.cddl defines header_body at another ledger commit than the Musashi header readings"
+    );
+}
+
+/// Byte strings of the one length `defs.cddl` gives a header field.
+fn bytes_of(len: usize) -> impl Strategy<Value = Bytes> {
+    prop::collection::vec(any::<u8>(), len).prop_map(Bytes::from)
+}
+
+/// Values of `hash32` (`defs.cddl`).
+fn hashes() -> impl Strategy<Value = Hash<32>> {
+    any::<[u8; 32]>().prop_map(Hash::from)
+}
+
+/// Values of `uint .size 8`, the CBOR head boundaries and the maximum beside a uniform draw.
+fn u64s() -> impl Strategy<Value = u64> {
+    prop_oneof![
+        Just(0),
+        Just(1),
+        Just(23),
+        Just(24),
+        Just(u64::from(u32::MAX)),
+        Just(1 << 32),
+        Just(u64::MAX),
+        any::<u64>(),
+    ]
+}
+
+/// Values of `uint .size 4`, the CBOR head boundaries and the maximum beside a uniform draw.
+fn u32s() -> impl Strategy<Value = u32> {
+    prop_oneof![
+        Just(0),
+        Just(1),
+        Just(23),
+        Just(24),
+        Just(u32::MAX),
+        any::<u32>()
+    ]
+}
+
+/// Header bodies, each field within the size or range `defs.cddl` gives it.
+fn header_bodies() -> impl Strategy<Value = HeaderBody> {
+    let vrf_results =
+        (bytes_of(64), bytes_of(80)).prop_map(|(output, proof)| VrfCert(output, proof));
+    let operational_certs = (bytes_of(32), u64s(), u64s(), bytes_of(64)).prop_map(
+        |(hot_vkey, sequence_number, kes_period, sigma)| OperationalCert {
+            operational_cert_hot_vkey: hot_vkey,
+            operational_cert_sequence_number: sequence_number,
+            operational_cert_kes_period: kes_period,
+            operational_cert_sigma: sigma,
+        },
+    );
+    let versions = (u32s(), u32s()).prop_map(
+        |(highest_supported_major_version, self_reported_software_tag)| HeaderVersionInfo {
+            highest_supported_major_version,
+            self_reported_software_tag,
+        },
+    );
+    let eb_references_announcements = prop_oneof![
+        (hashes(), u32s()).prop_map(|(eb_hash, eb_size)| Nullable::Some(
+            EbReferencesAnnouncement { eb_hash, eb_size }
+        )),
+        Just(Nullable::Null),
+    ];
+    (
+        (u64s(), u64s(), prop::option::of(hashes())),
+        (bytes_of(32), bytes_of(32), vrf_results),
+        (u32s().prop_map(u64::from), hashes()),
+        (operational_certs, versions),
+        (any::<bool>(), eb_references_announcements),
+    )
+        .prop_map(
+            |(
+                (block_number, slot, prev_hash),
+                (issuer_vkey, vrf_vkey, vrf_result),
+                (block_body_size, block_body_hash),
+                (operational_cert, header_version_info),
+                (block_body_contains_leios_cert, eb_references_announcement),
+            )| HeaderBody {
+                block_number,
+                slot,
+                prev_hash,
+                issuer_vkey,
+                vrf_vkey,
+                vrf_result,
+                block_body_size,
+                block_body_hash,
+                operational_cert,
+                header_version_info,
+                block_body_contains_leios_cert,
+                eb_references_announcement,
+            },
+        )
+}
+
+/// Headers whose body signature is the `kes_signature` length `defs.cddl` gives.
+fn headers() -> impl Strategy<Value = Header<'static>> {
+    (header_bodies(), bytes_of(448)).prop_map(|(header_body, body_signature)| Header {
+        header_body: header_body.into(),
+        body_signature,
+    })
+}
+
+proptest! {
+    #[test]
+    fn header_round_trips_through_cbor(header in headers()) {
+        let bytes = minicbor::to_vec(&header).unwrap();
+        let decoded: Header = minicbor::decode(&bytes).unwrap();
+        prop_assert_eq!(&*decoded.header_body, &*header.header_body);
+        prop_assert_eq!(&decoded.body_signature, &header.body_signature);
+        prop_assert_eq!(minicbor::to_vec(&decoded).unwrap(), bytes);
+    }
 }
 
 #[test]
