@@ -1,10 +1,10 @@
 use super::{
     AccountBalanceInterval, AccountBalanceIntervals, AuxiliaryData, Block, BlockTransaction,
     Certificate, CostModels, DRep, DatumOption, EbReferencesAnnouncement, EndorserBlock, GovAction,
-    Guards, Header, HeaderBody, HeaderVersionInfo, MempoolTransaction, NativeScript, NonEmptySet,
-    OperationalCert, PlutusData, ProposalProcedure, ProtocolParamUpdate, RationalNumber, Relay,
-    ScriptRef, Set, SetArm, StakeCredential, SubTransactionBody, TransactionBody,
-    TransactionOutput, Value, Voter, VrfCert, WitnessSet,
+    Guards, Header, HeaderBody, HeaderVersionInfo, LeiosHeaderFields, MempoolTransaction,
+    NativeScript, NonEmptySet, OperationalCert, PlutusData, ProposalProcedure, ProtocolParamUpdate,
+    RationalNumber, Relay, ScriptRef, Set, SetArm, StakeCredential, SubTransactionBody,
+    TransactionBody, TransactionOutput, Value, Voter, VrfCert, WitnessSet,
 };
 use crate::flat_enum::{assert_reads_either_length_form, decode_all};
 use crate::{BigInt, Nonce, NonceVariant};
@@ -137,6 +137,14 @@ fn block_of(name: &str) -> Block<'static> {
 
 fn header_of(name: &str) -> Header<'static> {
     block_of(name).header.unwrap()
+}
+
+fn leios_of(header: &Header) -> LeiosHeaderFields {
+    header
+        .header_body
+        .leios
+        .clone()
+        .expect("a twelve field header body")
 }
 
 #[test]
@@ -428,9 +436,15 @@ fn dijkstra_headers_read_as_the_node_reads_them() {
                     operational_cert_sigma,
                 },
             header_version_info,
+            leios,
+        } = &**header_body;
+        let Some(LeiosHeaderFields {
             block_body_contains_leios_cert,
             eb_references_announcement,
-        } = &**header_body;
+        }) = leios
+        else {
+            panic!("{name} has the twelve field body");
+        };
         let values = vec![
             (
                 "leader_vrf_output()",
@@ -597,10 +611,11 @@ fn dijkstra_header_is_not_a_babbage_header() {
 
         let as_dijkstra: Header = minicbor::decode(raw).unwrap();
 
-        let leios_tail = minicbor::to_vec(as_dijkstra.header_body.block_body_contains_leios_cert)
+        let leios = leios_of(&as_dijkstra);
+        let leios_tail = minicbor::to_vec(leios.block_body_contains_leios_cert)
             .unwrap()
             .len()
-            + minicbor::to_vec(&as_dijkstra.header_body.eb_references_announcement)
+            + minicbor::to_vec(&leios.eb_references_announcement)
                 .unwrap()
                 .len();
         assert_eq!(
@@ -613,27 +628,21 @@ fn dijkstra_header_is_not_a_babbage_header() {
     }
 
     let empty: Header = header_of("dijkstra1");
-    assert_eq!(
-        empty.header_body.block_body_contains_leios_cert,
-        Some(false)
-    );
+    assert!(!leios_of(&empty).block_body_contains_leios_cert);
     assert!(matches!(
-        empty.header_body.eb_references_announcement,
-        Some(crate::Nullable::Null)
+        leios_of(&empty).eb_references_announcement,
+        crate::Nullable::Null
     ));
 
     let populated: Header = header_of("dijkstra8");
-    assert_eq!(
-        populated.header_body.block_body_contains_leios_cert,
-        Some(true)
-    );
+    assert!(leios_of(&populated).block_body_contains_leios_cert);
     assert!(matches!(
-        populated.header_body.eb_references_announcement,
-        Some(crate::Nullable::Some(_))
+        leios_of(&populated).eb_references_announcement,
+        crate::Nullable::Some(_)
     ));
 
     let width = |h: &Header| {
-        minicbor::to_vec(&h.header_body.eb_references_announcement)
+        minicbor::to_vec(&leios_of(h).eb_references_announcement)
             .unwrap()
             .len()
     };
@@ -1179,7 +1188,7 @@ fn rule_entries(text: &str, name: &str) -> Option<Vec<(Option<String>, String)>>
     )
 }
 
-/// The fields of the struct `name` in the Rust source `text`, in order, as each one's CBOR index, name and type.
+/// The fields of the struct `name` in the Rust source `text`, in order, as each one's CBOR index, or its position where it has none, name and type.
 fn struct_fields(text: &str, name: &str) -> Option<Vec<(usize, String, String)>> {
     let opening = format!("pub struct {name} {{");
     let mut lines = text
@@ -1201,7 +1210,7 @@ fn struct_fields(text: &str, name: &str) -> Option<Vec<(usize, String, String)>>
             .and_then(|rest| rest.split_once(':'))
         {
             fields.push((
-                index.take()?,
+                index.take().unwrap_or(fields.len()),
                 field.trim().to_string(),
                 ty.trim().trim_end_matches(',').to_string(),
             ));
@@ -1292,10 +1301,16 @@ fn header_types_name_their_fields_as_the_ledger_rules_do() {
             differences.push(format!("defs.cddl defines no array rule {rule}"));
             continue;
         };
-        let Some(fields) = struct_fields(source, ty) else {
-            differences.push(format!("no struct {ty} with a CBOR index on each field"));
+        let Some(mut fields) = struct_fields(source, ty) else {
+            differences.push(format!("no struct {ty}"));
             continue;
         };
+        // The rule lists the group's fields in place.
+        if fields.last().is_some_and(|(_, name, _)| name == "leios") {
+            let (start, _, _) = fields.pop().unwrap();
+            let group = struct_fields(source, "LeiosHeaderFields").unwrap_or_default();
+            fields.extend(group.into_iter().map(|(i, name, ty)| (start + i, name, ty)));
+        }
         differences.extend(
             field_differences(&fields, &entries, prefix)
                 .into_iter()
@@ -1405,12 +1420,18 @@ fn header_bodies() -> impl Strategy<Value = HeaderBody> {
         )),
         Just(Nullable::Null),
     ];
+    let leios = (any::<bool>(), eb_references_announcements).prop_map(
+        |(block_body_contains_leios_cert, eb_references_announcement)| LeiosHeaderFields {
+            block_body_contains_leios_cert,
+            eb_references_announcement,
+        },
+    );
     (
         (u64s(), u64s(), prop::option::of(hashes())),
         (bytes_of(32), bytes_of(32), vrf_results),
         (u32s().prop_map(u64::from), hashes()),
         (operational_certs, versions),
-        (any::<bool>(), eb_references_announcements),
+        prop::option::of(leios),
     )
         .prop_map(
             |(
@@ -1418,7 +1439,7 @@ fn header_bodies() -> impl Strategy<Value = HeaderBody> {
                 (issuer_vkey, vrf_vkey, vrf_result),
                 (block_body_size, block_body_hash),
                 (operational_cert, header_version_info),
-                (block_body_contains_leios_cert, eb_references_announcement),
+                leios,
             )| HeaderBody {
                 block_number,
                 slot,
@@ -1430,8 +1451,7 @@ fn header_bodies() -> impl Strategy<Value = HeaderBody> {
                 block_body_hash,
                 operational_cert,
                 header_version_info,
-                block_body_contains_leios_cert: Some(block_body_contains_leios_cert),
-                eb_references_announcement: Some(eb_references_announcement),
+                leios,
             },
         )
 }
@@ -1474,13 +1494,85 @@ fn a_ten_field_header_decodes_as_dijkstra_without_the_leios_fields() {
             self_reported_software_tag: 0,
         }
     );
-    assert_eq!(header.header_body.block_body_contains_leios_cert, None);
-    assert_eq!(header.header_body.eb_references_announcement, None);
+    assert_eq!(header.header_body.leios, None);
     assert_eq!(
         minicbor::to_vec(&header).unwrap(),
         raw,
         "the Dijkstra header type should give every byte of a ten field header back"
     );
+}
+
+/// A header body of the given CBOR fields, in a definite or an indefinite array.
+fn framed(fields: &[Vec<u8>], indefinite: bool) -> Vec<u8> {
+    let mut e = minicbor::Encoder::new(Vec::new());
+    if indefinite {
+        e.begin_array().unwrap();
+    } else {
+        e.array(fields.len() as u64).unwrap();
+    }
+    e.writer_mut().extend(fields.iter().flatten());
+    if indefinite {
+        e.end().unwrap();
+    }
+    e.into_writer()
+}
+
+/// The CBOR of each field of a block's header body.
+fn header_body_fields(name: &str) -> Vec<Vec<u8>> {
+    let header = header_of(name);
+    let raw = header.header_body.raw_cbor();
+    let mut d = minicbor::Decoder::new(raw);
+    (0..d.array().unwrap().unwrap())
+        .map(|_| {
+            let start = d.position();
+            d.skip().unwrap();
+            raw[start..d.position()].to_vec()
+        })
+        .collect()
+}
+
+#[test]
+fn a_header_body_has_ten_or_twelve_fields_in_either_array_form() {
+    let mut fields = header_body_fields("dijkstra8");
+    fields.push(vec![0xf6]);
+    assert_eq!(fields.len(), 13);
+
+    for indefinite in [false, true] {
+        for count in 0..=fields.len() {
+            let bytes = framed(&fields[..count], indefinite);
+            let mut d = minicbor::Decoder::new(&bytes);
+            let decoded: Result<HeaderBody, _> = d.decode();
+
+            match (count, decoded) {
+                (10 | 12, Ok(body)) => {
+                    assert_eq!(d.position(), bytes.len(), "{count} fields are read whole");
+                    assert_eq!(body.leios.is_some(), count == 12);
+                    assert_eq!(
+                        minicbor::to_vec(&body).unwrap(),
+                        framed(&fields[..count], false)
+                    );
+                }
+                (10 | 12, Err(e)) => panic!("{count} fields, indefinite {indefinite}: {e}"),
+                (_, decoded) => assert!(
+                    decoded.is_err(),
+                    "{count} fields, indefinite {indefinite}, must be refused"
+                ),
+            }
+        }
+    }
+}
+
+/// The header keeps the body's bytes as read, so this encodes the body alone.
+#[test]
+fn a_header_body_encodes_to_its_wire_bytes() {
+    for name in ["dijkstra1", "dijkstra8", "dijkstra16"] {
+        let header = header_of(name);
+        assert_eq!(
+            minicbor::to_vec(&*header.header_body).unwrap(),
+            header.header_body.raw_cbor(),
+            "{name}"
+        );
+    }
 }
 
 /// The certificate flag is a plain `bool` in the CDDL, so a header that carries
@@ -1503,7 +1595,7 @@ fn a_null_leios_certificate_flag_is_refused() {
 #[test]
 fn a_header_without_the_leios_fields_survives_a_json_round_trip() {
     let header = header_of("dijkstra16");
-    assert_eq!(header.header_body.eb_references_announcement, None);
+    assert_eq!(header.header_body.leios, None);
 
     let json = serde_json::to_string(&header).unwrap();
     let restored: Header = serde_json::from_str(&json).unwrap();
@@ -1517,8 +1609,8 @@ fn a_header_without_the_leios_fields_survives_a_json_round_trip() {
 fn a_header_with_a_nil_announcement_survives_a_json_round_trip() {
     let header = header_of("dijkstra1");
     assert_eq!(
-        header.header_body.eb_references_announcement,
-        Some(crate::Nullable::Null)
+        leios_of(&header).eb_references_announcement,
+        crate::Nullable::Null
     );
 
     let json = serde_json::to_string(&header).unwrap();
@@ -1942,9 +2034,8 @@ fn a_block_carrying_both_leios_fields_reads_both() {
     let header = header_of("dijkstra8");
 
     // The header's flag and the body's slot are independent, and they agree.
-    assert_eq!(
-        header.header_body.block_body_contains_leios_cert,
-        Some(true),
+    assert!(
+        leios_of(&header).block_body_contains_leios_cert,
         "dijkstra8 is a block whose header says it carries a certificate"
     );
 
@@ -1967,8 +2058,7 @@ fn a_block_carrying_both_leios_fields_reads_both() {
         "a BLS12-381 signature is 48 bytes"
     );
 
-    let Some(crate::Nullable::Some(announcement)) = &header.header_body.eb_references_announcement
-    else {
+    let crate::Nullable::Some(announcement) = leios_of(&header).eb_references_announcement else {
         panic!("dijkstra8 must carry an endorser block announcement");
     };
     assert_eq!(
@@ -1992,14 +2082,11 @@ fn a_certificate_travels_without_an_announcement() {
     let block = block_of("dijkstra9");
     let header = header_of("dijkstra9");
 
-    assert_eq!(
-        header.header_body.block_body_contains_leios_cert,
-        Some(true)
-    );
+    assert!(leios_of(&header).block_body_contains_leios_cert);
     assert!(
         matches!(
-            header.header_body.eb_references_announcement,
-            Some(crate::Nullable::Null)
+            leios_of(&header).eb_references_announcement,
+            crate::Nullable::Null
         ),
         "dijkstra9 is the block that certifies without announcing"
     );
@@ -2031,18 +2118,12 @@ fn a_certificate_travels_without_an_announcement() {
         plain.block_body.leios_certificate,
         crate::Nullable::Null
     ));
+    let leios = leios_of(&header_of("dijkstra11"));
     assert!(matches!(
-        header_of("dijkstra11")
-            .header_body
-            .eb_references_announcement,
-        Some(crate::Nullable::Null)
+        leios.eb_references_announcement,
+        crate::Nullable::Null
     ));
-    assert_eq!(
-        header_of("dijkstra11")
-            .header_body
-            .block_body_contains_leios_cert,
-        Some(false)
-    );
+    assert!(!leios.block_body_contains_leios_cert);
 }
 
 /// `eb_references_announcement = [eb_hash : hash32, eb_size : uint .size 4]` (`defs.cddl`).
@@ -2062,8 +2143,7 @@ fn an_announced_size_reaches_the_five_byte_uint() {
         let block = block_of(name);
         let header = header_of(name);
 
-        let Some(crate::Nullable::Some(announcement)) =
-            &header.header_body.eb_references_announcement
+        let crate::Nullable::Some(announcement) = leios_of(&header).eb_references_announcement
         else {
             panic!("{name} must carry an endorser block announcement");
         };
@@ -2074,7 +2154,7 @@ fn an_announced_size_reaches_the_five_byte_uint() {
             "{name}: the announced hash"
         );
 
-        let encoded = minicbor::to_vec(announcement).unwrap();
+        let encoded = minicbor::to_vec(&announcement).unwrap();
         assert_eq!(
             encoded[35], head,
             "{name}: the CBOR head byte the size re-encodes to"

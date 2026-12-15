@@ -196,6 +196,8 @@ tag_preserving_set!(NonEmptySet, "a nonempty set", 1);
 pub use crate::babbage::OperationalCert;
 
 /// `header_version_info = [highest_supported_major_version : uint .size 4, self_reported_software_tag : uint .size 4]` (`defs.cddl`).
+///
+/// A ten field header writes the producer's `ProtVer` here: the same two numbers with the same meaning.
 #[derive(Serialize, Deserialize, Encode, Decode, Debug, PartialEq, Eq, Clone)]
 pub struct HeaderVersionInfo {
     #[n(0)]
@@ -205,104 +207,114 @@ pub struct HeaderVersionInfo {
     pub self_reported_software_tag: u32,
 }
 
+/// The fields a Leios header body has after its first ten.
+#[derive(Serialize, Deserialize, Debug, PartialEq, Eq, Clone)]
+pub struct LeiosHeaderFields {
+    pub block_body_contains_leios_cert: bool,
+
+    pub eb_references_announcement: Nullable<EbReferencesAnnouncement>,
+}
+
 /// `header_body` (`defs.cddl`) has `header_version_info` where Conway's has `protocol_version`, and appends `block_body_contains_leios_cert` and `eb_references_announcement`.
 ///
-/// Both fields are `None` for the ten field Praos header that cardano-node forges in Dijkstra without Leios, as on Dijkstranet.
-#[derive(Serialize, Deserialize, Encode, Decode, Debug, PartialEq, Eq, Clone)]
+/// Nodes without Leios forge a Dijkstra header without those two, as on Dijkstranet, so the body is one array of ten or twelve fields.
+#[derive(Serialize, Deserialize, Debug, PartialEq, Eq, Clone)]
 pub struct HeaderBody {
-    #[n(0)]
     pub block_number: u64,
 
-    #[n(1)]
     pub slot: u64,
 
-    #[n(2)]
     pub prev_hash: Option<Hash<32>>,
 
-    #[n(3)]
     pub issuer_vkey: Bytes,
 
-    #[n(4)]
     pub vrf_vkey: Bytes,
 
-    #[n(5)]
     pub vrf_result: VrfCert,
 
-    #[n(6)]
     pub block_body_size: u64,
 
-    #[n(7)]
     pub block_body_hash: Hash<32>,
 
-    #[n(8)]
     pub operational_cert: OperationalCert,
 
-    #[n(9)]
     pub header_version_info: HeaderVersionInfo,
 
     // -- NEW IN DIJKSTRA
-    /// Whether the block body carries a Leios certificate, `None` when the header has no Leios fields.
-    #[n(10)]
-    #[cbor(with = "trailing")]
-    #[serde(default, skip_serializing_if = "Option::is_none", with = "trailing")]
-    pub block_body_contains_leios_cert: Option<bool>,
-
-    /// The announced endorser block, `None` when the header has no Leios fields and `Some(Nullable::Null)` when it announces none.
-    #[n(11)]
-    #[cbor(with = "trailing")]
-    #[serde(default, skip_serializing_if = "Option::is_none", with = "trailing")]
-    pub eb_references_announcement: Option<Nullable<EbReferencesAnnouncement>>,
+    /// `None` for a ten field body.
+    pub leios: Option<LeiosHeaderFields>,
 }
 
-/// Codec of a trailing array element that may be absent.
-///
-/// `None` stands only for a missing element: a present element is always read by its own type,
-/// so a null is refused by a `bool` and kept as `Nullable::Null` by a `Nullable`.
-mod trailing {
-    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+impl<'b, C> minicbor::Decode<'b, C> for HeaderBody {
+    fn decode(d: &mut minicbor::Decoder<'b>, ctx: &mut C) -> Result<Self, minicbor::decode::Error> {
+        let len = d.array()?;
+        if let Some(found) = len.filter(|n| !matches!(n, 10 | 12)) {
+            return Err(minicbor::decode::Error::message(format!(
+                "a Dijkstra header body has ten or twelve fields, found {found}"
+            )));
+        }
 
-    use pallas_codec::minicbor::{self, Decode, Decoder, Encode, Encoder};
+        let mut body = HeaderBody {
+            block_number: d.decode_with(ctx)?,
+            slot: d.decode_with(ctx)?,
+            prev_hash: d.decode_with(ctx)?,
+            issuer_vkey: d.decode_with(ctx)?,
+            vrf_vkey: d.decode_with(ctx)?,
+            vrf_result: d.decode_with(ctx)?,
+            block_body_size: d.decode_with(ctx)?,
+            block_body_hash: d.decode_with(ctx)?,
+            operational_cert: d.decode_with(ctx)?,
+            header_version_info: d.decode_with(ctx)?,
+            leios: None,
+        };
 
-    /// Decode a present CBOR element with the codec of its own type.
-    pub fn decode<'b, Ctx, T>(
-        d: &mut Decoder<'b>,
-        ctx: &mut Ctx,
-    ) -> Result<Option<T>, minicbor::decode::Error>
-    where
-        T: Decode<'b, Ctx>,
-    {
-        T::decode(d, ctx).map(Some)
+        let has_leios = match len {
+            Some(n) => n == 12,
+            None => d.datatype()? != minicbor::data::Type::Break,
+        };
+        if has_leios {
+            body.leios = Some(LeiosHeaderFields {
+                block_body_contains_leios_cert: d.decode_with(ctx)?,
+                eb_references_announcement: d.decode_with(ctx)?,
+            });
+        }
+
+        if len.is_none() {
+            if d.datatype()? != minicbor::data::Type::Break {
+                return Err(minicbor::decode::Error::message(
+                    "a Dijkstra header body has ten or twelve fields, found more",
+                ));
+            }
+            d.skip()?;
+        }
+
+        Ok(body)
     }
+}
 
-    /// Encode the CBOR element.
-    pub fn encode<Ctx, T, W>(
-        v: &Option<T>,
-        e: &mut Encoder<W>,
-        ctx: &mut Ctx,
-    ) -> Result<(), minicbor::encode::Error<W::Error>>
-    where
-        T: Encode<Ctx>,
-        W: minicbor::encode::Write,
-    {
-        v.encode(e, ctx)
-    }
+impl<C> minicbor::Encode<C> for HeaderBody {
+    fn encode<W: minicbor::encode::Write>(
+        &self,
+        e: &mut minicbor::Encoder<W>,
+        ctx: &mut C,
+    ) -> Result<(), minicbor::encode::Error<W::Error>> {
+        e.array(if self.leios.is_some() { 12 } else { 10 })?;
+        e.encode_with(self.block_number, ctx)?;
+        e.encode_with(self.slot, ctx)?;
+        e.encode_with(self.prev_hash, ctx)?;
+        e.encode_with(&self.issuer_vkey, ctx)?;
+        e.encode_with(&self.vrf_vkey, ctx)?;
+        e.encode_with(&self.vrf_result, ctx)?;
+        e.encode_with(self.block_body_size, ctx)?;
+        e.encode_with(self.block_body_hash, ctx)?;
+        e.encode_with(&self.operational_cert, ctx)?;
+        e.encode_with(&self.header_version_info, ctx)?;
+        if let Some(leios) = &self.leios {
+            e.encode_with(leios.block_body_contains_leios_cert, ctx)?;
+            e.encode_with(&leios.eb_references_announcement, ctx)?;
+        }
 
-    /// Deserialize a present value with its own type.
-    pub fn deserialize<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
-    where
-        D: Deserializer<'de>,
-        T: Deserialize<'de>,
-    {
-        T::deserialize(deserializer).map(Some)
-    }
-
-    /// Serialize the value.
-    pub fn serialize<S, T>(v: &Option<T>, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-        T: Serialize,
-    {
-        v.serialize(serializer)
+        Ok(())
     }
 }
 
