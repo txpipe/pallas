@@ -370,9 +370,18 @@ where
     }
     d.tag()?;
     let script = match pallas_codec::utils::decode_bytes_def_or_indef(d, ctx)? {
-        std::borrow::Cow::Borrowed(cbor) => minicbor::decode_with(cbor, ctx)?,
-        std::borrow::Cow::Owned(cbor) => S::decode_joined(&cbor, ctx)?,
-    };
+        std::borrow::Cow::Borrowed(cbor) => minicbor::decode_with(cbor, ctx),
+        std::borrow::Cow::Owned(cbor) => S::decode_joined(&cbor, ctx),
+    }
+    // The wrapper is already consumed, so an unknown variant inside it must
+    // not read as an absent optional field, which would skip the next item.
+    .map_err(|e| {
+        if e.is_unknown_variant() {
+            minicbor::decode::Error::message("unknown script variant in a script reference")
+        } else {
+            e
+        }
+    })?;
     Ok(Some(CborWrap(script)))
 }
 
@@ -567,6 +576,19 @@ mod tests {
             let bytes = hex::decode(format!("a300{address}0100{field}")).unwrap();
             let read = minicbor::decode::<super::PostAlonzoTransactionOutput>(&bytes);
             assert_eq!(read.is_ok(), cfg!(feature = "unstable"), "{field}");
+        }
+    }
+
+    #[cfg(feature = "unstable")]
+    #[test]
+    fn an_unknown_script_variant_in_a_script_reference_is_an_error() {
+        let address = format!("581d61{}", "11".repeat(28));
+        let next = format!("a200{address}0100");
+        for script_ref in ["d81843820500", "d8185f43820500ff"] {
+            let first = format!("a300{address}010003{script_ref}");
+            let bytes = hex::decode(format!("9f{first}{next}ff")).unwrap();
+            let read = minicbor::decode::<Vec<super::PostAlonzoTransactionOutput>>(&bytes);
+            assert!(read.is_err(), "{script_ref}: {read:?}");
         }
     }
 
