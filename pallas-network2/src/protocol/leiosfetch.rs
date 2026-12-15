@@ -7,12 +7,21 @@
 //!
 //! Wire format and state machine follow the authoritative `leios-fetch` CDDL of
 //! cardano-blueprint (protocol id 19), which is the network spec of record while
-//! CIP-0164's network chapter stabilises.
+//! CIP-0164's network chapter stabilises. With the `unstable` feature an
+//! endorser block is written in tag 24 and read with or without it, and each
+//! bitmap window is written as an eight byte string and read as one or as an
+//! integer.
 
 use std::collections::BTreeMap;
 
+#[cfg(feature = "unstable")]
+use pallas_codec::minicbor::bytes::ByteArray;
+#[cfg(feature = "unstable")]
+use pallas_codec::minicbor::data::{IanaTag, Type};
 use pallas_codec::minicbor::{Decode, Decoder, Encode, Encoder, decode, encode};
 use pallas_codec::utils::CborWrap;
+#[cfg(feature = "unstable")]
+use pallas_codec::utils::{Bytes, TagWrap};
 
 use super::{AnyCbor, EbId, Error};
 
@@ -31,6 +40,24 @@ pub type EndorserBlockCbor = AnyCbor;
 
 /// Raw CBOR of a single transaction.
 pub type TxCbor = AnyCbor;
+
+#[cfg(feature = "unstable")]
+type Wrapped = TagWrap<Bytes, 24>;
+
+#[cfg(feature = "unstable")]
+fn wrap(payload: &AnyCbor) -> Wrapped {
+    TagWrap(Bytes::from(payload.raw_bytes().to_vec()))
+}
+
+#[cfg(feature = "unstable")]
+fn unwrap(wrapped: Wrapped) -> AnyCbor {
+    AnyCbor::from_raw_bytes(wrapped.0.into())
+}
+
+#[cfg(feature = "unstable")]
+fn next_is_wrapped(d: &mut Decoder) -> bool {
+    matches!(d.probe().tag(), Ok(tag) if tag == IanaTag::Cbor.tag())
+}
 
 /// A transaction-subset selector for leios-fetch block-txs requests.
 ///
@@ -92,6 +119,9 @@ impl Encode<()> for Bitmaps {
         e.begin_map()?;
         for (k, v) in &self.0 {
             e.u16(*k)?;
+            #[cfg(feature = "unstable")]
+            e.bytes(&v.to_be_bytes())?;
+            #[cfg(not(feature = "unstable"))]
             e.u64(*v)?;
         }
         e.end()?;
@@ -100,9 +130,33 @@ impl Encode<()> for Bitmaps {
     }
 }
 
+/// One window's bitmap, read from eight bytes most significant first or from an integer.
+#[cfg(feature = "unstable")]
+struct Window(u64);
+
+#[cfg(feature = "unstable")]
+impl<'b> Decode<'b, ()> for Window {
+    fn decode(d: &mut Decoder<'b>, ctx: &mut ()) -> Result<Self, decode::Error> {
+        if d.datatype()? == Type::Bytes {
+            let bytes: ByteArray<8> = d.decode_with(ctx)?;
+            Ok(Window(u64::from_be_bytes(*bytes)))
+        } else {
+            Ok(Window(d.u64()?))
+        }
+    }
+}
+
 impl<'b> Decode<'b, ()> for Bitmaps {
     fn decode(d: &mut Decoder<'b>, _ctx: &mut ()) -> Result<Self, decode::Error> {
-        Ok(Bitmaps(d.decode()?))
+        #[cfg(feature = "unstable")]
+        let windows = d
+            .decode::<BTreeMap<u16, Window>>()?
+            .into_iter()
+            .map(|(k, Window(v))| (k, v))
+            .collect();
+        #[cfg(not(feature = "unstable"))]
+        let windows = d.decode()?;
+        Ok(Bitmaps(windows))
     }
 }
 
@@ -214,6 +268,9 @@ impl Encode<()> for Message {
             }
             Message::Block(block) => {
                 e.array(2)?.u16(2)?;
+                #[cfg(feature = "unstable")]
+                e.encode(wrap(block))?;
+                #[cfg(not(feature = "unstable"))]
                 e.encode(block)?;
             }
             Message::BlockTxsRequest(point, bitmaps) => {
@@ -242,16 +299,31 @@ impl<'b> Decode<'b, ()> for Message {
         match label {
             0 => Ok(Message::Done),
             1 => Ok(Message::BlockRequest(d.decode()?)),
-            2 => Ok(Message::Block(d.decode()?)),
+            2 => {
+                #[cfg(feature = "unstable")]
+                let block = if next_is_wrapped(d) {
+                    unwrap(d.decode()?)
+                } else {
+                    d.decode()?
+                };
+                #[cfg(not(feature = "unstable"))]
+                let block = d.decode()?;
+                Ok(Message::Block(block))
+            }
             3 => {
                 let point = d.decode()?;
                 let bitmaps = d.decode()?;
                 Ok(Message::BlockTxsRequest(point, bitmaps))
             }
             4 => {
-                let txs: Vec<CborWrap<TxCbor>> = d.decode()?;
-                let txs = txs.into_iter().map(CborWrap::unwrap).collect();
-                Ok(Message::BlockTxs { txs })
+                #[cfg(feature = "unstable")]
+                let txs = d.decode::<Vec<Wrapped>>()?.into_iter().map(unwrap);
+                #[cfg(not(feature = "unstable"))]
+                let txs = d
+                    .decode::<Vec<CborWrap<TxCbor>>>()?
+                    .into_iter()
+                    .map(CborWrap::unwrap);
+                Ok(Message::BlockTxs { txs: txs.collect() })
             }
             _ => Err(decode::Error::message(
                 "unknown variant for leiosfetch message",
@@ -268,6 +340,8 @@ mod tests {
     use crate::protocol::cddl;
     use crate::protocol::cddl::conforms;
     use pallas_codec::minicbor;
+    #[cfg(feature = "unstable")]
+    use pallas_crypto::hash::Hasher;
     use std::collections::BTreeMap;
 
     fn point() -> EbId {
@@ -322,6 +396,81 @@ mod tests {
         )
     }
 
+    const CAPTURED_BLOCK: &[u8] =
+        include_bytes!("../../../test_data/leios-rc-2026w42/fetch-block.cbor");
+
+    fn wrapped_block() -> Vec<u8> {
+        let body = &CAPTURED_BLOCK[2..];
+        assert_eq!(body.len(), 0x09b1, "fixture precondition");
+        [&[0x82, 0x02, 0xd8, 0x18, 0x59, 0x09, 0xb1][..], body].concat()
+    }
+
+    #[cfg(feature = "unstable")]
+    #[test]
+    fn a_block_bare_or_cbor_in_cbor_holds_the_announced_endorser_block() {
+        let Point::Specific(_, announced) = captured_point() else {
+            panic!("fixture precondition");
+        };
+
+        for bytes in [CAPTURED_BLOCK.to_vec(), wrapped_block()] {
+            match minicbor::decode(&bytes).expect("the block decodes") {
+                Message::Block(eb) => {
+                    assert_eq!(Hasher::<256>::hash(eb.raw_bytes()).as_ref(), announced)
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+
+    #[cfg(feature = "unstable")]
+    #[test]
+    fn a_block_is_written_cbor_in_cbor() {
+        let eb = AnyCbor::from_raw_bytes(CAPTURED_BLOCK[2..].to_vec());
+        assert_eq!(reencode(&Message::Block(eb)), wrapped_block());
+    }
+
+    #[cfg(not(feature = "unstable"))]
+    #[test]
+    fn a_block_is_written_and_read_as_one_item() {
+        match decode_captured(CAPTURED_BLOCK) {
+            Message::Block(eb) => assert_eq!(eb.raw_bytes(), &CAPTURED_BLOCK[2..]),
+            other => panic!("{other:?}"),
+        }
+
+        let tagged = wrapped_block();
+        match decode_captured(&tagged) {
+            Message::Block(eb) => assert_eq!(eb.raw_bytes(), &tagged[2..]),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_block_in_another_tag_is_held_as_one_item() {
+        let block = [0x82, 0x02, 0xd9, 0x01, 0x02, 0x42, 0x01, 0x02];
+
+        match minicbor::decode(&block).expect("the block decodes") {
+            Message::Block(eb) => assert_eq!(eb.raw_bytes(), &block[2..]),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[cfg(feature = "unstable")]
+    #[test]
+    fn a_wrapped_payload_is_held_whole() {
+        // Each tag 24 byte string holds two CBOR items, 0x01 and 0x02.
+        let block = [0x82, 0x02, 0xd8, 0x18, 0x42, 0x01, 0x02];
+        let block_txs = [0x82, 0x04, 0x81, 0xd8, 0x18, 0x42, 0x01, 0x02];
+
+        match minicbor::decode(&block).expect("the block decodes") {
+            Message::Block(eb) => assert_eq!(eb.raw_bytes(), [0x01, 0x02]),
+            other => panic!("{other:?}"),
+        }
+        match minicbor::decode(&block_txs).expect("the transactions decode") {
+            Message::BlockTxs { txs } => assert_eq!(txs[0].raw_bytes(), [0x01, 0x02]),
+            other => panic!("{other:?}"),
+        }
+    }
+
     #[test]
     fn captured_messages_decode_by_their_numbers() {
         match decode_captured(include_bytes!(
@@ -331,15 +480,13 @@ mod tests {
             other => panic!("{other:?}"),
         }
 
-        let block = include_bytes!("../../../test_data/leios-rc-2026w42/fetch-block.cbor");
-        match decode_captured(block) {
-            Message::Block(eb) => assert_eq!(eb.raw_bytes(), &block[2..]),
-            other => panic!("{other:?}"),
-        }
-
-        match decode_captured(include_bytes!(
-            "../../../test_data/leios-rc-2026w42/fetch-block-txs-request.cbor"
-        )) {
+        let request =
+            include_bytes!("../../../test_data/leios-rc-2026w42/fetch-block-txs-request.cbor");
+        #[cfg(not(feature = "unstable"))]
+        let request = decode_captured(request);
+        #[cfg(feature = "unstable")]
+        let request = minicbor::decode(request).expect("captured message decodes");
+        match request {
             Message::BlockTxsRequest(point, bitmaps) => {
                 assert_eq!(point, captured_point());
                 assert_eq!(bitmaps, Bitmaps::all(67));
@@ -430,6 +577,42 @@ mod tests {
     }
 
     #[test]
+    fn done_ends_the_protocol_only_from_idle() {
+        assert_eq!(
+            State::Idle(None).apply(&Message::Done).unwrap(),
+            State::Done
+        );
+        assert!(matches!(
+            State::AwaitingBlock(point()).apply(&Message::Done),
+            Err(Error::InvalidInbound)
+        ));
+    }
+
+    #[test]
+    fn block_txs_answer_only_a_block_txs_request() {
+        let txs = vec![raw([4, 5, 6])];
+        assert_eq!(
+            State::AwaitingBlockTxs(point(), bitmaps())
+                .apply(&Message::BlockTxs { txs: txs.clone() })
+                .unwrap(),
+            State::Idle(Some((point(), Response::BlockTxs { txs: txs.clone() })))
+        );
+        assert!(matches!(
+            State::AwaitingBlock(point()).apply(&Message::BlockTxs { txs }),
+            Err(Error::InvalidInbound)
+        ));
+    }
+
+    #[test]
+    fn bitmaps_from_indices_put_each_offset_in_its_64_wide_window() {
+        let b = Bitmaps::from_indices([63usize, 64, 200]);
+        assert_eq!(
+            b.0,
+            BTreeMap::from([(0u16, 1u64), (1, 1u64 << 63), (3, 1u64 << 55)])
+        );
+    }
+
+    #[test]
     fn bitmaps_all_is_msb_first() {
         assert_eq!(Bitmaps::all(0).0.len(), 0);
         assert_eq!(Bitmaps::all(1).0.get(&0), Some(&(1u64 << 63)));
@@ -481,6 +664,94 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "unstable")]
+    const CDDL_EXAMPLE_WINDOWS: &[u8] = &[
+        0xbf, 0x00, 0x48, 0xe0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x19, 0x01, 0x0b, 0x48,
+        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xfc, 0x00, 0xff,
+    ];
+
+    #[cfg(feature = "unstable")]
+    #[test]
+    fn each_window_is_written_as_eight_bytes_most_significant_first() {
+        let bitmaps = Bitmaps::from_indices((0..3).chain(17088..17142));
+        assert_eq!(minicbor::to_vec(&bitmaps).unwrap(), CDDL_EXAMPLE_WINDOWS);
+    }
+
+    #[cfg(feature = "unstable")]
+    #[test]
+    fn windows_written_as_eight_bytes_are_read() {
+        let bitmaps: Bitmaps = minicbor::decode(CDDL_EXAMPLE_WINDOWS).unwrap();
+        assert_eq!(bitmaps, Bitmaps::from_indices((0..3).chain(17088..17142)));
+    }
+
+    #[cfg(feature = "unstable")]
+    const W49_BLOCK: &[u8] = include_bytes!("../../../test_data/leios-rc-2026w49/fetch-block.cbor");
+
+    #[cfg(feature = "unstable")]
+    const W49_TXS_REQUEST: &[u8] =
+        include_bytes!("../../../test_data/leios-rc-2026w49/fetch-block-txs-request.cbor");
+
+    #[cfg(feature = "unstable")]
+    const W49_TXS: &[u8] =
+        include_bytes!("../../../test_data/leios-rc-2026w49/fetch-block-txs.cbor");
+
+    #[cfg(feature = "unstable")]
+    fn w49_delivered() -> (EbId, Vec<usize>) {
+        use pallas_codec::utils::KeyValuePairs;
+        use pallas_crypto::hash::Hash;
+
+        let Message::Block(eb) = minicbor::decode(W49_BLOCK).unwrap() else {
+            panic!("fixture precondition");
+        };
+        let point = Point::Specific(765082, Hasher::<256>::hash(eb.raw_bytes()).to_vec());
+        let references: KeyValuePairs<Hash<32>, u32> = minicbor::decode(eb.raw_bytes()).unwrap();
+        let Message::BlockTxs { txs } = minicbor::decode(W49_TXS).unwrap() else {
+            panic!("fixture precondition");
+        };
+
+        let positions: Vec<usize> = txs
+            .iter()
+            .map(|tx| {
+                let id = Hasher::<256>::hash(tx.raw_bytes());
+                references
+                    .iter()
+                    .position(|(reference, _)| *reference == id)
+                    .expect("each delivered transaction is one of the block's")
+            })
+            .collect();
+        assert!(positions.len() < references.len(), "fixture precondition");
+        assert!(
+            positions.is_sorted_by(|a, b| a < b),
+            "delivered once each in the order requested"
+        );
+        (point, positions)
+    }
+
+    #[cfg(feature = "unstable")]
+    #[test]
+    fn the_request_for_the_delivered_transactions_is_the_captured_request() {
+        let (point, positions) = w49_delivered();
+        let bitmaps = Bitmaps::from_indices(positions);
+        assert!(bitmaps.0.len() > 1, "fixture precondition");
+        assert_eq!(
+            reencode(&Message::BlockTxsRequest(point, bitmaps)),
+            W49_TXS_REQUEST
+        );
+    }
+
+    #[cfg(feature = "unstable")]
+    #[test]
+    fn the_captured_request_reads_as_the_delivered_transactions() {
+        let (point, positions) = w49_delivered();
+        match minicbor::decode(W49_TXS_REQUEST).expect("the request decodes") {
+            Message::BlockTxsRequest(requested, bitmaps) => {
+                assert_eq!(requested, point);
+                assert_eq!(bitmaps, Bitmaps::from_indices(positions));
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
     #[test]
     fn a_request_naming_one_window_twice_keeps_its_last_bitmap() {
         let captured =
@@ -513,15 +784,16 @@ mod tests {
     //
     // Each `conforms!` below emits one `#[test]` that encodes a sample message
     // with our `Encode` impl and validates the bytes against the vendored
-    // cardano-blueprint leios-fetch CDDL (via the shared `cddl` helper),
-    // so a spec change (tag, arity, the bitmaps shape) fails the matching test.
+    // leios-fetch CDDL (via the shared `cddl` helper): cardano-blueprint's, or
+    // with `unstable` the w49 node's, so a spec change (tag, arity, the bitmaps
+    // shape) fails the matching test.
     // The EB body / txs are opaque raw CBOR here, so they are validated as `any`.
 
     /// Turns the vendored leios-fetch CDDL into a schema cddl-rs can parse. On top
     /// of the shared preprocessing this relaxes the opaque sub-structures (the EB
     /// body and the included Dijkstra `block_transaction`) to `any`, since the
     /// codec holds them as raw CBOR.
-    #[cfg(feature = "blueprint")]
+    #[cfg(all(feature = "blueprint", not(feature = "unstable")))]
     fn self_contained() -> String {
         let body = cddl::preprocess(include_str!(
             "../../../cardano-blueprint/src/network/node-to-node/leios-fetch/messages.cddl"
@@ -534,17 +806,43 @@ mod tests {
         format!("{body}\n{}block_transaction = any\n", cddl::BASE_PRELUDE)
     }
 
+    /// Turns the leios-fetch CDDL of the w49 node into a schema cddl-rs can parse.
+    #[cfg(all(feature = "blueprint", feature = "unstable"))]
+    fn self_contained() -> String {
+        let body = cddl::preprocess(include_str!(
+            "../../../test_data/leios-rc-2026w49/leios-fetch.cddl"
+        ))
+        .replace("dijkstra.", "");
+        // cddl-rs rejects these bitmaps against the `.size 2` key, so the
+        // window key is a plain `uint` here.
+        let key = "{ + uint .size 2 => bytes .size 8 }";
+        assert!(body.contains(key), "the vendored txs_bitmap rule");
+        let body = body.replace(key, "{ + uint => bytes .size 8 }");
+        format!(
+            "{body}\n{}eb_references = any\nblock_transaction = any\n",
+            cddl::BASE_PRELUDE
+        )
+    }
+
     conforms!(
         block_request_conforms,
         self_contained,
         "msgLeiosBlockRequest",
         Message::BlockRequest(point())
     );
+    #[cfg(not(feature = "unstable"))]
     conforms!(
         block_conforms,
         self_contained,
         "msgLeiosBlock",
         Message::Block(raw([1, 2, 3]))
+    );
+    #[cfg(feature = "unstable")]
+    conforms!(
+        block_conforms,
+        self_contained,
+        "msgLeiosBlock",
+        Message::Block(AnyCbor::from_raw_bytes(CAPTURED_BLOCK[2..].to_vec()))
     );
     conforms!(
         block_txs_request_conforms,
