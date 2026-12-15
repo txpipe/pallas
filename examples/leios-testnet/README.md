@@ -97,8 +97,9 @@ INFO votes received              pid=... count=7
 What to look for:
 
 - **`peer initialized ... leios=true`** — the handshake negotiated a
-  Leios-capable version. If you see `leios=false` (plus a warning), the peer
-  spoke a pre-Leios version and **no EBs will be diffused**.
+  Leios-capable version. If you see `leios=false` (plus a warning), the
+  negotiated version is pre-v16 and **no EBs will be diffused**: check that you
+  built with `--features pallas-network2/unstable`.
 - **`intersection found` / `header received`** — ordinary Praos chain-sync,
   running underneath the overlay.
 - **`EB offered` → `EB body fetched` → `txs offered` → `EB transactions
