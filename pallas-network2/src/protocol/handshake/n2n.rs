@@ -16,14 +16,11 @@ const PROTOCOL_V15: u64 = 15;
 const PROTOCOL_V16: u64 = 16;
 
 const PEER_SHARING_DISABLED: u8 = 0;
-#[cfg(feature = "unstable")]
-const PERAS_UNSUPPORTED: bool = false;
 
 /// Minimum N2N protocol version that carries the Leios overlay. The Haskell node
 /// runs the leios-notify / leios-fetch mini-protocols only on connections that
 /// negotiated version 16 or higher; version 15 is mainline's SRV support and has
 /// no Leios mini-protocols, so opening them on a v15 connection gets it reset.
-/// From version 16 the version data carries a Peras support flag.
 pub const LEIOS_MIN_VERSION: u64 = PROTOCOL_V16;
 
 impl VersionTable {
@@ -146,8 +143,7 @@ impl VersionTable {
                     true,
                     Some(PEER_SHARING_DISABLED),
                     Some(query),
-                )
-                .with_peras_support(PERAS_UNSUPPORTED),
+                ),
             ),
         ]
         .into_iter()
@@ -217,8 +213,7 @@ impl VersionTable {
                     true,
                     Some(PEER_SHARING_DISABLED),
                     Some(query),
-                )
-                .with_peras_support(PERAS_UNSUPPORTED),
+                ),
             ),
         ]
         .into_iter()
@@ -252,8 +247,7 @@ impl VersionTable {
                     true,
                     Some(PEER_SHARING_DISABLED),
                     Some(query),
-                )
-                .with_peras_support(PERAS_UNSUPPORTED),
+                ),
             ),
         ]
         .into_iter()
@@ -274,17 +268,10 @@ pub struct VersionData {
     pub peer_sharing: Option<u8>,
     /// Whether this is a query-only connection (available from protocol v11+).
     pub query: Option<bool>,
-    /// Whether the node runs the Peras mini-protocols (required from protocol
-    /// v16, rejected by the Haskell node below it).
-    #[cfg(feature = "unstable")]
-    pub peras_support: Option<bool>,
 }
 
 impl VersionData {
     /// Creates new version data with the given parameters.
-    ///
-    /// Peras support is left unset (`None`), which is the shape of every version
-    /// below v16. Use `VersionData::with_peras_support` to set it for v16+.
     pub fn new(
         network_magic: u64,
         initiator_only_diffusion_mode: bool,
@@ -296,17 +283,7 @@ impl VersionData {
             initiator_only_diffusion_mode,
             peer_sharing,
             query,
-            #[cfg(feature = "unstable")]
-            peras_support: None,
         }
-    }
-
-    /// Sets the Peras support flag, required from protocol v16 (encoded only
-    /// when `peer_sharing` and `query` are also set).
-    #[cfg(feature = "unstable")]
-    pub fn with_peras_support(mut self, peras_support: bool) -> Self {
-        self.peras_support = Some(peras_support);
-        self
     }
 }
 
@@ -316,22 +293,8 @@ impl Encode<()> for VersionData {
         e: &mut Encoder<W>,
         _ctx: &mut (),
     ) -> Result<(), encode::Error<W::Error>> {
-        #[cfg(feature = "unstable")]
-        let peras_support = self.peras_support;
-        #[cfg(not(feature = "unstable"))]
-        let peras_support: Option<bool> = None;
-
-        match (self.peer_sharing, self.query, peras_support) {
-            #[cfg(feature = "unstable")]
-            (Some(peer_sharing), Some(query), Some(peras_support)) => {
-                e.array(5)?
-                    .u64(self.network_magic)?
-                    .bool(self.initiator_only_diffusion_mode)?
-                    .u8(peer_sharing)?
-                    .bool(query)?
-                    .bool(peras_support)?;
-            }
-            (Some(peer_sharing), Some(query), None) => {
+        match (self.peer_sharing, self.query) {
+            (Some(peer_sharing), Some(query)) => {
                 e.array(4)?
                     .u64(self.network_magic)?
                     .bool(self.initiator_only_diffusion_mode)?
@@ -356,19 +319,10 @@ impl<'b> Decode<'b, ()> for VersionData {
         let initiator_only_diffusion_mode = d.bool()?;
         let peer_sharing = match len {
             Some(4) => Some(d.u8()?),
-            #[cfg(feature = "unstable")]
-            Some(5) => Some(d.u8()?),
             _ => None,
         };
         let query = match len {
             Some(4) => Some(d.bool()?),
-            #[cfg(feature = "unstable")]
-            Some(5) => Some(d.bool()?),
-            _ => None,
-        };
-        #[cfg(feature = "unstable")]
-        let peras_support = match len {
-            Some(5) => Some(d.bool()?),
             _ => None,
         };
 
@@ -377,8 +331,130 @@ impl<'b> Decode<'b, ()> for VersionData {
             initiator_only_diffusion_mode,
             peer_sharing,
             query,
-            #[cfg(feature = "unstable")]
-            peras_support,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pallas_codec::minicbor;
+
+    const PREPROD_MAGIC: u64 = 1;
+
+    /// CBOR of a v7..v10 entry for `PREPROD_MAGIC`, written by hand:
+    /// `[magic, initiator_only]`.
+    const TWO_FIELDS: [u8; 3] = [0x82, 0x01, 0xf5];
+
+    /// CBOR of a v11+ entry for `PREPROD_MAGIC` as the tables build it, written
+    /// by hand: `[magic, initiator_only = true, peer_sharing = 0, query = false]`.
+    const FOUR_FIELDS: [u8; 5] = [0x84, 0x01, 0xf5, 0x00, 0xf4];
+
+    /// A table's CBOR, written by hand: a map from each version to its entry.
+    fn table_bytes(entries: &[(u8, &[u8])]) -> Vec<u8> {
+        let mut bytes = vec![0xa0 + entries.len() as u8];
+        for (version, entry) in entries {
+            bytes.push(*version);
+            bytes.extend_from_slice(entry);
+        }
+        bytes
+    }
+
+    fn every_table(magic: u64) -> Vec<(&'static str, VersionTable)> {
+        vec![
+            ("v7_to_v10", VersionTable::v7_to_v10(magic)),
+            ("v7_and_above", VersionTable::v7_and_above(magic)),
+            (
+                "v7_and_above_with_query",
+                VersionTable::v7_and_above_with_query(magic, true),
+            ),
+            ("v11_and_above", VersionTable::v11_and_above(magic)),
+            (
+                "v11_and_above_with_query",
+                VersionTable::v11_and_above_with_query(magic, true),
+            ),
+            ("v15_and_above", VersionTable::v15_and_above(magic)),
+            (
+                "v15_and_above_with_query",
+                VersionTable::v15_and_above_with_query(magic, true),
+            ),
+        ]
+    }
+
+    #[test]
+    fn four_field_entry_with_distinct_flags_roundtrips() {
+        // initiator_only = true, peer_sharing = 1, query = false: `query`
+        // differs from both neighbours, so swapping it with either one fails.
+        let bytes = [0x84, 0x01, 0xf5, 0x01, 0xf4];
+
+        let data: VersionData = minicbor::decode(&bytes).unwrap();
+        assert_eq!(
+            data,
+            VersionData::new(PREPROD_MAGIC, true, Some(1), Some(false))
+        );
+        assert_eq!(minicbor::to_vec(&data).unwrap(), bytes);
+    }
+
+    #[test]
+    fn v7_and_above_bytes() {
+        let mut entries: Vec<(u8, &[u8])> = vec![
+            (0x07, &TWO_FIELDS),
+            (0x08, &TWO_FIELDS),
+            (0x09, &TWO_FIELDS),
+            (0x0a, &TWO_FIELDS),
+            (0x0b, &FOUR_FIELDS),
+            (0x0c, &FOUR_FIELDS),
+            (0x0d, &FOUR_FIELDS),
+            (0x0e, &FOUR_FIELDS),
+            (0x0f, &FOUR_FIELDS),
+        ];
+        if cfg!(feature = "unstable") {
+            entries.push((0x10, &FOUR_FIELDS));
+        }
+        let expected = table_bytes(&entries);
+
+        let table = VersionTable::v7_and_above(PREPROD_MAGIC);
+        assert_eq!(minicbor::to_vec(&table).unwrap(), expected);
+        assert_eq!(minicbor::decode::<VersionTable>(&expected).unwrap(), table);
+    }
+
+    #[cfg(not(feature = "unstable"))]
+    #[test]
+    fn no_default_table_proposes_v16() {
+        for (name, table) in every_table(PREPROD_MAGIC) {
+            assert!(!table.values.contains_key(&PROTOCOL_V16), "{name}");
+        }
+    }
+
+    #[cfg(feature = "unstable")]
+    #[test]
+    fn v16_entry_has_four_fields() {
+        let bytes = table_bytes(&[(0x10, &FOUR_FIELDS)]);
+
+        let table: VersionTable = minicbor::decode(&bytes).unwrap();
+        assert_eq!(
+            table.values[&PROTOCOL_V16],
+            VersionData::new(
+                PREPROD_MAGIC,
+                true,
+                Some(PEER_SHARING_DISABLED),
+                Some(false)
+            )
+        );
+        assert_eq!(minicbor::to_vec(&table).unwrap(), bytes);
+    }
+
+    #[cfg(feature = "unstable")]
+    #[test]
+    fn every_v16_entry_encodes_as_four_items() {
+        for (name, table) in every_table(PREPROD_MAGIC) {
+            if name == "v7_to_v10" {
+                continue;
+            }
+            let v16 = &table.values[&PROTOCOL_V16];
+            let bytes = minicbor::to_vec(v16).unwrap();
+            assert_eq!(bytes[0], 0x84, "{name}");
+            assert_eq!(v16, &table.values[&PROTOCOL_V15], "{name}");
+        }
     }
 }

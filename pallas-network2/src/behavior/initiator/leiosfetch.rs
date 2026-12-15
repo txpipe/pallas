@@ -258,8 +258,6 @@ mod tests {
 
         let version_data =
             handshake::n2n::VersionData::new(MAINNET_MAGIC, false, Some(1), Some(false));
-        #[cfg(feature = "unstable")]
-        let version_data = version_data.with_peras_support(false);
 
         let mut state = InitiatorState::new();
         state.connection = ConnectionState::Initialized;

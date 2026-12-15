@@ -82,10 +82,11 @@
 //!   harness for exercising behaviors without real network IO.
 //! - `unstable`: exposes APIs that may change between minor releases. It adds
 //!   `InitiatorEvent::PeerDisconnected` and `DisconnectReason`, and makes
-//!   `InitiatorEvent` non-exhaustive. It also proposes node-to-node version 16
-//!   (needed for the Leios mini-protocols) and reads its five-field version
-//!   data, with the Peras support flag. Version 16 is past the node's latest
-//!   released version, so its shape is outside this crate's semver promise.
+//!   `InitiatorEvent` non-exhaustive. It also adds node-to-node version 16
+//!   (needed for the Leios mini-protocols) to the `v7_and_above`,
+//!   `v11_and_above` and `v15_and_above` version tables; the default handshake
+//!   behavior still proposes v13 only. Upstream may still change version 16, so
+//!   it is outside this crate's semver promise.
 //!
 //! # Usage as part of `pallas`
 //!
