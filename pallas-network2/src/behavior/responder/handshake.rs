@@ -33,8 +33,6 @@ impl Default for HandshakeResponder {
                         initiator_only_diffusion_mode: false,
                         peer_sharing: Some(1),
                         query: Some(false),
-                        #[cfg(feature = "unstable")]
-                        peras_support: None,
                     },
                 )]
                 .into_iter()
@@ -229,17 +227,12 @@ mod tests {
         assert_eq!(state.connection, ConnectionState::Initialized);
     }
 
-    #[cfg(feature = "unstable")]
     #[test]
-    fn accepts_v16_with_peras_support() {
-        // We support v15, v16. Peer proposes the same; v16 data has five fields.
+    fn accepts_v16_with_four_field_version_data() {
+        // We support v15, v16. Peer proposes the same; v16 data has the v14 shape.
         let versions: HashMap<u64, handshake_proto::n2n::VersionData> = [
             (15, make_version_data(MAINNET_MAGIC)),
-            (
-                16,
-                handshake_proto::n2n::VersionData::new(MAINNET_MAGIC, false, Some(1), Some(false))
-                    .with_peras_support(false),
-            ),
+            (16, make_version_data(MAINNET_MAGIC)),
         ]
         .into_iter()
         .collect();
@@ -262,14 +255,17 @@ mod tests {
             BehaviorOutput::InterfaceCommand(InterfaceCommand::Send(
                 _,
                 AnyMessage::Handshake(handshake_proto::Message::Accept(v, data)),
-            )) => Some((*v, data.peras_support)),
+            )) => Some((*v, data.clone())),
             _ => None,
         });
 
+        let (version, data) = accepted.expect("should accept");
+        assert_eq!(version, 16);
+        // [magic, initiator_only, peer_sharing, query]
+        let bytes = pallas_codec::minicbor::to_vec(&data).unwrap();
         assert_eq!(
-            accepted,
-            Some((16, Some(false))),
-            "should accept v16 and reply with its peras support flag"
+            bytes,
+            [0x84, 0x1a, 0x2d, 0x96, 0x4a, 0x09, 0xf4, 0x01, 0xf4]
         );
         assert_eq!(state.connection, ConnectionState::Initialized);
     }

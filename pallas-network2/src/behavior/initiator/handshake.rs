@@ -50,8 +50,6 @@ impl Default for HandshakeBehavior {
                         peer_sharing: Some(1),
                         //peer_sharing: Some(0),
                         query: Some(false),
-                        #[cfg(feature = "unstable")]
-                        peras_support: None,
                     },
                 )]
                 .into_iter()
