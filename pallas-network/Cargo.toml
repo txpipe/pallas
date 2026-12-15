@@ -37,5 +37,5 @@ tokio = { version = "1", features = ["full", "test-util"] }
 
 [features]
 blueprint = []
-# Dijkstra era (tx rejection reasons); APIs may change between minor releases.
+# Dijkstra era (tx rejection reasons and query replies). Its APIs may change between minor releases.
 unstable = []

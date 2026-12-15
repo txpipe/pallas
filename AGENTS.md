@@ -183,7 +183,9 @@ Where to start for common jobs:
 - `pallas-utxorpc/unstable` maps Dijkstra through the accessors that can hold its types.
 - `pallas-network/unstable` decodes Dijkstra tx rejections: `ShelleyBasedEra::Dijkstra`,
   `TxValidationError::DijkstraTxValidationError` and the `localtxsubmission::dijkstra` module.
-  Without it, a Dijkstra rejection fails to decode.
+  Without it, a Dijkstra rejection fails to decode. It also adds the `queries_v16::dijkstra`
+  module, whose `ProtocolParam` holds all 54 entries of the protocol parameters reply and whose
+  `get_current_pparams` reads it.
 - `pallas-hardano/unstable` renders those rejections in the submit-api JSON.
 - `pallas-network2/unstable` adds `InitiatorEvent::PeerDisconnected` and `DisconnectReason`, and
   makes `InitiatorEvent` non-exhaustive, so a match over it needs a wildcard arm.
