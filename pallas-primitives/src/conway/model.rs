@@ -167,19 +167,14 @@ pub enum Language {
 #[deprecated(since = "0.31.0", note = "use `CostModels` instead")]
 pub type CostMdls = CostModels;
 
-#[derive(Serialize, Deserialize, Encode, Debug, PartialEq, Eq, Clone)]
-#[cbor(map)]
+#[derive(Serialize, Deserialize, Debug, PartialEq, Eq, Clone)]
 pub struct CostModels {
-    #[n(0)]
     pub plutus_v1: Option<CostModel>,
 
-    #[n(1)]
     pub plutus_v2: Option<CostModel>,
 
-    #[n(2)]
     pub plutus_v3: Option<CostModel>,
 
-    #[cbor(skip)]
     pub unknown: BTreeMap<u64, CostModel>,
 }
 
@@ -207,6 +202,39 @@ impl<'b, C> minicbor::Decode<'b, C> for CostModels {
             plutus_v3,
             unknown: unknown.into_iter().collect(),
         })
+    }
+}
+
+impl<Ctx> minicbor::Encode<Ctx> for CostModels {
+    fn encode<__W777>(
+        &self,
+        e: &mut minicbor::Encoder<__W777>,
+        ctx: &mut Ctx,
+    ) -> Result<(), minicbor::encode::Error<__W777::Error>>
+    where
+        __W777: minicbor::encode::Write,
+    {
+        let named = [
+            (0u64, &self.plutus_v1),
+            (1, &self.plutus_v2),
+            (2, &self.plutus_v3),
+        ];
+
+        let present =
+            named.iter().filter(|(_, model)| model.is_some()).count() + self.unknown.len();
+        e.map(present as u64)?;
+
+        for (key, model) in named {
+            if let Some(model) = model {
+                e.u64(key)?.encode_with(model, ctx)?;
+            }
+        }
+
+        for (key, model) in &self.unknown {
+            e.u64(*key)?.encode_with(model, ctx)?;
+        }
+
+        Ok(())
     }
 }
 
@@ -704,6 +732,14 @@ pub enum ScriptRef<'b> {
     PlutusV3Script(#[n(0)] PlutusScript<3>),
 }
 
+#[cfg(feature = "unstable")]
+crate::babbage::decode_joined_script_ref!(
+    ScriptRef,
+    PlutusV1Script,
+    PlutusV2Script,
+    PlutusV3Script
+);
+
 // TODO: Remove in favour of multierascriptref
 impl<'b> From<babbage::ScriptRef<'b>> for ScriptRef<'b> {
     fn from(value: babbage::ScriptRef<'b>) -> Self {
@@ -1103,6 +1139,100 @@ mod tests {
             hex::encode(minicbor::to_vec(&body).unwrap()),
             hex::encode(&bytes)
         );
+    }
+
+    #[test]
+    fn cost_models_of_the_three_named_languages_round_trip() {
+        // a map of three, keys 0, 1 and 2
+        let wire = hex::decode("a30082010201810302822004").expect("hex");
+
+        let models: super::CostModels = minicbor::decode(&wire).expect("decode");
+        assert!(models.unknown.is_empty());
+
+        assert_eq!(
+            hex::encode(minicbor::to_vec(&models).expect("encode")),
+            hex::encode(&wire)
+        );
+    }
+
+    #[test]
+    fn cost_models_beyond_the_named_languages_round_trip() {
+        // a map of five, keys 0, 1, 2, 3 and 9
+        let wire = hex::decode("a5008201020181030282200403810509820607").expect("hex");
+
+        let models: super::CostModels = minicbor::decode(&wire).expect("decode");
+        let carried: Vec<u64> = models.unknown.keys().copied().collect();
+        assert_eq!(carried, vec![3, 9]);
+
+        assert_eq!(
+            hex::encode(minicbor::to_vec(&models).expect("encode")),
+            hex::encode(&wire)
+        );
+    }
+
+    #[test_case::test_case("a0" ; "no language")]
+    #[test_case::test_case("a1008101" ; "plutus v1 only")]
+    #[test_case::test_case("a1028101" ; "plutus v3 only")]
+    #[test_case::test_case("a2018101028102" ; "plutus v2 and v3")]
+    #[test_case::test_case("a1038105" ; "one later language only")]
+    #[test_case::test_case("a1009818000000000000000000000000000000000000000000000000" ; "plutus v1 with 24 values")]
+    #[test_case::test_case("a1039818000000000000000000000000000000000000000000000000" ; "one later language with 24 values")]
+    fn cost_models_missing_a_named_language_round_trip(wire: &str) {
+        let models: super::CostModels = minicbor::decode(&hex::decode(wire).unwrap()).unwrap();
+
+        assert_eq!(hex::encode(minicbor::to_vec(&models).unwrap()), wire);
+    }
+
+    /// The cost models entry of a node's `GetCurrentPParams` reply on the
+    /// rc-2026w49 Leios testnet, which is its sixteenth field.
+    fn node_cost_models() -> &'static [u8] {
+        const REPLY: &[u8] = include_bytes!(
+            "../../../test_data/leios-rc-2026w49-local-state-query/get-current-pparams.cbor"
+        );
+
+        let mut d = minicbor::Decoder::new(REPLY);
+        d.array().expect("the pparams are an array");
+        for _ in 0..15 {
+            d.skip().expect("a field before the cost models");
+        }
+        let start = d.position();
+        d.skip().expect("the cost models");
+        &REPLY[start..d.position()]
+    }
+
+    #[test]
+    fn the_node_cost_models_read_back_as_cardano_cli_reports_them() {
+        let printed: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../test_data/leios-rc-2026w49-local-state-query/protocol-parameters.json"
+        ))
+        .expect("JSON");
+        let cardano_cli: std::collections::BTreeMap<String, Vec<i64>> =
+            serde_json::from_value(printed["costModels"].clone()).expect("cost models by language");
+
+        let models: super::CostModels = minicbor::decode(node_cost_models()).expect("decode");
+        let written = minicbor::to_vec(&models).expect("encode");
+        let read_back: super::CostModels =
+            minicbor::decode(&written).expect("decode the written bytes");
+
+        let mut by_name = std::collections::BTreeMap::new();
+        for (name, model) in [
+            ("PlutusV1", read_back.plutus_v1),
+            ("PlutusV2", read_back.plutus_v2),
+            ("PlutusV3", read_back.plutus_v3),
+        ] {
+            if let Some(model) = model {
+                by_name.insert(name.to_string(), model);
+            }
+        }
+        for (key, model) in read_back.unknown {
+            let name = match key {
+                3 => "PlutusV4".to_string(),
+                key => format!("language {key}"),
+            };
+            by_name.insert(name, model);
+        }
+
+        assert_eq!(by_name, cardano_cli);
     }
 
     // #[test]
