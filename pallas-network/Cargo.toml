@@ -31,6 +31,7 @@ tokio = { version = "1", features = [
 tracing.workspace = true
 
 [dev-dependencies]
+serde_json.workspace = true
 tracing-subscriber = "0.3.16"
 tokio = { version = "1", features = ["full", "test-util"] }
 
