@@ -81,7 +81,7 @@ jobs:
       - name: Test unstable feature
         run: cargo test -p pallas-primitives -p pallas-traverse -p pallas-utxorpc -p pallas-network -p pallas-hardano -p pallas-network2 --features unstable
       - name: Test unstable blueprint feature
-        run: cargo test -p pallas-primitives --features unstable,blueprint
+        run: cargo test -p pallas-primitives -p pallas-network2 --features unstable,blueprint
       - name: Test secp256k1 feature
         run: cargo test -p pallas-crypto --features secp256k1
       - name: Test bls12-381 feature
