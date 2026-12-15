@@ -1,5 +1,12 @@
 # Dijkstra block fixtures
 
+The three node blocks this branch adds, `dijkstra-rc-2026w42-7.block`,
+`dijkstra-rc-2026w42-11.block` and `dijkstra-rc-2026w45-23123.block`, decode
+without its decoder changes too: they pin that real blocks still read, not the
+new shapes. No node-produced block that needs those changes is known yet, so
+the vectors in `dijkstra-generated.md` are the only evidence for the shapes
+they cover.
+
 Real blocks from the Musashi testnet, as lowercase hex of the block exactly as
 the node stored it, wrapper and all, no trailing newline.
 
