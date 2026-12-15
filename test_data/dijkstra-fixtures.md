@@ -145,6 +145,46 @@ element `block_transaction` form, written as lowercase hex with no trailing
 newline. Blake2b-256 over the body alone gives the transaction hash in the
 table, and `pallas-traverse` asserts that.
 
+## A transaction with several sub transactions
+
+`dijkstra-sub-batch.tx` is transaction index 844 of the block at slot 368793,
+header hash `4fec09635464d2bad932d7b07b7a1be7b766a8840030e313a87ba18c0259f130`,
+as the utxorpc `FetchBlock` of a Dolos following that chain served it, with the
+endorser block transactions written into the body. The file is the three
+element mempool form, 1152 bytes, without the validity flag that Dolos wrote,
+as lowercase hex with no trailing newline. Blake2b-256 over each body gives the
+hashes below, and `pallas-traverse` asserts them.
+
+| body | hash |
+| --- | --- |
+| transaction | `984e5de3a64b4ccfa6fc720efdc1a2c496ef0a8b593cf3bf23df4a395755a82c` |
+| sub transaction 0 | `daa4f9bc268e895400c2f4edcef8e137efcf283062ff538412077613865758de` |
+| sub transaction 1 | `94016a2d8436ce4c43fea0f58ddf225343ce56b0f06531ef2d0b8b06d7585477` |
+| sub transaction 2 | `1701ab1f1abac7f789cb8f9bda8d7d554393edbc597c3811a9129894d89f1643` |
+| sub transaction 3 | `d51fcf49a2cd80e49aa71db047b8d6d80a252bfc2bc196d941ec4eedfeaeecbd` |
+| sub transaction 4 | `cb5757e09fe4e9fb349556c68db30abc24056a95b4ac4ac972b2c950822897b0` |
+
+The bodies and hashes were read from the bytes with a standalone CBOR walker
+and Python's `hashlib` rather than with pallas.
+
+## A sub transaction output whose datum is in the top witnesses
+
+`dijkstra-sub-output-top-datum.tx` is a transaction the Haskell ledger at
+cardano-ledger `9df9f98cce86c5f2195142b2c02dd9b39dd9dc7c` accepted at slot
+5179681 in its Dijkstra test harness, which then serialised it, written as
+lowercase hex with no trailing newline. Its one sub transaction pays an output
+locked by a datum hash, and the datum is in the top level witness set only.
+The ledger accepts that because, when the batch runs no PlutusV3 or older
+script, the datums a transaction may supply include the output datum hashes
+of its sub transactions.
+
+| transaction | bytes | body keys | witness keys | what it carries |
+| --- | --- | --- | --- | --- |
+| `73d919b0eaa7e106454451d8cafe6c494cf835f717004d7170d112d71aa43e17` | 496 | 0, 1, 2, 11, 23 | 0, 4 | the datum `182b` (the integer 43) at witness key 4, and sub transaction `1d249f2fe86ccf907db1ef5d1ff1b1b125e16d5a3ccd36a12a0c4406cd6fd255`, with witness key 0 only, whose output 0 carries datum hash `45262f40ee42b0f71855608c466ff80dec3728859a2de93ef71e56d9105510a6` |
+
+The keys and hashes were read with Python's `cbor2` and `hashlib` rather than
+with pallas.
+
 ## Transactions with indefinite length byte strings
 
 Two transactions that write byte strings in the indefinite length form, from
@@ -259,6 +299,24 @@ signature and the header hash.
 | producer | the reference writer image tagged `0328738c8e32-7e72138b4b49-4c90ae79ad05`, the hash of its sources, the ledger commit and the hash of its toolchain |
 | image digest | `sha256:b63102fd278115783ec42a2c987375c8d1e6b6bdb929191d2ba8ec8bc134a018` |
 
+## A parameter change proposal
+
+`dijkstra-param-change.tx` is transaction 0 of block 22625 at slot 488445,
+header hash `89602eddedd1d817053e4f850c58bf663ffecf5a75d1e8d9911fd3999ee4a8a5`,
+of a network whose nodes run the ouroboros-leios `rc-2026w42` release, with
+network magic 164 and system start 2026-10-18. The block was fetched over
+utxorpc `FetchBlock`, and blake2b-256 of its header gives the hash above. The
+file is the transaction's 3072 bytes exactly as the block holds them, in the
+four element `block_transaction` form, written as lowercase hex with no
+trailing newline.
+
+| transaction | body keys | witness keys | what it carries |
+| --- | --- | --- | --- |
+| `a1f781c4c4bb5c380fd0331cfc3ca3b4a3740491e274dcf8e58b0fe459a0d479` | 0, 1, 2, 11, 13, 16, 17, 20 | 0, 5, 7 | one proposal at body key 20, a parameter change setting keys 45 and 46 to 308000 and 2000000 under guardrail script `e3172285605e502bde008a7efe2b2eec516958b7bae911947a5c9373`, with a deposit of 100000000000 |
+
+The keys, values and hashes were read with Python's `cbor2` and `hashlib`
+rather than with pallas.
+
 ## rc-2026w42 blocks
 
 Two blocks from a private devnet, as lowercase hex of the block exactly as the
@@ -280,3 +338,21 @@ decoder and read the hash above, the header version info as highest supported
 major version 12 and software tag 0, block 7's one input as
 `9786e790..f24f#0` and its first output as 100000000 lovelace to
 `601597b3..85c5`, and block 11's certificate signers as `e0`.
+
+## A guarding redeemer
+
+`dijkstra-guarding-redeemer.tx` is a transaction whose witness set was
+generated from the Dijkstra CDDL of cardano-ledger
+`9df9f98cce86c5f2195142b2c02dd9b39dd9dc7c`, under a body with no inputs, no
+outputs and a zero fee and with null auxiliary data, written as lowercase hex
+with no trailing newline. The ledger at that commit decodes the transaction
+and reads two redeemers from witness key 5.
+
+| tag | purpose | index | memory | steps |
+| --- | --- | --- | --- | --- |
+| 3 | withdrawing | 2498742861 | 7394972775039390592 | 4455026327047478000 |
+| 6 | guarding | 3723616606 | 7982482519345238718 | 8267307830042052150 |
+
+The purposes, indexes and units are the ledger's own print of the decoded
+witness set, and the tags were read from the bytes with a standalone CBOR
+walker rather than with pallas.
