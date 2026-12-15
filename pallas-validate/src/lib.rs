@@ -38,7 +38,12 @@
 //! # Feature flags
 //!
 //! - `phase2` — pulls in Plutus script execution and exposes the `phase2`
-//!   module.
+//!   module. `phase2::evaluate_tx` returns `phase2::error::Error::WrongEra()`
+//!   for eras after Conway.
+//! - `unstable`: exposes APIs that may change between minor releases. It adds
+//!   the Dijkstra protocol parameters to `MultiEraProtocolParameters`. A
+//!   Dijkstra transaction under them fails `phase1::validate_tx` with
+//!   `ValidationError::UnsupportedEra`.
 //!
 //! # Further reading
 //!
