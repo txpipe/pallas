@@ -45,10 +45,10 @@ with the block's CRC32 and the header's offset and size.
 | dijkstra15.block | 00344/11 | 371916 | 17406 | `0db84efa0259153a240cecacd0f9e52f942d40f96b132ebd0d5b3526e19b3a7b` | 964 | 8 | 0 | an announced endorser block size of 71103, which needs the five byte uint |
 
 These hashes are the ones this chain's node gives, over the whole header CBOR.
-`MultiEraHeader::hash()` hashes a Dijkstra header over the bytes of the body
-followed by the bytes of the signature, as the node of the Musashi headers
-below does, so for `dijkstra1.block` to `dijkstra15.block` it gives other
-values.
+`MultiEraHeader::hash()` hashes a Dijkstra header with the Leios fields over
+the bytes of the body followed by the bytes of the signature, as the node of
+the Musashi headers below does, so for `dijkstra1.block` to `dijkstra15.block`
+it gives other values.
 
 The `tag` column is the block wrapper tag. A Dijkstra header arriving on its
 own over chainsync carries envelope tag 7 rather than the wrapper tag 8, and

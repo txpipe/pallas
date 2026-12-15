@@ -389,6 +389,10 @@ mod tests {
         assert_eq!(block.era(), Era::Dijkstra);
         assert_eq!(block.number(), 153913);
         assert_eq!(block.slot(), 3178776);
+        assert_eq!(
+            block.hash().to_string(),
+            "3765872ae453542afb13ae96c731c6838edfbe8ae75fe313c762abaefc8ce211"
+        );
         assert_eq!(block.header().block_body_contains_leios_cert(), None);
         let txs = block.txs();
         assert_eq!(txs.len(), 1);

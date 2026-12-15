@@ -121,10 +121,15 @@ impl OriginalHash<32> for KeepRaw<'_, babbage::Header> {
     }
 }
 
-/// A Dijkstra header hashes the bytes of its body followed by the bytes of its signature.
+/// A Dijkstra header with the Leios fields hashes the bytes of its body followed by the bytes of
+/// its signature. One without them hashes its whole CBOR, as in the eras before.
 #[cfg(feature = "unstable")]
 impl ComputeHash<32> for dijkstra::Header<'_> {
     fn compute_hash(&self) -> Hash<32> {
+        if self.header_body.leios.is_none() {
+            return Hasher::<256>::hash_cbor(self);
+        }
+
         let mut hasher = Hasher::<256>::new();
         let () =
             pallas_codec::minicbor::encode(&self.header_body, &mut hasher).expect("Infallible");
@@ -136,6 +141,10 @@ impl ComputeHash<32> for dijkstra::Header<'_> {
 #[cfg(feature = "unstable")]
 impl OriginalHash<32> for KeepRaw<'_, dijkstra::Header<'_>> {
     fn original_hash(&self) -> Hash<32> {
+        if self.header_body.leios.is_none() {
+            return Hasher::<256>::hash(self.raw_cbor());
+        }
+
         self.compute_hash()
     }
 }
@@ -598,6 +607,41 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "unstable")]
+    #[test]
+    fn a_ten_field_dijkstra_header_hashes_its_whole_cbor() {
+        use pallas_codec::utils::KeepRaw;
+        use pallas_crypto::hash::Hasher;
+        use pallas_primitives::dijkstra;
+
+        let block = hex::decode(include_str!("../../test_data/dijkstra16.block")).unwrap();
+        let block = crate::MultiEraBlock::decode(&block).unwrap();
+        let wire = block.header().cbor().to_vec();
+        let header: KeepRaw<dijkstra::Header> = minicbor::decode(&wire).unwrap();
+        let expected = "3765872ae453542afb13ae96c731c6838edfbe8ae75fe313c762abaefc8ce211";
+        assert_eq!(header.original_hash().to_string(), expected);
+        assert_eq!(header.compute_hash().to_string(), expected);
+
+        // The same header in an indefinite array.
+        assert_eq!(wire[0], 0x82);
+        let mut indefinite = vec![0x9f];
+        indefinite.extend_from_slice(&wire[1..]);
+        indefinite.push(0xff);
+        let header: KeepRaw<dijkstra::Header> = minicbor::decode(&indefinite).unwrap();
+        assert_eq!(header.original_hash(), Hasher::<256>::hash(&indefinite));
+
+        let mut body = header.header_body.clone().unwrap();
+        body.slot += 1;
+        let built = dijkstra::Header {
+            header_body: KeepRaw::from(body),
+            body_signature: header.body_signature.clone(),
+        };
+        assert_eq!(
+            built.compute_hash(),
+            Hasher::<256>::hash(&minicbor::to_vec(&built).unwrap())
+        );
+    }
+
     /// The header's body size and hash are the producer's, not this crate's encoder.
     #[cfg(feature = "unstable")]
     #[test]
@@ -618,9 +662,10 @@ mod tests {
             include_str!("../../test_data/dijkstra13.block"),
             include_str!("../../test_data/dijkstra14.block"),
             include_str!("../../test_data/dijkstra15.block"),
+            include_str!("../../test_data/dijkstra16.block"),
         ];
 
-        assert_eq!(fixtures.len(), 15, "every Dijkstra fixture must be listed");
+        assert_eq!(fixtures.len(), 16, "every Dijkstra fixture must be listed");
 
         for (index, block_str) in fixtures.iter().enumerate() {
             let name = format!("dijkstra{}.block", index + 1);
