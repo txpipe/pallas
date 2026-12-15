@@ -1167,6 +1167,8 @@ mod tests {
     #[test_case::test_case("a1028101" ; "plutus v3 only")]
     #[test_case::test_case("a2018101028102" ; "plutus v2 and v3")]
     #[test_case::test_case("a1038105" ; "one later language only")]
+    #[test_case::test_case("a1009818000000000000000000000000000000000000000000000000" ; "plutus v1 with 24 values")]
+    #[test_case::test_case("a1039818000000000000000000000000000000000000000000000000" ; "one later language with 24 values")]
     fn cost_models_missing_a_named_language_round_trip(wire: &str) {
         let models: super::CostModels = minicbor::decode(&hex::decode(wire).unwrap()).unwrap();
 
