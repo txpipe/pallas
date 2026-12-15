@@ -1472,6 +1472,14 @@ crate::flat_enum::decode_flat_enum!(ScriptRef<'b>,
     4 => PlutusV4Script(script),
 );
 
+crate::babbage::decode_joined_script_ref!(
+    ScriptRef,
+    PlutusV1Script,
+    PlutusV2Script,
+    PlutusV3Script,
+    PlutusV4Script
+);
+
 /// `block_body` (`defs.cddl`). Dijkstra replaces Conway's segregated witness
 /// layout with complete inline transactions, and drops `invalid_transactions`
 /// and `transaction_index` because each transaction carries its own flag.
@@ -1552,39 +1560,37 @@ impl<'b> From<MempoolTransaction<'b>> for BlockTransaction<'b> {
 
 impl<'b, C> minicbor::Decode<'b, C> for MempoolTransaction<'b> {
     fn decode(d: &mut minicbor::Decoder<'b>, ctx: &mut C) -> Result<Self, minicbor::decode::Error> {
-        let len = d.array()?;
+        pallas_codec::utils::decode_array(d, |a| {
+            let transaction_body = a.decode_with(ctx)?;
+            let transaction_witness_set = a.decode_with(ctx)?;
 
-        let transaction_body = d.decode_with(ctx)?;
-        let transaction_witness_set = d.decode_with(ctx)?;
-
-        let is_valid_supplied = match d.datatype()? {
-            minicbor::data::Type::Bool => {
-                if d.bool()? {
-                    true
-                } else {
-                    return Err(minicbor::decode::Error::message(
-                        "value `false` not allowed for `is_valid`",
-                    ));
+            let is_valid_supplied = match a.datatype()? {
+                minicbor::data::Type::Bool => {
+                    if a.decode_with(ctx)? {
+                        true
+                    } else {
+                        return Err(minicbor::decode::Error::message(
+                            "value `false` not allowed for `is_valid`",
+                        ));
+                    }
                 }
+                _ => false,
+            };
+            let auxiliary_data = a.decode_with(ctx)?;
+
+            if a.datatype()? != minicbor::data::Type::Break {
+                let expected = if is_valid_supplied { 4 } else { 3 };
+                return Err(minicbor::decode::Error::message(format!(
+                    "expected a {expected} element transaction, found more"
+                )));
             }
-            _ => false,
-        };
 
-        let expected = if is_valid_supplied { 4 } else { 3 };
-
-        if let Some(len) = len
-            && len != expected
-        {
-            return Err(minicbor::decode::Error::message(format!(
-                "expected a {expected} element transaction, found {len}"
-            )));
-        }
-
-        Ok(MempoolTransaction {
-            transaction_body,
-            transaction_witness_set,
-            is_valid_supplied,
-            auxiliary_data: d.decode_with(ctx)?,
+            Ok(MempoolTransaction {
+                transaction_body,
+                transaction_witness_set,
+                is_valid_supplied,
+                auxiliary_data,
+            })
         })
     }
 }
