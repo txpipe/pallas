@@ -237,9 +237,20 @@ pub enum MultiEraTx<'b> {
     /// Dijkstra transaction, whose `success` flag is written last.
     #[cfg(feature = "unstable")]
     Dijkstra(Box<Cow<'b, dijkstra::BlockTransaction<'b>>>),
-    /// A Dijkstra sub transaction with the `success` flag of the transaction whose body lists it.
+    /// A Dijkstra sub transaction with the facts it reads from the transaction whose body lists it.
     #[cfg(feature = "unstable")]
-    DijkstraSub(Box<Cow<'b, dijkstra::SubTransaction<'b>>>, bool),
+    DijkstraSub(
+        Box<Cow<'b, dijkstra::SubTransaction<'b>>>,
+        Box<TopLevelFacts<'b>>,
+    ),
+}
+
+/// The facts of a Dijkstra top level transaction that each of its sub transactions reads.
+#[cfg(feature = "unstable")]
+#[derive(Debug, Clone)]
+pub struct TopLevelFacts<'b> {
+    success: bool,
+    plutus_data: &'b [KeepRaw<'b, pallas_primitives::PlutusData>],
 }
 
 /// Ada-plus-multi-asset value normalized across eras.
