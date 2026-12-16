@@ -1778,8 +1778,8 @@ mod tests {
         }
     }
 
-    /// No fixture read above has auxiliary data, so without this a form that
-    /// dropped it on the way out would go unnoticed.
+    /// No Dijkstra fixture read above has auxiliary data, so without this a form
+    /// that dropped it on the way out would go unnoticed.
     #[test]
     fn a_transaction_with_auxiliary_data_encodes_back_in_the_form_it_was_read_in() {
         let (body, witnesses) = (testing::minimal_body(), testing::empty_witness_set());
