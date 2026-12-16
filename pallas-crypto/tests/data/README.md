@@ -51,3 +51,20 @@ THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ```
+
+# Secp256k1 verification vectors
+
+- `bip340_test_vectors.csv`: the official BIP-340 Schnorr test vector file from
+  https://github.com/bitcoin/bips/blob/master/bip-0340/test-vectors.csv
+  (BSD-2-Clause).
+- `plutus_secp256k1_ecdsa.txt`: byte fixtures extracted from
+  `plutus-conformance/test-cases/uplc/evaluation/builtin/semantics/verifyEcdsaSecp256k1Signature`
+  in https://github.com/IntersectMBO/plutus at tag `1.73.0.0` (Apache-2.0).
+  Each line is `label public-key message-hash signature verdict` (`true`,
+  `false`, or `error`), with UPLC `sha2_256`/`sha3_256` message expressions
+  pre-hashed to their 32-byte digests.
+- `plutus_secp256k1_schnorr.txt`: byte fixtures extracted from
+  `plutus-conformance/test-cases/uplc/evaluation/builtin/semantics/verifySchnorrSecp256k1Signature`
+  in https://github.com/IntersectMBO/plutus at tag `1.73.0.0` (Apache-2.0).
+  Each line is `label public-key message signature verdict` (`-` denotes an
+  empty message; verdict is `true`, `false`, or `error`).

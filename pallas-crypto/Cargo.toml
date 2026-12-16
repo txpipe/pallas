@@ -26,6 +26,9 @@ serde_with = { workspace = true, optional = true }
 ed25519-dalek = { version = "2", features = ["serde"], optional = true }
 zeroize = { version = "1.8.1", optional = true }
 
+# secp256k1 dependencies
+secp256k1 = { version = "0.33", optional = true }
+
 [dev-dependencies]
 criterion = "0.8"
 itertools.workspace = true
@@ -40,6 +43,7 @@ default = ["ed25519-dalek"]
 sk_clone_enabled = []
 kes = ["rand", "rand_chacha", "serde_with", "ed25519-dalek", "zeroize"]
 relaxed = []
+secp256k1 = ["dep:secp256k1"]
 
 [[bench]]
 harness = false
