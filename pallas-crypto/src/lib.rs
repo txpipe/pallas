@@ -25,6 +25,7 @@
 //!   verification.
 //! - `kes` — KES (Key Evolving Signature) primitives used by block
 //!   producers (feature `kes`).
+//! - `bls12_381` — BLS12-381 group and pairing operations (feature `bls12-381`).
 //! - [`nonce`] — epoch / chain-nonce evolution helpers.
 //! - [`memsec`] — secure-memory utilities used to wipe key material.
 //!
@@ -47,6 +48,8 @@
 //!   Signature) primitives.
 //! - `relaxed` — relax some validation checks; useful when round-tripping
 //!   non-canonical historical artifacts.
+//! - `bls12-381` — pulls in the `bls12_381` module and its BLS12-381 curve
+//!   and pairing primitives backed by `blst`.
 //!
 //! # Usage as part of `pallas`
 //!
@@ -57,6 +60,8 @@
 
 extern crate core;
 
+#[cfg(feature = "bls12-381")]
+pub mod bls12_381;
 /// Fixed-size byte hashes used throughout Cardano (Blake2b-224, Blake2b-256, …).
 pub mod hash;
 /// KES (Key Evolving Signature) primitives used by block producers.
