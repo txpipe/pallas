@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::num::NonZeroU32;
 
 use pallas_codec::minicbor::{self, Decode, Decoder, Encode, Encoder, data::Type, decode, encode};
-use pallas_codec::utils::{Bytes, CborWrap, KeyValuePairs, Nullable};
+use pallas_codec::utils::{Bytes, CborWrap, KeyValuePairs, Nullable, decode_array};
 
 use super::codec::{DEFINITE_LENGTH_LIMIT, encode_cost_model};
 use super::{Addrs, BlockQuery, Client, ClientError, LedgerQuery, Request, TxIns};
@@ -307,7 +307,7 @@ pub enum ScriptRef {
 
 /// Native script of the Dijkstra era, the Shelley scripts and a guard credential.
 ///
-/// Encoding writes each child list with a definite length, whatever length the decoded bytes used.
+/// Encoding writes every array with a definite length, whatever length the decoded bytes used.
 #[derive(Debug)]
 pub enum NativeScript {
     ScriptPubkey(AddrKeyhash),
@@ -319,7 +319,16 @@ pub enum NativeScript {
     ScriptRequireGuard(StakeCredential),
 }
 
-impl_native_script!(NativeScript { 6 => ScriptRequireGuard(StakeCredential) });
+impl_native_script!(NativeScript { 6 => ScriptRequireGuard(decode_guard) });
+
+/// Decodes the credential of a guard script, written as an array of either length form.
+fn decode_guard<C>(d: &mut Decoder<'_>, ctx: &mut C) -> Result<StakeCredential, decode::Error> {
+    decode_array(d, |a| match a.decode_with(ctx)? {
+        0i64 => Ok(StakeCredential::AddrKeyhash(a.decode_with(ctx)?)),
+        1 => Ok(StakeCredential::ScriptHash(a.decode_with(ctx)?)),
+        variant => Err(decode::Error::unknown_variant(variant)),
+    })
+}
 
 impl<'b, C> Decode<'b, C> for TransactionOutput {
     fn decode(d: &mut Decoder<'b>, ctx: &mut C) -> Result<Self, decode::Error> {
@@ -501,6 +510,136 @@ mod tests {
             let debug = reads_and_reencodes(&reply(&output_with_script_ref(&script_ref)));
 
             assert!(debug.contains(read_as), "{debug}");
+        }
+    }
+
+    /// Reads `script` alone, to its last byte, and as the reference script of a reply's output.
+    fn read_alone_and_in_a_reply(script: &str) -> super::NativeScript {
+        let bytes = hex::decode(script).unwrap();
+        let mut d = minicbor::Decoder::new(&bytes);
+        let alone: super::NativeScript = d.decode().unwrap();
+        assert_eq!(d.position(), bytes.len(), "{script}");
+
+        let reply = reply(&output_with_script_ref(&format!("8200{script}")));
+        let reply: UTxOByAddress = minicbor::decode(&reply).unwrap();
+        let super::TransactionOutput::Current(output) = &reply[0].1 else {
+            panic!("expected a map output");
+        };
+        let Some(super::ScriptRef::NativeScript(held)) = output.script_ref.as_deref() else {
+            panic!("expected a native script");
+        };
+        assert_eq!(*held, alone, "{script}");
+
+        alone
+    }
+
+    #[test]
+    fn native_script_arrays_of_either_length_form_read_as_the_same_script() {
+        use super::NativeScript::*;
+        use super::StakeCredential::{AddrKeyhash, ScriptHash};
+
+        let slots = || vec![InvalidBefore(0), InvalidHereafter(0)];
+        let key = "581c".to_string() + &"07".repeat(28);
+        let guards = || {
+            vec![
+                ScriptRequireGuard(AddrKeyhash([7; 28].into())),
+                ScriptRequireGuard(ScriptHash([7; 28].into())),
+                InvalidHereafter(0),
+            ]
+        };
+
+        for (script, expected) in [
+            ("82019f9f0400ff820500ff".into(), ScriptAll(slots())),
+            ("8201829f0400ff820500".into(), ScriptAll(slots())),
+            ("8202829f0400ff820500".into(), ScriptAny(slots())),
+            ("830301829f0400ff820500".into(), ScriptNOfK(1, slots())),
+            ("9f01829f0400ff9f0500ffff".into(), ScriptAll(slots())),
+            ("9f029f9f0400ff9f0500ffffff".into(), ScriptAny(slots())),
+            (
+                "9f03019f9f0400ff9f0500ffffff".into(),
+                ScriptNOfK(1, slots()),
+            ),
+            (
+                format!("8201829f00{key}ff820500"),
+                ScriptAll(vec![ScriptPubkey([7; 28].into()), InvalidHereafter(0)]),
+            ),
+            (
+                format!("82069f00{key}ff"),
+                ScriptRequireGuard(AddrKeyhash([7; 28].into())),
+            ),
+            (
+                format!("82018382068200{key}82068201{key}820500"),
+                ScriptAll(guards()),
+            ),
+            (
+                format!("82018382069f00{key}ff82069f01{key}ff820500"),
+                ScriptAll(guards()),
+            ),
+            (
+                format!("8201839f068200{key}ff9f069f01{key}ffff820500"),
+                ScriptAll(guards()),
+            ),
+        ] {
+            assert_eq!(read_alone_and_in_a_reply(&script), expected, "{script}");
+        }
+    }
+
+    #[test]
+    fn a_native_script_is_written_with_definite_lengths() {
+        let key = "581c".to_string() + &"07".repeat(28);
+        let script = read_alone_and_in_a_reply(&format!("9f019f9f069f01{key}ffff9f0500ffffff"));
+
+        assert_eq!(
+            hex::encode(minicbor::to_vec(&script).unwrap()),
+            format!("82018282068201{key}820500")
+        );
+    }
+
+    /// The ledger refuses a script with elements past its fields. They are skipped here, as in `pallas-primitives`.
+    #[test]
+    fn elements_past_the_fields_of_a_native_script_are_skipped() {
+        use super::NativeScript::*;
+
+        let key = "581c".to_string() + &"07".repeat(28);
+        let guard = || ScriptRequireGuard(super::StakeCredential::AddrKeyhash([7; 28].into()));
+
+        for (script, first) in [
+            ("8201829f040000ff820500".into(), InvalidBefore(0)),
+            ("82018283040000820500".into(), InvalidBefore(0)),
+            ("82018284030080820400820500".into(), ScriptNOfK(0, vec![])),
+            (format!("82018283068200{key}00820500"), guard()),
+            (format!("82018282069f00{key}00ff820500"), guard()),
+            (format!("82018282068300{key}00820500"), guard()),
+            (format!("8201829f068200{key}00ff820500"), guard()),
+        ] {
+            assert_eq!(
+                read_alone_and_in_a_reply(&script),
+                ScriptAll(vec![first, InvalidHereafter(0)]),
+                "{script}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_native_script_short_of_a_field_or_break_is_refused() {
+        let key = "581c".to_string() + &"07".repeat(28);
+
+        for script in [
+            "9f04ff".into(),
+            "9f0400".into(),
+            "82069fff".into(),
+            "82069f00ff".into(),
+            "82068100".into(),
+            format!("82068100{key}"),
+            format!("82069f00{key}"),
+            format!("82069f02{key}ff"),
+            format!("82068202{key}"),
+        ] {
+            let bytes = hex::decode(&script).unwrap();
+            assert!(
+                minicbor::decode::<super::NativeScript>(&bytes).is_err(),
+                "{script}"
+            );
         }
     }
 
