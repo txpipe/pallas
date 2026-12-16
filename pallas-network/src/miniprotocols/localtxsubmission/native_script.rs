@@ -6,6 +6,7 @@ use pallas_codec::{
         Arity, MAX_DECODE_DEPTH, TreeDecode, TreeNode, Visit, decode_tree_with_max_depth, eq_tree,
         fold_tree, walk_tree,
     },
+    utils::skip_array_rest,
 };
 
 /// What the tree drivers need from an era's native script enum.
@@ -16,6 +17,9 @@ pub(crate) trait NativeScript: TreeNode + Sized {
         d: &mut Decoder<'b>,
         ctx: &mut C,
     ) -> Result<Option<Self>, minicbor::decode::Error>;
+
+    /// Elements the node's array holds, its variant index and child list included.
+    fn field_count(&self) -> u64;
 
     /// Writes the array header, the variant index and the fields, with a container's child list header last.
     fn write_header<C, W: minicbor::encode::Write>(
@@ -33,12 +37,20 @@ pub(crate) trait NativeScript: TreeNode + Sized {
 
 struct Node<S>(S);
 
+struct Builder<S> {
+    script: S,
+    len: Option<u64>,
+}
+
 impl<'b, C, S: NativeScript> TreeDecode<'b, C> for Node<S> {
-    type Builder = S;
-    fn begin(d: &mut Decoder<'b>, ctx: &mut C) -> Result<(S, Arity), minicbor::decode::Error> {
-        // Preserve this codec's existing outer-array handling. Child arrays
-        // may be definite or indefinite, just as with Vec::decode.
-        d.array()?;
+    type Builder = Builder<S>;
+    fn begin(
+        d: &mut Decoder<'b>,
+        ctx: &mut C,
+    ) -> Result<(Builder<S>, Arity), minicbor::decode::Error> {
+        // Nodes and child lists may each be definite or indefinite. A definite
+        // length shorter than the variant's fields is accepted.
+        let len = d.array()?;
         let variant = d.u32()?;
         let mut script = S::begin(variant, d, ctx)?.ok_or_else(|| {
             minicbor::decode::Error::message("unknown variant id for native script")
@@ -48,14 +60,23 @@ impl<'b, C, S: NativeScript> TreeDecode<'b, C> for Node<S> {
         } else {
             Arity::Leaf
         };
-        Ok((script, arity))
+        Ok((Builder { script, len }, arity))
     }
-    fn child(node: &mut S, child: Node<S>) -> Result<(), minicbor::decode::Error> {
-        node.children_mut().expect("container").push(child.0);
+    fn child(builder: &mut Builder<S>, child: Node<S>) -> Result<(), minicbor::decode::Error> {
+        builder
+            .script
+            .children_mut()
+            .expect("container")
+            .push(child.0);
         Ok(())
     }
-    fn end(node: S, _: &mut Decoder<'b>, _: &mut C) -> Result<Node<S>, minicbor::decode::Error> {
-        Ok(Node(node))
+    fn end(
+        builder: Builder<S>,
+        d: &mut Decoder<'b>,
+        _: &mut C,
+    ) -> Result<Node<S>, minicbor::decode::Error> {
+        skip_array_rest(d, builder.len, builder.script.field_count())?;
+        Ok(Node(builder.script))
     }
 }
 
@@ -87,9 +108,11 @@ pub(crate) fn eq<S: NativeScript>(left: &S, right: &S) -> bool {
     eq_tree(left, right, S::same_node)
 }
 
-/// Implements an era's native script enum, the six Shelley variants and any era leaves listed with their variant index.
+/// Implements an era's native script enum, the six Shelley variants and any era leaves.
+///
+/// Each era leaf holds one field and is listed as `index => Variant(decode)`, where `decode` reads that field.
 macro_rules! impl_native_script {
-    ($script:ident $({ $( $index:literal => $leaf:ident($leaf_ty:ty) ),* $(,)? })?) => {
+    ($script:ident $({ $( $index:literal => $leaf:ident($decode:path) ),* $(,)? })?) => {
         impl pallas_codec::tree::TreeNode for $script {
             fn children(&self) -> &[Self] {
                 match self {
@@ -118,9 +141,16 @@ macro_rules! impl_native_script {
                     3 => Self::ScriptNOfK(d.decode_with(ctx)?, Vec::new()),
                     4 => Self::InvalidBefore(d.decode_with(ctx)?),
                     5 => Self::InvalidHereafter(d.decode_with(ctx)?),
-                    $($( $index => Self::$leaf(d.decode_with::<C, $leaf_ty>(ctx)?), )*)?
+                    $($( $index => Self::$leaf($decode(d, ctx)?), )*)?
                     _ => return Ok(None),
                 }))
+            }
+
+            fn field_count(&self) -> u64 {
+                match self {
+                    Self::ScriptNOfK(_, _) => 3,
+                    _ => 2,
+                }
             }
 
             fn write_header<C, W: pallas_codec::minicbor::encode::Write>(
