@@ -1411,7 +1411,11 @@ fn data_constant_cbor_rules_hold_for_every_leaf_and_head_width() {
         );
     }
 
-    // Eight-byte integer head.
+    // Four-byte and eight-byte integer arguments.
+    assert_eq!(
+        decode_data(&[0x1a, 0x65, 0x53, 0xf1, 0xf4]),
+        Ok(PlutusData::BigInt(BigInt::Int(Int::from(0x6553_f1f4_i64))))
+    );
     assert_eq!(
         decode_data(&[0x1b, 0x00, 0x00, 0x01, 0x8b, 0xcf, 0xe5, 0x68, 0x00]),
         Ok(PlutusData::BigInt(BigInt::Int(Int::from(
