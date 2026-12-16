@@ -5,6 +5,7 @@
 //! traversal (`Drop`, `Clone`, `PartialEq`, `Hash`, `Debug`) runs on an
 //! explicit heap stack so deep trees never overflow a 2 MiB thread stack.
 
+use std::collections::HashSet;
 use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, LazyLock};
@@ -590,9 +591,60 @@ impl Clone for Constant {
     }
 }
 
+/// Structural `Type` equality cache memoizing `(left, right)` pointer pairs.
+///
+/// Callers must discard the cache immediately if [`Self::eq`] returns `false`,
+/// because visited pairs are recorded optimistically before descendants finish.
+#[derive(Default)]
+struct TypeEqCache<'a> {
+    seen: HashSet<(*const Type, *const Type)>,
+    pending: Vec<(&'a Type, &'a Type)>,
+}
+
+impl<'a> TypeEqCache<'a> {
+    fn eq(&mut self, left: &'a Type, right: &'a Type) -> bool {
+        debug_assert!(self.pending.is_empty());
+        self.pending.push((left, right));
+        while let Some((l, r)) = self.pending.pop() {
+            if std::ptr::eq(l, r) {
+                continue;
+            }
+            match (l, r) {
+                (Type::Integer, Type::Integer)
+                | (Type::ByteString, Type::ByteString)
+                | (Type::String, Type::String)
+                | (Type::Unit, Type::Unit)
+                | (Type::Bool, Type::Bool)
+                | (Type::Data, Type::Data)
+                | (Type::Bls12_381G1Element, Type::Bls12_381G1Element)
+                | (Type::Bls12_381G2Element, Type::Bls12_381G2Element)
+                | (Type::Bls12_381MlResult, Type::Bls12_381MlResult)
+                | (Type::Value, Type::Value) => {}
+                (Type::List(a), Type::List(b)) | (Type::Array(a), Type::Array(b)) => {
+                    if self.seen.insert((l as *const Type, r as *const Type)) {
+                        self.pending.push((a.as_ref(), b.as_ref()));
+                    }
+                }
+                (Type::Pair(la, lb), Type::Pair(ra, rb)) => {
+                    if self.seen.insert((l as *const Type, r as *const Type)) {
+                        self.pending.push((lb.as_ref(), rb.as_ref()));
+                        self.pending.push((la.as_ref(), ra.as_ref()));
+                    }
+                }
+                _ => {
+                    self.pending.clear();
+                    return false;
+                }
+            }
+        }
+        true
+    }
+}
+
 impl PartialEq for Constant {
     fn eq(&self, other: &Self) -> bool {
         let mut pending = vec![(self, other)];
+        let mut type_eq_cache: Option<TypeEqCache<'_>> = None;
         while let Some((left, right)) = pending.pop() {
             if std::ptr::eq(left, right) {
                 continue;
@@ -621,7 +673,14 @@ impl PartialEq for Constant {
                 }
                 (Self::List(lt, lx), Self::List(rt, rx))
                 | (Self::Array(lt, lx), Self::Array(rt, rx)) => {
-                    if lx.len() != rx.len() || (!Arc::ptr_eq(lt, rt) && lt != rt) {
+                    if lx.len() != rx.len() {
+                        return false;
+                    }
+                    if !Arc::ptr_eq(lt, rt)
+                        && !type_eq_cache
+                            .get_or_insert_with(TypeEqCache::default)
+                            .eq(lt, rt)
+                    {
                         return false;
                     }
                     pending.extend(lx.iter().rev().zip(rx.iter().rev()));
@@ -665,7 +724,7 @@ impl PartialEq for Constant {
 impl fmt::Debug for Constant {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         enum Step<'a> {
-            Constant(&'a Constant),
+            Constant(&'a Constant, Option<&'a Type>),
             Data(&'a PlutusData),
             Str(&'static str),
         }
@@ -679,42 +738,60 @@ impl fmt::Debug for Constant {
             }
         }
 
-        let mut stack = vec![Step::Constant(self)];
+        let mut stack = vec![Step::Constant(self, None)];
         while let Some(step) = stack.pop() {
             match step {
                 Step::Str(s) => f.write_str(s)?,
-                Step::Constant(constant) => match constant {
+                Step::Constant(constant, expected) => match constant {
                     Self::Integer(i) => write!(f, "Integer({i:?})")?,
                     Self::ByteString(b) => write!(f, "ByteString({b:?})")?,
                     Self::String(s) => write!(f, "String({s:?})")?,
                     Self::Unit => f.write_str("Unit")?,
                     Self::Bool(b) => write!(f, "Bool({b:?})")?,
                     Self::List(ty, items) => {
-                        f.write_str("List(")?;
-                        fmt::Debug::fmt(ty.as_ref(), f)?;
-                        f.write_str(", [")?;
+                        let elide_ty =
+                            matches!(expected, Some(Type::List(exp)) if Arc::ptr_eq(ty, exp));
+                        if elide_ty {
+                            f.write_str("List([")?;
+                        } else {
+                            f.write_str("List(")?;
+                            fmt::Debug::fmt(ty.as_ref(), f)?;
+                            f.write_str(", [")?;
+                        }
                         stack.push(Step::Str("])"));
+                        let item_expected = Some(ty.as_ref());
                         for (idx, item) in items.iter().enumerate().rev() {
-                            stack.push(Step::Constant(item));
+                            stack.push(Step::Constant(item, item_expected));
                             if idx > 0 {
                                 stack.push(Step::Str(", "));
                             }
                         }
                     }
                     Self::Pair(fst, snd) => {
+                        let (exp_fst, exp_snd) = match expected {
+                            Some(Type::Pair(ef, es)) => (Some(ef.as_ref()), Some(es.as_ref())),
+                            _ => (None, None),
+                        };
                         f.write_str("Pair(")?;
                         stack.push(Step::Str(")"));
-                        stack.push(Step::Constant(snd));
+                        stack.push(Step::Constant(snd, exp_snd));
                         stack.push(Step::Str(", "));
-                        stack.push(Step::Constant(fst));
+                        stack.push(Step::Constant(fst, exp_fst));
                     }
                     Self::Array(ty, items) => {
-                        f.write_str("Array(")?;
-                        fmt::Debug::fmt(ty.as_ref(), f)?;
-                        f.write_str(", [")?;
+                        let elide_ty =
+                            matches!(expected, Some(Type::Array(exp)) if Arc::ptr_eq(ty, exp));
+                        if elide_ty {
+                            f.write_str("Array([")?;
+                        } else {
+                            f.write_str("Array(")?;
+                            fmt::Debug::fmt(ty.as_ref(), f)?;
+                            f.write_str(", [")?;
+                        }
                         stack.push(Step::Str("])"));
+                        let item_expected = Some(ty.as_ref());
                         for (idx, item) in items.iter().enumerate().rev() {
-                            stack.push(Step::Constant(item));
+                            stack.push(Step::Constant(item, item_expected));
                             if idx > 0 {
                                 stack.push(Step::Str(", "));
                             }

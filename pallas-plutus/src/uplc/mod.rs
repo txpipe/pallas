@@ -301,6 +301,7 @@ impl Constant {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
     use std::collections::hash_map::DefaultHasher;
     use std::hash::{Hash, Hasher};
 
@@ -423,6 +424,11 @@ mod tests {
             _ => unreachable!(),
         }
 
+        let outer_list_debug = format!("{outer_list:?}");
+        assert!(outer_list_debug.len() < 1024 * 1024);
+        assert!(outer_list_debug.starts_with("List(List(Pair("));
+        assert!(outer_list_debug.contains("[List([]), List([]),"));
+
         let inner_arr_ty = Arc::new(Type::Array(Arc::clone(&tree)));
         let outer_arr = Constant::Array(
             Arc::clone(&inner_arr_ty),
@@ -434,6 +440,752 @@ mod tests {
         }
         let cloned_arr = outer_arr.clone();
         assert_eq!(outer_arr, cloned_arr);
+        let outer_arr_debug = format!("{outer_arr:?}");
+        assert!(outer_arr_debug.len() < 1024 * 1024);
+        assert!(outer_arr_debug.starts_with("Array(Array(Pair("));
+        assert!(outer_arr_debug.contains("[Array([]), Array([]),"));
+    }
+
+    #[test]
+    fn constant_debug_elides_matching_nested_types_and_preserves_mismatches() {
+        // Standalone containers print their element type.
+        let standalone_list = Constant::List(
+            Arc::new(Type::Integer),
+            vec![
+                Constant::Integer(IBig::from(1)),
+                Constant::Integer(IBig::from(2)),
+            ],
+        );
+        assert_eq!(
+            format!("{standalone_list:?}"),
+            "List(Integer, [Integer(1), Integer(2)])"
+        );
+        let standalone_arr = Constant::Array(
+            Arc::new(Type::Bool),
+            vec![Constant::Bool(true), Constant::Bool(false)],
+        );
+        assert_eq!(
+            format!("{standalone_arr:?}"),
+            "Array(Bool, [Bool(true), Bool(false)])"
+        );
+
+        // Shared Arc<Type> matching the enclosing List/Array/Pair type is elided.
+        let int_ty = Arc::new(Type::Integer);
+        let bool_ty = Arc::new(Type::Bool);
+        let nested_list = Constant::List(
+            Arc::new(Type::List(Arc::clone(&int_ty))),
+            vec![
+                Constant::List(Arc::clone(&int_ty), vec![Constant::Integer(IBig::from(1))]),
+                Constant::List(Arc::clone(&int_ty), vec![]),
+            ],
+        );
+        assert_eq!(
+            format!("{nested_list:?}"),
+            "List(List(Integer), [List([Integer(1)]), List([])])"
+        );
+
+        let nested_arr = Constant::Array(
+            Arc::new(Type::Array(Arc::clone(&bool_ty))),
+            vec![Constant::Array(
+                Arc::clone(&bool_ty),
+                vec![Constant::Bool(true)],
+            )],
+        );
+        assert_eq!(
+            format!("{nested_arr:?}"),
+            "Array(Array(Bool), [Array([Bool(true)])])"
+        );
+
+        let pair_elem_ty = Arc::new(Type::Pair(
+            Arc::new(Type::List(Arc::clone(&int_ty))),
+            Arc::new(Type::Array(Arc::clone(&bool_ty))),
+        ));
+        let list_of_pairs = Constant::List(
+            pair_elem_ty,
+            vec![Constant::Pair(
+                Box::new(Constant::List(
+                    Arc::clone(&int_ty),
+                    vec![Constant::Integer(IBig::from(9))],
+                )),
+                Box::new(Constant::Array(
+                    Arc::clone(&bool_ty),
+                    vec![Constant::Bool(false)],
+                )),
+            )],
+        );
+        assert_eq!(
+            format!("{list_of_pairs:?}"),
+            "List(Pair(List(Integer), Array(Bool)), [Pair(List([Integer(9)]), Array([Bool(false)]))])"
+        );
+
+        // Ill-typed, mismatched, wrong-container, or unshared nested types stay explicit.
+        let ill_typed = Constant::List(
+            Arc::new(Type::Integer),
+            vec![Constant::List(Arc::new(Type::Bool), vec![])],
+        );
+        assert_eq!(format!("{ill_typed:?}"), "List(Integer, [List(Bool, [])])");
+
+        let mismatched_elem = Constant::List(
+            Arc::new(Type::List(Arc::new(Type::Bool))),
+            vec![Constant::List(Arc::new(Type::Integer), vec![])],
+        );
+        assert_eq!(
+            format!("{mismatched_elem:?}"),
+            "List(List(Bool), [List(Integer, [])])"
+        );
+
+        let wrong_container = Constant::List(
+            Arc::new(Type::List(Arc::clone(&int_ty))),
+            vec![Constant::Array(Arc::clone(&int_ty), vec![])],
+        );
+        assert_eq!(
+            format!("{wrong_container:?}"),
+            "List(List(Integer), [Array(Integer, [])])"
+        );
+
+        let wrong_container_in_arr = Constant::Array(
+            Arc::new(Type::Array(Arc::clone(&int_ty))),
+            vec![Constant::List(Arc::clone(&int_ty), vec![])],
+        );
+        assert_eq!(
+            format!("{wrong_container_in_arr:?}"),
+            "Array(Array(Integer), [List(Integer, [])])"
+        );
+
+        let mismatched_arr_elem = Constant::Array(
+            Arc::new(Type::Array(Arc::new(Type::Bool))),
+            vec![Constant::Array(Arc::new(Type::Integer), vec![])],
+        );
+        assert_eq!(
+            format!("{mismatched_arr_elem:?}"),
+            "Array(Array(Bool), [Array(Integer, [])])"
+        );
+
+        let unshared_inner = Constant::List(
+            Arc::new(Type::List(Arc::new(Type::Integer))),
+            vec![Constant::List(Arc::new(Type::Integer), vec![])],
+        );
+        assert_eq!(
+            format!("{unshared_inner:?}"),
+            "List(List(Integer), [List(Integer, [])])"
+        );
+
+        let standalone_pair = Constant::Pair(
+            Box::new(Constant::List(Arc::clone(&int_ty), vec![])),
+            Box::new(Constant::Array(Arc::clone(&bool_ty), vec![])),
+        );
+        assert_eq!(
+            format!("{standalone_pair:?}"),
+            "Pair(List(Integer, []), Array(Bool, []))"
+        );
+    }
+
+    #[test]
+    fn constant_eq_caches_repeated_types_across_distinct_arcs() {
+        fn build_tree(height: usize, leaf: Type) -> Arc<Type> {
+            if height == 0 {
+                return Arc::new(leaf);
+            }
+            let left = build_tree(height - 1, leaf.clone());
+            let right = build_tree(height - 1, leaf);
+            Arc::new(Type::Pair(left, right))
+        }
+
+        fn build_outer_list(leaf: Type, count: usize) -> Constant {
+            let tree = build_tree(11, leaf);
+            let inner_list_ty = Arc::new(Type::List(Arc::clone(&tree)));
+            Constant::List(
+                inner_list_ty,
+                (0..count)
+                    .map(|_| Constant::List(Arc::clone(&tree), Vec::new()))
+                    .collect(),
+            )
+        }
+
+        let a = build_outer_list(Type::Integer, 30_000);
+        let b = build_outer_list(Type::Integer, 30_000);
+        let diff_ty = build_outer_list(Type::Bool, 30_000);
+        assert_eq!(a, b);
+        assert_ne!(a, diff_ty);
+
+        let arr_tree_a = build_tree(11, Type::ByteString);
+        let arr_tree_b = build_tree(11, Type::ByteString);
+        let arr_a = Constant::Array(
+            Arc::new(Type::Array(Arc::clone(&arr_tree_a))),
+            vec![Constant::Array(Arc::clone(&arr_tree_a), Vec::new()); 10_000],
+        );
+        let arr_b = Constant::Array(
+            Arc::new(Type::Array(Arc::clone(&arr_tree_b))),
+            vec![Constant::Array(Arc::clone(&arr_tree_b), Vec::new()); 10_000],
+        );
+        assert_eq!(arr_a, arr_b);
+
+        // Exercise every Type variant through cached equality with distinct Arc allocations.
+        let all_types = || {
+            vec![
+                Type::Integer,
+                Type::ByteString,
+                Type::String,
+                Type::Unit,
+                Type::Bool,
+                Type::Data,
+                Type::Bls12_381G1Element,
+                Type::Bls12_381G2Element,
+                Type::Bls12_381MlResult,
+                Type::Value,
+                Type::List(Arc::new(Type::Integer)),
+                Type::Array(Arc::new(Type::Integer)),
+                Type::Pair(Arc::new(Type::Integer), Arc::new(Type::Bool)),
+            ]
+        };
+        for (i, ta) in all_types().into_iter().enumerate() {
+            for (j, tb) in all_types().into_iter().enumerate() {
+                let ca = Constant::List(Arc::new(ta.clone()), Vec::new());
+                let cb = Constant::List(Arc::new(tb), Vec::new());
+                assert_eq!(ca == cb, i == j);
+            }
+        }
+
+        // Compound type mismatches in fst, snd, List, Array, and later inner items.
+        assert_ne!(
+            Constant::List(
+                Arc::new(Type::Pair(Arc::new(Type::Integer), Arc::new(Type::Bool))),
+                Vec::new(),
+            ),
+            Constant::List(
+                Arc::new(Type::Pair(Arc::new(Type::Integer), Arc::new(Type::Unit))),
+                Vec::new(),
+            ),
+        );
+        assert_ne!(
+            Constant::List(
+                Arc::new(Type::Pair(Arc::new(Type::Integer), Arc::new(Type::Bool))),
+                Vec::new(),
+            ),
+            Constant::List(
+                Arc::new(Type::Pair(Arc::new(Type::Unit), Arc::new(Type::Bool))),
+                Vec::new(),
+            ),
+        );
+        assert_ne!(
+            Constant::List(Arc::new(Type::List(Arc::new(Type::Integer))), Vec::new()),
+            Constant::List(Arc::new(Type::List(Arc::new(Type::Bool))), Vec::new()),
+        );
+        assert_ne!(
+            Constant::List(Arc::new(Type::Array(Arc::new(Type::Integer))), Vec::new()),
+            Constant::List(Arc::new(Type::Array(Arc::new(Type::Bool))), Vec::new()),
+        );
+        let shared_inner = Constant::List(
+            Arc::new(Type::List(Arc::new(Type::Integer))),
+            vec![
+                Constant::List(Arc::new(Type::Integer), Vec::new()),
+                Constant::List(Arc::new(Type::Integer), Vec::new()),
+            ],
+        );
+        let mismatched_second_inner = Constant::List(
+            Arc::new(Type::List(Arc::new(Type::Integer))),
+            vec![
+                Constant::List(Arc::new(Type::Integer), Vec::new()),
+                Constant::List(Arc::new(Type::Bool), Vec::new()),
+            ],
+        );
+        assert_ne!(shared_inner, mismatched_second_inner);
+    }
+
+    #[test]
+    fn term_eq_covers_all_variants_fields_and_mismatches() {
+        // Term::Constant with distinct Arc<Constant> allocations.
+        let c1 = Term::Constant(Arc::new(Constant::Integer(IBig::from(42))));
+        let c2 = Term::Constant(Arc::new(Constant::Integer(IBig::from(42))));
+        let c3 = Term::Constant(Arc::new(Constant::Integer(IBig::from(43))));
+        assert_eq!(c1, c2);
+        assert_ne!(c1, c3);
+
+        // Term::Builtin equality and inequality.
+        assert_eq!(
+            Term::Builtin(DefaultFunction::AddInteger),
+            Term::Builtin(DefaultFunction::AddInteger)
+        );
+        assert_ne!(
+            Term::Builtin(DefaultFunction::AddInteger),
+            Term::Builtin(DefaultFunction::SubtractInteger)
+        );
+
+        // Term::Apply function vs argument inequality.
+        let app = Term::Apply {
+            function: Arc::new(Term::Var(1)),
+            argument: Arc::new(Term::Var(2)),
+        };
+        assert_eq!(
+            app,
+            Term::Apply {
+                function: Arc::new(Term::Var(1)),
+                argument: Arc::new(Term::Var(2)),
+            }
+        );
+        assert_ne!(
+            app,
+            Term::Apply {
+                function: Arc::new(Term::Var(9)),
+                argument: Arc::new(Term::Var(2)),
+            }
+        );
+        assert_ne!(
+            app,
+            Term::Apply {
+                function: Arc::new(Term::Var(1)),
+                argument: Arc::new(Term::Var(9)),
+            }
+        );
+
+        // Term::Constr tag, field count, and multi-field order.
+        let constr = Term::Constr {
+            tag: 1,
+            fields: vec![Arc::new(Term::Var(1)), Arc::new(Term::Var(2))],
+        };
+        assert_eq!(
+            constr,
+            Term::Constr {
+                tag: 1,
+                fields: vec![Arc::new(Term::Var(1)), Arc::new(Term::Var(2))],
+            }
+        );
+        assert_ne!(
+            constr,
+            Term::Constr {
+                tag: 2,
+                fields: vec![Arc::new(Term::Var(1)), Arc::new(Term::Var(2))],
+            }
+        );
+        assert_ne!(
+            constr,
+            Term::Constr {
+                tag: 1,
+                fields: vec![Arc::new(Term::Var(1))],
+            }
+        );
+        assert_ne!(
+            constr,
+            Term::Constr {
+                tag: 1,
+                fields: vec![Arc::new(Term::Var(2)), Arc::new(Term::Var(1))],
+            }
+        );
+
+        // Term::Case scrutinee, branch count, and multi-branch order.
+        let case = Term::Case {
+            scrutinee: Arc::new(Term::Var(1)),
+            branches: vec![Arc::new(Term::Var(2)), Arc::new(Term::Var(3))],
+        };
+        assert_eq!(
+            case,
+            Term::Case {
+                scrutinee: Arc::new(Term::Var(1)),
+                branches: vec![Arc::new(Term::Var(2)), Arc::new(Term::Var(3))],
+            }
+        );
+        assert_ne!(
+            case,
+            Term::Case {
+                scrutinee: Arc::new(Term::Var(9)),
+                branches: vec![Arc::new(Term::Var(2)), Arc::new(Term::Var(3))],
+            }
+        );
+        assert_ne!(
+            case,
+            Term::Case {
+                scrutinee: Arc::new(Term::Var(1)),
+                branches: vec![Arc::new(Term::Var(2))],
+            }
+        );
+        assert_ne!(
+            case,
+            Term::Case {
+                scrutinee: Arc::new(Term::Var(1)),
+                branches: vec![Arc::new(Term::Var(3)), Arc::new(Term::Var(2))],
+            }
+        );
+
+        // Cross-variant inequality.
+        let variants = [
+            Term::Var(1),
+            Term::Delay(Arc::new(Term::Var(1))),
+            Term::Lambda(Arc::new(Term::Var(1))),
+            Term::Force(Arc::new(Term::Var(1))),
+            Term::Apply {
+                function: Arc::new(Term::Var(1)),
+                argument: Arc::new(Term::Var(1)),
+            },
+            Term::Constant(Arc::new(Constant::Unit)),
+            Term::Error,
+            Term::Builtin(DefaultFunction::AddInteger),
+            Term::Constr {
+                tag: 0,
+                fields: Vec::new(),
+            },
+            Term::Case {
+                scrutinee: Arc::new(Term::Error),
+                branches: Vec::new(),
+            },
+        ];
+        for (i, a) in variants.iter().enumerate() {
+            for (j, b) in variants.iter().enumerate() {
+                assert_eq!(a == b, i == j);
+            }
+        }
+    }
+
+    #[test]
+    fn type_hash_distinguishes_variants_and_pair_order() {
+        let list_int = Type::List(Arc::new(Type::Integer));
+        let arr_int = Type::Array(Arc::new(Type::Integer));
+        assert_ne!(hash_of(&list_int), hash_of(&arr_int));
+
+        let pair_ib = Type::Pair(Arc::new(Type::Integer), Arc::new(Type::Bool));
+        let pair_bi = Type::Pair(Arc::new(Type::Bool), Arc::new(Type::Integer));
+        assert_ne!(hash_of(&pair_ib), hash_of(&pair_bi));
+
+        let distinct_types = [
+            Type::Integer,
+            Type::ByteString,
+            Type::String,
+            Type::Unit,
+            Type::Bool,
+            Type::Data,
+            Type::Bls12_381G1Element,
+            Type::Bls12_381G2Element,
+            Type::Bls12_381MlResult,
+            Type::Value,
+            list_int,
+            arr_int,
+            pair_ib,
+            pair_bi,
+        ];
+        let hashes: HashSet<u64> = distinct_types.iter().map(hash_of).collect();
+        assert_eq!(hashes.len(), distinct_types.len());
+    }
+
+    #[test]
+    fn constant_eq_covers_all_variants_types_lengths_and_order() {
+        // List: element type, length, and multi-element order.
+        let list_12 = Constant::List(
+            Arc::new(Type::Integer),
+            vec![
+                Constant::Integer(IBig::from(1)),
+                Constant::Integer(IBig::from(2)),
+            ],
+        );
+        assert_eq!(
+            list_12,
+            Constant::List(
+                Arc::new(Type::Integer),
+                vec![
+                    Constant::Integer(IBig::from(1)),
+                    Constant::Integer(IBig::from(2)),
+                ],
+            )
+        );
+        assert_ne!(
+            list_12,
+            Constant::List(
+                Arc::new(Type::Integer),
+                vec![
+                    Constant::Integer(IBig::from(2)),
+                    Constant::Integer(IBig::from(1)),
+                ],
+            )
+        );
+        assert_ne!(
+            list_12,
+            Constant::List(
+                Arc::new(Type::Integer),
+                vec![Constant::Integer(IBig::from(1))],
+            )
+        );
+        assert_ne!(
+            Constant::List(Arc::new(Type::Integer), vec![]),
+            Constant::List(Arc::new(Type::Bool), vec![]),
+        );
+
+        // Array: element type, length, and multi-element order.
+        let arr_12 = Constant::Array(
+            Arc::new(Type::Integer),
+            vec![
+                Constant::Integer(IBig::from(1)),
+                Constant::Integer(IBig::from(2)),
+            ],
+        );
+        assert_eq!(
+            arr_12,
+            Constant::Array(
+                Arc::new(Type::Integer),
+                vec![
+                    Constant::Integer(IBig::from(1)),
+                    Constant::Integer(IBig::from(2)),
+                ],
+            )
+        );
+        assert_ne!(
+            arr_12,
+            Constant::Array(
+                Arc::new(Type::Integer),
+                vec![
+                    Constant::Integer(IBig::from(2)),
+                    Constant::Integer(IBig::from(1)),
+                ],
+            )
+        );
+        assert_ne!(
+            arr_12,
+            Constant::Array(
+                Arc::new(Type::Integer),
+                vec![Constant::Integer(IBig::from(1))],
+            )
+        );
+        assert_ne!(
+            Constant::Array(Arc::new(Type::Integer), vec![]),
+            Constant::Array(Arc::new(Type::Bool), vec![]),
+        );
+
+        // Cross-variant mismatch (including List vs Array with identical type and items).
+        assert_ne!(list_12, arr_12);
+        assert_ne!(Constant::Unit, Constant::Bool(false));
+        assert_ne!(
+            Constant::Integer(IBig::from(0)),
+            Constant::ByteString(vec![])
+        );
+        assert_ne!(
+            Constant::String(String::new()),
+            Constant::ByteString(vec![])
+        );
+
+        // Pair equality and fst/snd inequality.
+        let pair_12 = Constant::Pair(
+            Box::new(Constant::Integer(IBig::from(1))),
+            Box::new(Constant::Integer(IBig::from(2))),
+        );
+        assert_eq!(
+            pair_12,
+            Constant::Pair(
+                Box::new(Constant::Integer(IBig::from(1))),
+                Box::new(Constant::Integer(IBig::from(2))),
+            )
+        );
+        assert_ne!(
+            pair_12,
+            Constant::Pair(
+                Box::new(Constant::Integer(IBig::from(9))),
+                Box::new(Constant::Integer(IBig::from(2))),
+            )
+        );
+        assert_ne!(
+            pair_12,
+            Constant::Pair(
+                Box::new(Constant::Integer(IBig::from(1))),
+                Box::new(Constant::Integer(IBig::from(9))),
+            )
+        );
+
+        // Leaf variants: equality and inequality.
+        assert_eq!(Constant::Bool(true), Constant::Bool(true));
+        assert_ne!(Constant::Bool(true), Constant::Bool(false));
+
+        assert_eq!(
+            Constant::String("abc".into()),
+            Constant::String("abc".into())
+        );
+        assert_ne!(
+            Constant::String("abc".into()),
+            Constant::String("abd".into())
+        );
+
+        assert_eq!(
+            Constant::Bls12_381G1Element(Bls12_381G1Element::from_compressed([1; 48])),
+            Constant::Bls12_381G1Element(Bls12_381G1Element::from_compressed([1; 48])),
+        );
+        assert_ne!(
+            Constant::Bls12_381G1Element(Bls12_381G1Element::from_compressed([1; 48])),
+            Constant::Bls12_381G1Element(Bls12_381G1Element::from_compressed([2; 48])),
+        );
+
+        assert_eq!(
+            Constant::Bls12_381G2Element(Bls12_381G2Element::from_compressed([1; 96])),
+            Constant::Bls12_381G2Element(Bls12_381G2Element::from_compressed([1; 96])),
+        );
+        assert_ne!(
+            Constant::Bls12_381G2Element(Bls12_381G2Element::from_compressed([1; 96])),
+            Constant::Bls12_381G2Element(Bls12_381G2Element::from_compressed([2; 96])),
+        );
+
+        assert_eq!(
+            Constant::Bls12_381MlResult(Bls12_381MlResult::from_bytes(vec![1, 2])),
+            Constant::Bls12_381MlResult(Bls12_381MlResult::from_bytes(vec![1, 2])),
+        );
+        assert_ne!(
+            Constant::Bls12_381MlResult(Bls12_381MlResult::from_bytes(vec![1, 2])),
+            Constant::Bls12_381MlResult(Bls12_381MlResult::from_bytes(vec![1, 3])),
+        );
+
+        let mut tokens1 = BTreeMap::new();
+        tokens1.insert(b"tok".to_vec(), 5);
+        let mut map1 = BTreeMap::new();
+        map1.insert(b"pol".to_vec(), tokens1);
+        let val1 = Constant::Value(Value(map1.clone()));
+        let val1_copy = Constant::Value(Value(map1));
+        assert_eq!(val1, val1_copy);
+        assert_ne!(val1, Constant::Value(Value::empty()));
+    }
+
+    #[test]
+    fn constant_clone_preserves_multi_element_order_and_nesting() {
+        let list = Constant::List(
+            Arc::new(Type::Integer),
+            vec![
+                Constant::Integer(IBig::from(1)),
+                Constant::Integer(IBig::from(2)),
+                Constant::Integer(IBig::from(3)),
+            ],
+        );
+        let cloned_list = list.clone();
+        assert_eq!(cloned_list, list);
+        match &cloned_list {
+            Constant::List(_, items) => {
+                assert_eq!(items.len(), 3);
+                assert_eq!(items[0], Constant::Integer(IBig::from(1)));
+                assert_eq!(items[1], Constant::Integer(IBig::from(2)));
+                assert_eq!(items[2], Constant::Integer(IBig::from(3)));
+            }
+            other => panic!("expected Constant::List, got {other:?}"),
+        }
+
+        let arr = Constant::Array(
+            Arc::new(Type::String),
+            vec![
+                Constant::String("a".into()),
+                Constant::String("b".into()),
+                Constant::String("c".into()),
+            ],
+        );
+        let cloned_arr = arr.clone();
+        assert_eq!(cloned_arr, arr);
+        match &cloned_arr {
+            Constant::Array(_, items) => {
+                assert_eq!(items.len(), 3);
+                assert_eq!(items[0], Constant::String("a".into()));
+                assert_eq!(items[1], Constant::String("b".into()));
+                assert_eq!(items[2], Constant::String("c".into()));
+            }
+            other => panic!("expected Constant::Array, got {other:?}"),
+        }
+
+        let nested = Constant::List(
+            Arc::new(Type::Pair(
+                Arc::new(Type::Integer),
+                Arc::new(Type::Array(Arc::new(Type::ByteString))),
+            )),
+            (1u8..=3)
+                .map(|k| {
+                    Constant::Pair(
+                        Box::new(Constant::Integer(IBig::from(k))),
+                        Box::new(Constant::Array(
+                            Arc::new(Type::ByteString),
+                            vec![
+                                Constant::ByteString(vec![k]),
+                                Constant::ByteString(vec![k + 10]),
+                            ],
+                        )),
+                    )
+                })
+                .collect(),
+        );
+        let cloned_nested = nested.clone();
+        assert_eq!(cloned_nested, nested);
+        match &cloned_nested {
+            Constant::List(_, items) => {
+                assert_eq!(items.len(), 3);
+                for (idx, item) in items.iter().enumerate() {
+                    let k = (idx + 1) as u8;
+                    match item {
+                        Constant::Pair(fst, snd) => {
+                            assert_eq!(**fst, Constant::Integer(IBig::from(k)));
+                            match snd.as_ref() {
+                                Constant::Array(_, bytes) => {
+                                    assert_eq!(bytes.len(), 2);
+                                    assert_eq!(bytes[0], Constant::ByteString(vec![k]));
+                                    assert_eq!(bytes[1], Constant::ByteString(vec![k + 10]));
+                                }
+                                other => panic!("expected Constant::Array, got {other:?}"),
+                            }
+                        }
+                        other => panic!("expected Constant::Pair, got {other:?}"),
+                    }
+                }
+            }
+            other => panic!("expected Constant::List, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn constant_ty_preserves_asymmetric_nested_pair_structure() {
+        let nested = Constant::Pair(
+            Box::new(Constant::Pair(
+                Box::new(Constant::Pair(
+                    Box::new(Constant::Integer(IBig::from(1))),
+                    Box::new(Constant::Unit),
+                )),
+                Box::new(Constant::ByteString(vec![2])),
+            )),
+            Box::new(Constant::Pair(
+                Box::new(Constant::Bool(true)),
+                Box::new(Constant::List(
+                    Arc::new(Type::Data),
+                    vec![Constant::Data(PlutusData::BigInt(BigInt::Int(Int::from(
+                        3,
+                    ))))],
+                )),
+            )),
+        );
+        let expected = Type::Pair(
+            Arc::new(Type::Pair(
+                Arc::new(Type::Pair(Arc::new(Type::Integer), Arc::new(Type::Unit))),
+                Arc::new(Type::ByteString),
+            )),
+            Arc::new(Type::Pair(
+                Arc::new(Type::Bool),
+                Arc::new(Type::List(Arc::new(Type::Data))),
+            )),
+        );
+        assert_eq!(nested.ty(), expected);
+
+        let left_assoc = Constant::Pair(
+            Box::new(Constant::Pair(
+                Box::new(Constant::Integer(IBig::from(1))),
+                Box::new(Constant::Bool(true)),
+            )),
+            Box::new(Constant::Unit),
+        );
+        let right_assoc = Constant::Pair(
+            Box::new(Constant::Integer(IBig::from(1))),
+            Box::new(Constant::Pair(
+                Box::new(Constant::Bool(true)),
+                Box::new(Constant::Unit),
+            )),
+        );
+        assert_eq!(
+            left_assoc.ty(),
+            Type::Pair(
+                Arc::new(Type::Pair(Arc::new(Type::Integer), Arc::new(Type::Bool))),
+                Arc::new(Type::Unit),
+            )
+        );
+        assert_eq!(
+            right_assoc.ty(),
+            Type::Pair(
+                Arc::new(Type::Integer),
+                Arc::new(Type::Pair(Arc::new(Type::Bool), Arc::new(Type::Unit))),
+            )
+        );
+        assert_ne!(left_assoc.ty(), right_assoc.ty());
     }
 
     #[test]
@@ -544,20 +1296,30 @@ mod tests {
             let t1 = build_mixed(depth, Term::Var(1));
             let t2 = build_mixed(depth, Term::Var(1));
             let t3 = build_mixed(depth, Term::Var(2));
-            let mut scrutinee_chain = Term::Error;
-            for _ in 0..depth {
-                scrutinee_chain = Term::Case {
-                    scrutinee: Arc::new(scrutinee_chain),
-                    branches: Vec::new(),
-                };
-            }
+            let build_scrutinee_chain = |leaf: Term| {
+                let mut chain = leaf;
+                for _ in 0..depth {
+                    chain = Term::Case {
+                        scrutinee: Arc::new(chain),
+                        branches: Vec::new(),
+                    };
+                }
+                chain
+            };
+            let scrutinee_chain = build_scrutinee_chain(Term::Error);
+            let scrutinee_chain2 = build_scrutinee_chain(Term::Error);
+            let scrutinee_chain3 = build_scrutinee_chain(Term::Var(1));
 
             assert_eq!(t1, t2);
             assert_ne!(t1, t3);
             assert_eq!(t1, t1.clone());
             assert!(format!("{t1:?}").contains("Var(1)"));
+            assert_eq!(scrutinee_chain, scrutinee_chain2);
+            assert_ne!(scrutinee_chain, scrutinee_chain3);
             assert!(format!("{scrutinee_chain:?}").contains("Error"));
 
+            drop(scrutinee_chain3);
+            drop(scrutinee_chain2);
             drop(scrutinee_chain);
             drop(t3);
             drop(t2);
@@ -594,17 +1356,60 @@ mod tests {
             drop(ty2);
             drop(ty1);
 
+            // Deep right-nested Type::Pair (eq/hash/debug/drop)
+            let build_right_pair_type = |leaf: Type| {
+                let mut ty = leaf;
+                for _ in 0..depth {
+                    ty = Type::Pair(Arc::new(Type::Unit), Arc::new(ty));
+                }
+                ty
+            };
+            let rpair1 = build_right_pair_type(Type::Integer);
+            let rpair2 = build_right_pair_type(Type::Integer);
+            let rpair3 = build_right_pair_type(Type::Bool);
+            assert_eq!(rpair1, rpair2);
+            assert_ne!(rpair1, rpair3);
+            assert_eq!(hash_of(&rpair1), hash_of(&rpair2));
+            assert_ne!(hash_of(&rpair1), hash_of(&rpair3));
+            assert!(format!("{rpair1:?}").contains("Integer"));
+            drop(rpair3);
+            drop(rpair2);
+            drop(rpair1);
+
             // Deep Constant::List (nested typed chain + debug/clone/eq/ty/drop)
-            let mut list_ty = Arc::new(Type::Integer);
-            let mut typed_list = Constant::Integer(IBig::from(1));
-            for _ in 0..depth {
-                typed_list = Constant::List(Arc::clone(&list_ty), vec![typed_list]);
-                list_ty = Arc::new(Type::List(list_ty));
-            }
+            let build_typed_list = |leaf_ty: Type, leaf: Constant| {
+                let mut list_ty = Arc::new(leaf_ty);
+                let mut typed_list = leaf;
+                for _ in 0..depth {
+                    typed_list = Constant::List(Arc::clone(&list_ty), vec![typed_list]);
+                    list_ty = Arc::new(Type::List(list_ty));
+                }
+                (typed_list, list_ty)
+            };
+            let (typed_list, list_ty) =
+                build_typed_list(Type::Integer, Constant::Integer(IBig::from(1)));
+            let (typed_list2, list_ty2) =
+                build_typed_list(Type::Integer, Constant::Integer(IBig::from(1)));
+            let (typed_list3, list_ty3) =
+                build_typed_list(Type::Integer, Constant::Integer(IBig::from(2)));
+            let (typed_list_bool, list_ty_bool) =
+                build_typed_list(Type::Bool, Constant::Bool(true));
             assert_eq!(typed_list.ty(), *list_ty);
             let typed_list_clone = typed_list.clone();
             assert_eq!(typed_list, typed_list_clone);
+            assert_eq!(typed_list, typed_list2);
+            assert_ne!(typed_list, typed_list3);
+            assert_ne!(typed_list, typed_list_bool);
+            let typed_list_debug = format!("{typed_list:?}");
+            assert!(typed_list_debug.len() < 1024 * 1024);
+            assert!(typed_list_debug.contains("Integer(1)"));
             drop(typed_list_clone);
+            drop(typed_list_bool);
+            drop(list_ty_bool);
+            drop(typed_list3);
+            drop(list_ty3);
+            drop(typed_list2);
+            drop(list_ty2);
             drop(typed_list);
             drop(list_ty);
 
@@ -648,15 +1453,25 @@ mod tests {
                 }
                 pair
             };
+            let mut expected_pair_ty = Type::Integer;
+            for i in 0..depth {
+                expected_pair_ty = if i % 2 == 0 {
+                    Type::Pair(Arc::new(expected_pair_ty), Arc::new(Type::Unit))
+                } else {
+                    Type::Pair(Arc::new(Type::Bool), Arc::new(expected_pair_ty))
+                };
+            }
             let pair1 = build_pair(Constant::Integer(IBig::from(1)));
             let pair2 = build_pair(Constant::Integer(IBig::from(2)));
             let pair_ty = pair1.ty();
             let pair2_ty = pair2.ty();
+            assert_eq!(pair_ty, expected_pair_ty);
             assert_eq!(pair_ty, pair2_ty);
             assert_eq!(pair1, pair1.clone());
             assert_ne!(pair1, pair2);
             assert!(format!("{pair1:?}").contains("Integer(1)"));
             assert!(format!("{pair_ty:?}").contains("Integer"));
+            drop(expected_pair_ty);
             drop(pair2_ty);
             drop(pair_ty);
             drop(pair2);
@@ -689,6 +1504,30 @@ mod tests {
             assert!(format!("{data1:?}").contains("BigInt"));
             drop(data2);
             drop(data1);
+
+            // Deep Constant::Data(PlutusData::Map) nested in key position
+            let build_map_key_data = |leaf: PlutusData| {
+                let mut data = leaf;
+                for i in 0..depth {
+                    let entry = vec![(data, PlutusData::BigInt(BigInt::Int(Int::from(0))))];
+                    data = if i % 2 == 0 {
+                        PlutusData::Map(KeyValuePairs::Def(entry))
+                    } else {
+                        PlutusData::Map(KeyValuePairs::Indef(entry))
+                    };
+                }
+                Constant::Data(data)
+            };
+            let map_key1 = build_map_key_data(PlutusData::BigInt(BigInt::Int(Int::from(1))));
+            let map_key2 = build_map_key_data(PlutusData::BigInt(BigInt::Int(Int::from(1))));
+            let map_key3 = build_map_key_data(PlutusData::BigInt(BigInt::Int(Int::from(2))));
+            assert_eq!(map_key1, map_key2);
+            assert_eq!(map_key1, map_key1.clone());
+            assert_ne!(map_key1, map_key3);
+            assert!(format!("{map_key1:?}").contains("BigInt"));
+            drop(map_key3);
+            drop(map_key2);
+            drop(map_key1);
         });
     }
 }
