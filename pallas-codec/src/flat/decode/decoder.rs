@@ -60,12 +60,8 @@ impl<'b> Decoder<'b> {
     /// Decode a single bit of the buffer to get a bool.
     /// We mask out a single bit of the buffer based on used bits.
     /// and check if it is 0 for false or 1 for true.
-    // TODO: use bit() instead of this custom implementation.
     pub fn bool(&mut self) -> Result<bool, Error> {
-        let current_byte = self.buffer[self.pos];
-        let b = 0 != (current_byte & (128 >> self.used_bits));
-        self.increment_buffer_by_bit();
-        Ok(b)
+        self.bit()
     }
 
     /// Decode a byte from the buffer.
@@ -182,6 +178,63 @@ impl<'b> Decoder<'b> {
         Ok(BigUint::from_radix_le(&groups, 128).expect("every group is below 128"))
     }
 
+    /// Decode a 64-bit unsigned integer encoded as 7-bit little-endian groups
+    /// with continuation high bits (matching `PlutusCore.Flat.Decoder.Strict.dWord64`).
+    ///
+    /// Rejects encodings with more than 10 groups or whose 10th group carries
+    /// bits above bit 63.
+    pub fn word64(&mut self) -> Result<u64, Error> {
+        let mut value: u64 = 0;
+        for shift in (0..63).step_by(7) {
+            let byte = self.bits8(8)?;
+            value |= u64::from(byte & 0x7f) << shift;
+            if byte & 0x80 == 0 {
+                return Ok(value);
+            }
+        }
+        let last = self.bits8(8)?;
+        if last & 0x80 != 0 || (last & 0x7f) > 1 {
+            return Err(Error::Message(
+                "unsigned integer overflows 64 bits".to_string(),
+            ));
+        }
+        Ok(value | (u64::from(last & 0x7f) << 63))
+    }
+
+    /// Decode an arbitrary-precision unsigned integer (flat `Natural`) as
+    /// little-endian base-256 bytes.
+    ///
+    /// Reads 7-bit little-endian groups until a group has its high continuation
+    /// bit cleared and packs them into bytes in linear time.
+    pub fn natural_le_bytes(&mut self) -> Result<Vec<u8>, Error> {
+        let mut out = Vec::new();
+        let mut acc: u16 = 0;
+        let mut bits: u32 = 0;
+        loop {
+            let byte = self.bits8(8)?;
+            acc |= u16::from(byte & 0x7f) << bits;
+            bits += 7;
+            if bits >= 8 {
+                out.push(acc as u8);
+                acc >>= 8;
+                bits -= 8;
+            }
+            if byte & 0x80 == 0 {
+                break;
+            }
+        }
+        if acc != 0 {
+            out.push(acc as u8);
+        }
+        Ok(out)
+    }
+
+    /// Returns `true` when every byte and bit of the input buffer has been
+    /// consumed and the decoder sits at the end byte boundary.
+    pub fn is_exhausted(&self) -> bool {
+        self.pos == self.buffer.len() && self.used_bits == 0
+    }
+
     /// Decode a list of items with a decoder function.
     /// This is byte alignment agnostic.
     /// Decode a bit from the buffer.
@@ -229,7 +282,7 @@ impl<'b> Decoder<'b> {
     /// If the bit was 1 then return true.
     /// Otherwise return false.
     /// Throws EndOfBuffer error if used at the end of the array.
-    fn bit(&mut self) -> Result<bool, Error> {
+    pub fn bit(&mut self) -> Result<bool, Error> {
         if self.pos >= self.buffer.len() {
             return Err(Error::EndOfBuffer);
         }
@@ -353,5 +406,68 @@ impl<'b> Decoder<'b> {
         } else {
             self.used_bits += 1;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bool_and_bit_error_at_eof() {
+        let mut d = Decoder::new(&[]);
+        assert!(d.is_exhausted());
+        assert!(matches!(d.bool(), Err(Error::EndOfBuffer)));
+        assert!(matches!(d.bit(), Err(Error::EndOfBuffer)));
+
+        let mut d = Decoder::new(&[0b1010_0001]);
+        assert!(!d.is_exhausted());
+        assert!(d.bit().unwrap());
+        assert!(!d.bool().unwrap());
+        assert!(d.bit().unwrap());
+        d.filler().unwrap();
+        assert!(d.is_exhausted());
+        assert!(matches!(d.bool(), Err(Error::EndOfBuffer)));
+    }
+
+    #[test]
+    fn word64_decodes_bounds_and_rejects_overflow() {
+        let mut d = Decoder::new(&[0x00]);
+        assert_eq!(d.word64().unwrap(), 0);
+        assert!(d.is_exhausted());
+
+        // u64::MAX = 9 groups of 0xff followed by 0x01.
+        let max_bytes = [0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01];
+        let mut d = Decoder::new(&max_bytes);
+        assert_eq!(d.word64().unwrap(), u64::MAX);
+        assert!(d.is_exhausted());
+
+        // 2^64 = 9 groups of 0x80 followed by 0x02 -> overflow.
+        let overflow_10th = [0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x02];
+        let mut d = Decoder::new(&overflow_10th);
+        assert!(d.word64().is_err());
+
+        // 11 groups -> overflow even if all payload bits are zero.
+        let too_many_groups = [
+            0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x00,
+        ];
+        let mut d = Decoder::new(&too_many_groups);
+        assert!(d.word64().is_err());
+    }
+
+    #[test]
+    fn natural_le_bytes_decodes_values_and_trailing_zero_groups() {
+        let mut d = Decoder::new(&[0x00]);
+        assert_eq!(d.natural_le_bytes().unwrap(), Vec::<u8>::new());
+
+        // 108642 = 0x01a862 -> groups 0xe2, 0xd0, 0x06.
+        let mut d = Decoder::new(&[0xe2, 0xd0, 0x06]);
+        assert_eq!(d.natural_le_bytes().unwrap(), vec![0x62, 0xa8, 0x01]);
+
+        // 1 with trailing zero groups -> [0x01, 0x00] (numerically 1).
+        let mut d = Decoder::new(&[0x81, 0x80, 0x00]);
+        let bytes = d.natural_le_bytes().unwrap();
+        assert_eq!(bytes[0], 1);
+        assert!(bytes[1..].iter().all(|&b| b == 0));
     }
 }

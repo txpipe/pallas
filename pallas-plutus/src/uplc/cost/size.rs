@@ -1184,7 +1184,7 @@ mod tests {
             4
         );
         assert_eq!(
-            Constant::Pair(Box::new(Constant::Unit), Box::new(Constant::Unit)).memory_usage(),
+            Constant::Pair(Arc::new(Constant::Unit), Arc::new(Constant::Unit)).memory_usage(),
             i64::MAX
         );
         assert_eq!(
