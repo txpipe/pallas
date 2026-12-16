@@ -320,4 +320,134 @@ mod tests {
             .count();
         assert_eq!(poly_count, expected.len());
     }
+
+    #[test]
+    fn reference_table_pins_all_106_builtins_tags_forces_and_arities() {
+        use DefaultFunction::*;
+
+        // Independent table from PlutusCore.Default.Builtins (tag 1.73.0.0):
+        // (flat_tag, variant, force_count, value_arity).
+        let reference: &[(u8, DefaultFunction, usize, usize)] = &[
+            (0, AddInteger, 0, 2),
+            (1, SubtractInteger, 0, 2),
+            (2, MultiplyInteger, 0, 2),
+            (3, DivideInteger, 0, 2),
+            (4, QuotientInteger, 0, 2),
+            (5, RemainderInteger, 0, 2),
+            (6, ModInteger, 0, 2),
+            (7, EqualsInteger, 0, 2),
+            (8, LessThanInteger, 0, 2),
+            (9, LessThanEqualsInteger, 0, 2),
+            (10, AppendByteString, 0, 2),
+            (11, ConsByteString, 0, 2),
+            (12, SliceByteString, 0, 3),
+            (13, LengthOfByteString, 0, 1),
+            (14, IndexByteString, 0, 2),
+            (15, EqualsByteString, 0, 2),
+            (16, LessThanByteString, 0, 2),
+            (17, LessThanEqualsByteString, 0, 2),
+            (18, Sha2_256, 0, 1),
+            (19, Sha3_256, 0, 1),
+            (20, Blake2b256, 0, 1),
+            (21, VerifyEd25519Signature, 0, 3),
+            (22, AppendString, 0, 2),
+            (23, EqualsString, 0, 2),
+            (24, EncodeUtf8, 0, 1),
+            (25, DecodeUtf8, 0, 1),
+            (26, IfThenElse, 1, 3),
+            (27, ChooseUnit, 1, 2),
+            (28, Trace, 1, 2),
+            (29, FstPair, 2, 1),
+            (30, SndPair, 2, 1),
+            (31, ChooseList, 2, 3),
+            (32, MkCons, 1, 2),
+            (33, HeadList, 1, 1),
+            (34, TailList, 1, 1),
+            (35, NullList, 1, 1),
+            (36, ChooseData, 1, 6),
+            (37, ConstrData, 0, 2),
+            (38, MapData, 0, 1),
+            (39, ListData, 0, 1),
+            (40, IData, 0, 1),
+            (41, BData, 0, 1),
+            (42, UnConstrData, 0, 1),
+            (43, UnMapData, 0, 1),
+            (44, UnListData, 0, 1),
+            (45, UnIData, 0, 1),
+            (46, UnBData, 0, 1),
+            (47, EqualsData, 0, 2),
+            (48, MkPairData, 0, 2),
+            (49, MkNilData, 0, 1),
+            (50, MkNilPairData, 0, 1),
+            (51, SerialiseData, 0, 1),
+            (52, VerifyEcdsaSecp256k1Signature, 0, 3),
+            (53, VerifySchnorrSecp256k1Signature, 0, 3),
+            (54, Bls12_381G1Add, 0, 2),
+            (55, Bls12_381G1Neg, 0, 1),
+            (56, Bls12_381G1ScalarMul, 0, 2),
+            (57, Bls12_381G1Equal, 0, 2),
+            (58, Bls12_381G1Compress, 0, 1),
+            (59, Bls12_381G1Uncompress, 0, 1),
+            (60, Bls12_381G1HashToGroup, 0, 2),
+            (61, Bls12_381G2Add, 0, 2),
+            (62, Bls12_381G2Neg, 0, 1),
+            (63, Bls12_381G2ScalarMul, 0, 2),
+            (64, Bls12_381G2Equal, 0, 2),
+            (65, Bls12_381G2Compress, 0, 1),
+            (66, Bls12_381G2Uncompress, 0, 1),
+            (67, Bls12_381G2HashToGroup, 0, 2),
+            (68, Bls12_381MillerLoop, 0, 2),
+            (69, Bls12_381MulMlResult, 0, 2),
+            (70, Bls12_381FinalVerify, 0, 2),
+            (71, Keccak256, 0, 1),
+            (72, Blake2b224, 0, 1),
+            (73, IntegerToByteString, 0, 3),
+            (74, ByteStringToInteger, 0, 2),
+            (75, AndByteString, 0, 3),
+            (76, OrByteString, 0, 3),
+            (77, XorByteString, 0, 3),
+            (78, ComplementByteString, 0, 1),
+            (79, ReadBit, 0, 2),
+            (80, WriteBits, 0, 3),
+            (81, ReplicateByte, 0, 2),
+            (82, ShiftByteString, 0, 2),
+            (83, RotateByteString, 0, 2),
+            (84, CountSetBits, 0, 1),
+            (85, FindFirstSetBit, 0, 1),
+            (86, Ripemd160, 0, 1),
+            (87, ExpModInteger, 0, 3),
+            (88, DropList, 1, 2),
+            (89, LengthOfArray, 1, 1),
+            (90, ListToArray, 1, 1),
+            (91, IndexArray, 1, 2),
+            (92, Bls12_381G1MultiScalarMul, 0, 2),
+            (93, Bls12_381G2MultiScalarMul, 0, 2),
+            (94, InsertCoin, 0, 4),
+            (95, LookupCoin, 0, 3),
+            (96, UnionValue, 0, 2),
+            (97, ValueContains, 0, 2),
+            (98, ValueData, 0, 1),
+            (99, UnValueData, 0, 1),
+            (100, ScaleValue, 0, 2),
+            (101, MultiIndexArray, 1, 2),
+            (102, Policies, 0, 1),
+            (103, AssetCount, 0, 1),
+            (104, KeepPolicies, 0, 2),
+            (105, DropPolicies, 0, 2),
+        ];
+
+        assert_eq!(DefaultFunction::ALL.len(), 106);
+        assert_eq!(reference.len(), 106);
+
+        for (index, &(tag, fun, forces, arity)) in reference.iter().enumerate() {
+            assert_eq!(usize::from(tag), index);
+            assert_eq!(DefaultFunction::ALL[index], fun);
+            assert_eq!(fun.tag(), tag, "{fun} tag");
+            assert_eq!(DefaultFunction::try_from(tag), Ok(fun), "tag {tag}");
+            assert_eq!(fun.force_count(), forces, "{fun} force_count");
+            assert_eq!(fun.arity(), arity, "{fun} arity");
+        }
+
+        assert_eq!(DefaultFunction::try_from(106), Err(UnknownBuiltinTag(106)));
+    }
 }
