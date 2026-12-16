@@ -606,6 +606,8 @@ mod tests {
         for (script, first) in [
             ("8201829f040000ff820500".into(), InvalidBefore(0)),
             ("82018283040000820500".into(), InvalidBefore(0)),
+            ("82018284030080820400820500".into(), ScriptNOfK(0, vec![])),
+            (format!("82018283068200{key}00820500"), guard()),
             (format!("82018282069f00{key}00ff820500"), guard()),
             (format!("82018282068300{key}00820500"), guard()),
             (format!("8201829f068200{key}00ff820500"), guard()),
@@ -628,6 +630,7 @@ mod tests {
             "82069fff".into(),
             "82069f00ff".into(),
             "82068100".into(),
+            format!("82068100{key}"),
             format!("82069f00{key}"),
             format!("82069f02{key}ff"),
             format!("82068202{key}"),
