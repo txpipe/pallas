@@ -44,6 +44,7 @@ sk_clone_enabled = []
 kes = ["rand", "rand_chacha", "serde_with", "ed25519-dalek", "zeroize"]
 relaxed = []
 bls12-381 = ["dep:blst"]
+bls12-381-portable = ["bls12-381", "blst/portable"]
 
 [[bench]]
 harness = false

@@ -49,7 +49,12 @@
 //! - `relaxed` — relax some validation checks; useful when round-tripping
 //!   non-canonical historical artifacts.
 //! - `bls12-381` — pulls in the `bls12_381` module and its BLS12-381 curve
-//!   and pairing primitives backed by `blst`.
+//!   and pairing primitives backed by `blst`. On `x86_64`, `blst` detects
+//!   host ADX support at compile time unless `RUSTFLAGS="-C target-cpu=x86-64"`
+//!   or `bls12-381-portable` is used.
+//! - `bls12-381-portable` — enables `bls12-381` with `blst`'s `portable`
+//!   feature for binaries portable across `x86_64` CPUs without ADX
+//!   (incompatible with `blst/force-adx`).
 //!
 //! # Usage as part of `pallas`
 //!

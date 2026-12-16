@@ -4,6 +4,14 @@
 //! [`MlResult`], compressed point serialization (Zcash format), RFC 9380
 //! hash-to-curve, multi-scalar multiplication, and optimal Ate pairing checks,
 //! backed by `blst`.
+//!
+//! # Portability
+//!
+//! By default on `x86_64`, `blst` probes the build host for ADX instructions
+//! and emits them unconditionally, which crashes with `SIGILL` on older CPUs
+//! or VMs without ADX. For portable binaries, enable the `bls12-381-portable`
+//! feature (forwards `blst/portable`, incompatible with `blst/force-adx`) or
+//! build with `RUSTFLAGS="-C target-cpu=x86-64"`.
 
 use std::fmt;
 
