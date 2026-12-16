@@ -108,9 +108,11 @@ pub(crate) fn eq<S: NativeScript>(left: &S, right: &S) -> bool {
     eq_tree(left, right, S::same_node)
 }
 
-/// Implements an era's native script enum, the six Shelley variants and any era leaves listed with their variant index.
+/// Implements an era's native script enum, the six Shelley variants and any era leaves.
+///
+/// Each era leaf holds one field and is listed as `index => Variant(decode)`, where `decode` reads that field.
 macro_rules! impl_native_script {
-    ($script:ident $({ $( $index:literal => $leaf:ident($leaf_ty:ty) ),* $(,)? })?) => {
+    ($script:ident $({ $( $index:literal => $leaf:ident($decode:path) ),* $(,)? })?) => {
         impl pallas_codec::tree::TreeNode for $script {
             fn children(&self) -> &[Self] {
                 match self {
@@ -139,7 +141,7 @@ macro_rules! impl_native_script {
                     3 => Self::ScriptNOfK(d.decode_with(ctx)?, Vec::new()),
                     4 => Self::InvalidBefore(d.decode_with(ctx)?),
                     5 => Self::InvalidHereafter(d.decode_with(ctx)?),
-                    $($( $index => Self::$leaf(d.decode_with::<C, $leaf_ty>(ctx)?), )*)?
+                    $($( $index => Self::$leaf($decode(d, ctx)?), )*)?
                     _ => return Ok(None),
                 }))
             }
