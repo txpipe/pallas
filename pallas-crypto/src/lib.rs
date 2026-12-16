@@ -18,11 +18,14 @@
 //!
 //! # Overview
 //!
-//! - [`hash`] — `Hash<N>` and `Hasher<N>` over Blake2b. The const generic is
-//!   in bits, so `Hasher::<224>` and `Hasher::<256>` cover the common
-//!   Cardano digest sizes.
+//! - [`hash`] — `Hash<N>` and `Hasher<N>` over Blake2b, plus one-shot
+//!   [`hash::digest`] functions (SHA2-256, SHA3-256, Keccak-256, RIPEMD-160).
+//!   The const generic on `Hasher<N>` is in bits, so `Hasher::<224>` and
+//!   `Hasher::<256>` cover the common Cardano digest sizes.
 //! - [`key::ed25519`] — regular and extended Ed25519 key pairs, signing and
 //!   verification.
+//! - `key::secp256k1` — ECDSA and BIP-340 Schnorr signature verification
+//!   (feature `secp256k1`).
 //! - `kes` — KES (Key Evolving Signature) primitives used by block
 //!   producers (feature `kes`).
 //! - [`nonce`] — epoch / chain-nonce evolution helpers.
@@ -38,7 +41,7 @@
 //! - [ ] BIP39 mnemonics
 //! - [x] VRF
 //! - [x] KES
-//! - [ ] SECP256k1
+//! - [x] SECP256k1
 //! - [x] Nonce calculations
 //!
 //! # Feature flags
@@ -47,6 +50,8 @@
 //!   Signature) primitives.
 //! - `relaxed` — relax some validation checks; useful when round-tripping
 //!   non-canonical historical artifacts.
+//! - `secp256k1` — pulls in `key::secp256k1` for ECDSA and BIP-340 Schnorr
+//!   signature verification.
 //!
 //! # Usage as part of `pallas`
 //!
