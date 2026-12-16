@@ -75,7 +75,7 @@ models is exercised by no fixture and is modelled from the CDDL alone.
 | dijkstra15.block | none | none | none | none | none | 0 | present | present |
 | dijkstra-rc-2026w42-7.block | 0, 1, 2 | 0 | map, array | none | tagged | 1 | nil | nil |
 | dijkstra-rc-2026w42-11.block | none | none | none | none | none | 0 | present | nil |
-| dijkstra16.block | 0, 1, 2 | 0 | array | none | tagged | 0 | absent | absent |
+| dijkstra16.block | 0, 1, 2 | 0 | array | none | tagged | 0 | nil | absent |
 
 ## A certifying block from local ChainSync
 

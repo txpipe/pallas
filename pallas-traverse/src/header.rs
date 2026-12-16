@@ -325,6 +325,10 @@ mod tests {
             "a ten field Dijkstra header has no certificate flag"
         );
         assert!(header.eb_references_announcement().is_none());
+
+        let version = header.header_version_info().unwrap();
+        assert_eq!(version.highest_supported_major_version, 12);
+        assert_eq!(version.self_reported_software_tag, 0);
     }
 
     #[cfg(feature = "unstable")]

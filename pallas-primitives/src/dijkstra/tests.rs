@@ -1539,13 +1539,16 @@ fn a_header_body_has_ten_or_twelve_fields_in_either_array_form() {
 
     for indefinite in [false, true] {
         for count in 0..=fields.len() {
-            let bytes = framed(&fields[..count], indefinite);
+            let mut bytes = framed(&fields[..count], indefinite);
+            let end = bytes.len();
+            // The fields left over follow the array, so a short one isn't refused for running out of input.
+            bytes.extend(fields[count..].iter().flatten());
             let mut d = minicbor::Decoder::new(&bytes);
             let decoded: Result<HeaderBody, _> = d.decode();
 
             match (count, decoded) {
                 (10 | 12, Ok(body)) => {
-                    assert_eq!(d.position(), bytes.len(), "{count} fields are read whole");
+                    assert_eq!(d.position(), end, "{count} fields are read whole");
                     assert_eq!(body.leios.is_some(), count == 12);
                     assert_eq!(
                         minicbor::to_vec(&body).unwrap(),
@@ -1597,6 +1600,12 @@ fn a_header_without_the_leios_fields_survives_a_json_round_trip() {
     let header = header_of("dijkstra16");
     assert_eq!(header.header_body.leios, None);
 
+    let value = serde_json::to_value(&header).unwrap();
+    assert_eq!(
+        value["header_body"].get("leios"),
+        Some(&serde_json::Value::Null)
+    );
+
     let json = serde_json::to_string(&header).unwrap();
     let restored: Header = serde_json::from_str(&json).unwrap();
 
@@ -1611,6 +1620,15 @@ fn a_header_with_a_nil_announcement_survives_a_json_round_trip() {
     assert_eq!(
         leios_of(&header).eb_references_announcement,
         crate::Nullable::Null
+    );
+
+    let value = serde_json::to_value(&header).unwrap();
+    assert_eq!(
+        value["header_body"]["leios"],
+        serde_json::json!({
+            "block_body_contains_leios_cert": false,
+            "eb_references_announcement": null,
+        })
     );
 
     let json = serde_json::to_string(&header).unwrap();
