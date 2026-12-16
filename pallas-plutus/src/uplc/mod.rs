@@ -5,9 +5,11 @@
 //! `PlutusCore.Default.Builtins` (Plutus tag `1.73.0.0`).
 
 mod builtin;
+pub mod flat;
 mod traits;
 
 pub use builtin::{DefaultFunction, UnknownBuiltinName, UnknownBuiltinTag};
+pub use flat::{DecodeError, decode_program, decode_script};
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -218,6 +220,17 @@ impl Value {
     pub fn as_map(&self) -> &BTreeMap<Vec<u8>, BTreeMap<Vec<u8>, i128>> {
         &self.0
     }
+
+    pub(crate) fn from_validated_map(map: BTreeMap<Vec<u8>, BTreeMap<Vec<u8>, i128>>) -> Self {
+        debug_assert!(map.iter().all(|(currency, tokens)| {
+            currency.len() <= Self::MAX_KEY_LEN
+                && !tokens.is_empty()
+                && tokens
+                    .iter()
+                    .all(|(token, &qty)| token.len() <= Self::MAX_KEY_LEN && qty != 0)
+        }));
+        Self(map)
+    }
 }
 
 /// A constant value in the Plutus Core default universe.
@@ -236,7 +249,7 @@ pub enum Constant {
     /// Homogeneous list, tagged with its element type so empty lists stay typed.
     List(Arc<Type>, Vec<Constant>),
     /// Heterogeneous pair of constants.
-    Pair(Box<Constant>, Box<Constant>),
+    Pair(Arc<Constant>, Arc<Constant>),
     /// Homogeneous array, tagged with its element type so empty arrays stay typed.
     Array(Arc<Type>, Vec<Constant>),
     /// Plutus `Data` value.
@@ -356,7 +369,7 @@ mod tests {
             Type::Array(Arc::new(Type::ByteString))
         );
         assert_eq!(
-            Constant::Pair(Box::new(Constant::Bool(false)), Box::new(Constant::Unit)).ty(),
+            Constant::Pair(Arc::new(Constant::Bool(false)), Arc::new(Constant::Unit)).ty(),
             Type::Pair(Arc::new(Type::Bool), Arc::new(Type::Unit))
         );
         assert_eq!(
@@ -503,11 +516,11 @@ mod tests {
         let list_of_pairs = Constant::List(
             pair_elem_ty,
             vec![Constant::Pair(
-                Box::new(Constant::List(
+                Arc::new(Constant::List(
                     Arc::clone(&int_ty),
                     vec![Constant::Integer(IBig::from(9))],
                 )),
-                Box::new(Constant::Array(
+                Arc::new(Constant::Array(
                     Arc::clone(&bool_ty),
                     vec![Constant::Bool(false)],
                 )),
@@ -592,11 +605,11 @@ mod tests {
                 Arc::new(Type::Array(Arc::new(Type::Bool))),
             )),
             vec![Constant::Pair(
-                Box::new(Constant::List(
+                Arc::new(Constant::List(
                     Arc::new(Type::Integer),
                     vec![Constant::Integer(IBig::from(9))],
                 )),
-                Box::new(Constant::Array(
+                Arc::new(Constant::Array(
                     Arc::new(Type::Bool),
                     vec![Constant::Bool(false)],
                 )),
@@ -682,8 +695,8 @@ mod tests {
         );
 
         let standalone_pair = Constant::Pair(
-            Box::new(Constant::List(Arc::clone(&int_ty), vec![])),
-            Box::new(Constant::Array(Arc::clone(&bool_ty), vec![])),
+            Arc::new(Constant::List(Arc::clone(&int_ty), vec![])),
+            Arc::new(Constant::Array(Arc::clone(&bool_ty), vec![])),
         );
         assert_eq!(
             format!("{standalone_pair:?}"),
@@ -1120,28 +1133,28 @@ mod tests {
 
         // Pair equality and fst/snd inequality.
         let pair_12 = Constant::Pair(
-            Box::new(Constant::Integer(IBig::from(1))),
-            Box::new(Constant::Integer(IBig::from(2))),
+            Arc::new(Constant::Integer(IBig::from(1))),
+            Arc::new(Constant::Integer(IBig::from(2))),
         );
         assert_eq!(
             pair_12,
             Constant::Pair(
-                Box::new(Constant::Integer(IBig::from(1))),
-                Box::new(Constant::Integer(IBig::from(2))),
+                Arc::new(Constant::Integer(IBig::from(1))),
+                Arc::new(Constant::Integer(IBig::from(2))),
             )
         );
         assert_ne!(
             pair_12,
             Constant::Pair(
-                Box::new(Constant::Integer(IBig::from(9))),
-                Box::new(Constant::Integer(IBig::from(2))),
+                Arc::new(Constant::Integer(IBig::from(9))),
+                Arc::new(Constant::Integer(IBig::from(2))),
             )
         );
         assert_ne!(
             pair_12,
             Constant::Pair(
-                Box::new(Constant::Integer(IBig::from(1))),
-                Box::new(Constant::Integer(IBig::from(9))),
+                Arc::new(Constant::Integer(IBig::from(1))),
+                Arc::new(Constant::Integer(IBig::from(9))),
             )
         );
 
@@ -1245,8 +1258,8 @@ mod tests {
             (1u8..=3)
                 .map(|k| {
                     Constant::Pair(
-                        Box::new(Constant::Integer(IBig::from(k))),
-                        Box::new(Constant::Array(
+                        Arc::new(Constant::Integer(IBig::from(k))),
+                        Arc::new(Constant::Array(
                             Arc::new(Type::ByteString),
                             vec![
                                 Constant::ByteString(vec![k]),
@@ -1287,16 +1300,16 @@ mod tests {
     #[test]
     fn constant_ty_preserves_asymmetric_nested_pair_structure() {
         let nested = Constant::Pair(
-            Box::new(Constant::Pair(
-                Box::new(Constant::Pair(
-                    Box::new(Constant::Integer(IBig::from(1))),
-                    Box::new(Constant::Unit),
+            Arc::new(Constant::Pair(
+                Arc::new(Constant::Pair(
+                    Arc::new(Constant::Integer(IBig::from(1))),
+                    Arc::new(Constant::Unit),
                 )),
-                Box::new(Constant::ByteString(vec![2])),
+                Arc::new(Constant::ByteString(vec![2])),
             )),
-            Box::new(Constant::Pair(
-                Box::new(Constant::Bool(true)),
-                Box::new(Constant::List(
+            Arc::new(Constant::Pair(
+                Arc::new(Constant::Bool(true)),
+                Arc::new(Constant::List(
                     Arc::new(Type::Data),
                     vec![Constant::Data(PlutusData::BigInt(BigInt::Int(Int::from(
                         3,
@@ -1317,17 +1330,17 @@ mod tests {
         assert_eq!(nested.ty(), expected);
 
         let left_assoc = Constant::Pair(
-            Box::new(Constant::Pair(
-                Box::new(Constant::Integer(IBig::from(1))),
-                Box::new(Constant::Bool(true)),
+            Arc::new(Constant::Pair(
+                Arc::new(Constant::Integer(IBig::from(1))),
+                Arc::new(Constant::Bool(true)),
             )),
-            Box::new(Constant::Unit),
+            Arc::new(Constant::Unit),
         );
         let right_assoc = Constant::Pair(
-            Box::new(Constant::Integer(IBig::from(1))),
-            Box::new(Constant::Pair(
-                Box::new(Constant::Bool(true)),
-                Box::new(Constant::Unit),
+            Arc::new(Constant::Integer(IBig::from(1))),
+            Arc::new(Constant::Pair(
+                Arc::new(Constant::Bool(true)),
+                Arc::new(Constant::Unit),
             )),
         );
         assert_eq!(
@@ -1649,9 +1662,9 @@ mod tests {
                 let mut pair = leaf;
                 for i in 0..depth {
                     pair = if i % 2 == 0 {
-                        Constant::Pair(Box::new(pair), Box::new(Constant::Unit))
+                        Constant::Pair(Arc::new(pair), Arc::new(Constant::Unit))
                     } else {
-                        Constant::Pair(Box::new(Constant::Bool(true)), Box::new(pair))
+                        Constant::Pair(Arc::new(Constant::Bool(true)), Arc::new(pair))
                     };
                 }
                 pair
