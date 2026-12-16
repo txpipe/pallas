@@ -651,6 +651,36 @@ mod tests {
             "Array(Array(List(Pair(Integer, Bool))), [Array([]), Array(List(Pair(Integer, Unit)), []), Array(List(Pair(Integer, Unit)), []), Array([])])"
         );
 
+        // First-child Pair mismatch leaves the second child queued in `pending`;
+        // subsequent matching elements must still elide without stale pending pairs.
+        let bad_fst_compound = Arc::new(Type::List(Arc::new(Type::Pair(
+            Arc::new(Type::Unit),
+            Arc::new(Type::String),
+        ))));
+        let fst_mismatch_then_match_lists = Constant::List(
+            Arc::new(Type::List(Arc::clone(&expected_compound))),
+            vec![
+                Constant::List(Arc::clone(&bad_fst_compound), vec![]),
+                Constant::List(Arc::clone(&matching_compound), vec![]),
+            ],
+        );
+        assert_eq!(
+            format!("{fst_mismatch_then_match_lists:?}"),
+            "List(List(List(Pair(Integer, Bool))), [List(List(Pair(Unit, String)), []), List([])])"
+        );
+
+        let fst_mismatch_then_match_arrays = Constant::Array(
+            Arc::new(Type::Array(Arc::clone(&expected_compound))),
+            vec![
+                Constant::Array(Arc::clone(&bad_fst_compound), vec![]),
+                Constant::Array(Arc::clone(&matching_compound), vec![]),
+            ],
+        );
+        assert_eq!(
+            format!("{fst_mismatch_then_match_arrays:?}"),
+            "Array(Array(List(Pair(Integer, Bool))), [Array(List(Pair(Unit, String)), []), Array([])])"
+        );
+
         let standalone_pair = Constant::Pair(
             Box::new(Constant::List(Arc::clone(&int_ty), vec![])),
             Box::new(Constant::Array(Arc::clone(&bool_ty), vec![])),

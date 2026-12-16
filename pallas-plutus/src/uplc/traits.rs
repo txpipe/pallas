@@ -1003,6 +1003,22 @@ mod tests {
         )));
         assert!(!cache.eq(&shared_mismatch_l, &shared_mismatch_r));
         assert_eq!(cache.seen.len(), 1);
+
+        // First-child Pair mismatch leaves the second child queued in `pending`;
+        // rollback must clear `pending` so subsequent cache reuse succeeds.
+        let fst_mismatch_l = Type::Pair(Arc::new(Type::Unit), Arc::new(Type::String));
+        let fst_mismatch_r = Type::Pair(Arc::new(Type::Integer), Arc::new(Type::Bool));
+        assert!(!cache.eq(&fst_mismatch_l, &fst_mismatch_r));
+        assert!(cache.pending.is_empty());
+        assert!(cache.added.is_empty());
+        assert_eq!(cache.seen.len(), 1);
+        assert!(cache.eq(&valid_a, &valid_b));
+        let fresh_match_l = Type::Pair(Arc::new(Type::Integer), Arc::new(Type::Bool));
+        let fresh_match_r = Type::Pair(Arc::new(Type::Integer), Arc::new(Type::Bool));
+        assert!(cache.eq(&fresh_match_l, &fresh_match_r));
+        assert!(cache.pending.is_empty());
+        assert!(cache.added.is_empty());
+        assert_eq!(cache.seen.len(), 2);
     }
 
     #[test]
@@ -1023,6 +1039,10 @@ mod tests {
         assert!(cache.eq(&dag_a, &dag_b));
         assert_eq!(cache.seen.len(), 40);
         assert!(!cache.eq(&dag_a, &dag_diff));
+        assert!(cache.pending.is_empty());
+        assert!(cache.added.is_empty());
+        assert_eq!(cache.seen.len(), 40);
+        assert!(cache.eq(&dag_a, &dag_b));
         assert_eq!(cache.seen.len(), 40);
 
         let list_a = Constant::List(Arc::clone(&dag_a), Vec::new());
