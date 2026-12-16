@@ -23,7 +23,7 @@ pallas-codec.workspace = true
 rand = { workspace = true, optional = true }
 rand_chacha = { version = "0.10", optional = true }
 serde_with = { workspace = true, optional = true }
-ed25519-dalek = { version = "2", features = ["serde"], optional = true }
+ed25519-dalek = { version = "3", features = ["serde"], optional = true }
 zeroize = { version = "1.8.1", optional = true }
 
 [dev-dependencies]

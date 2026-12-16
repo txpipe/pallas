@@ -15,6 +15,7 @@ authors.workspace = true
 hex.workspace = true
 pallas-crypto.workspace = true
 pallas-codec.workspace = true
+num-bigint = "0.4.4"
 serde = { workspace = true }
 serde_json = { workspace = true, optional = true }
 
