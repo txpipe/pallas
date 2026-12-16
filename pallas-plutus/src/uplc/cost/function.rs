@@ -1866,7 +1866,7 @@ mod tests {
             for x in sizes {
                 for (y, z) in [(1, 100), (100, 1), (100, 100), (2, 250)] {
                     assert_eq!(
-                        model.eval_lazy(&text(x), &text(y), &text(z)),
+                        model.eval_lazy(text(x), text(y), text(z)),
                         model.eval(x, y, z),
                         "{model:?} ({x}, {y}, {z})"
                     );
