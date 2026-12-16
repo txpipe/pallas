@@ -289,11 +289,16 @@ impl Dashboard {
                     let n = eb_tx_count(body.raw_bytes());
                     self.overlay.bodies += 1;
                     self.overlay.bytes += body.raw_bytes().len() as u64;
+                    let mut offered = false;
                     if let Some(row) = self.ebs.get_mut(eb) {
+                        offered = row.stage == EbStage::TxsOffered;
                         row.tx_total = Some(n);
                         row.advance(EbStage::BodyFetched);
                     }
                     tracing::info!(eb = %fmt_eb(eb), bytes = body.raw_bytes().len(), txs = n, "eb body fetched");
+                    if offered && n > 0 {
+                        actions.push(fetch_txs(pid, eb, n));
+                    }
                 }
                 leiosfetch::Response::BlockTxs { txs } => {
                     let bytes: usize = txs.iter().map(|t| t.raw_bytes().len()).sum();
@@ -372,15 +377,7 @@ impl Dashboard {
                     row.advance(EbStage::TxsOffered);
                 }
                 match total {
-                    Some(n) if n > 0 => {
-                        let want = n.min(MAX_TXS_PER_FETCH);
-                        actions.push(Action::FetchEbTxs(
-                            pid.clone(),
-                            eb.clone(),
-                            Bitmaps::all(want),
-                        ));
-                        tracing::info!(eb = %fmt_eb(eb), want, total = n, "txs offered → fetching");
-                    }
+                    Some(n) if n > 0 => actions.push(fetch_txs(pid, eb, n)),
                     _ => {
                         tracing::info!(eb = %fmt_eb(eb), "txs offered (body not yet fetched)");
                     }
@@ -503,6 +500,13 @@ pub fn fmt_eb(eb: &Point) -> String {
         Point::Origin => "origin".to_string(),
         Point::Specific(slot, hash) => format!("{slot}@{}", hex::encode(hash)),
     }
+}
+
+/// Builds the request for the first window of an EB's `n` offered transactions.
+fn fetch_txs(pid: &PeerId, eb: &EbId, n: usize) -> Action {
+    let want = n.min(MAX_TXS_PER_FETCH);
+    tracing::info!(eb = %fmt_eb(eb), want, total = n, "fetching offered txs");
+    Action::FetchEbTxs(pid.clone(), eb.clone(), Bitmaps::all(want))
 }
 
 /// Counts the transactions in an EB body, which is a `{ tx_hash => size }` CBOR
@@ -713,6 +717,32 @@ mod tests {
             leiosnotify::Notification::BlockTxsOffer(id.clone()),
         ));
         assert!(actions.is_empty());
+        assert_eq!(d.ebs[&id].stage, EbStage::TxsOffered);
+    }
+
+    #[test]
+    fn txs_offered_before_the_body_are_fetched_when_the_body_arrives() {
+        let mut d = dash();
+        let pid = pid();
+        let id = eb(7, 0xAB);
+
+        d.apply_event(&InitiatorEvent::EbNotification(
+            pid.clone(),
+            leiosnotify::Notification::BlockOffer(id.clone(), 1),
+        ));
+        d.apply_event(&InitiatorEvent::EbNotification(
+            pid.clone(),
+            leiosnotify::Notification::BlockTxsOffer(id.clone()),
+        ));
+        let actions = d.apply_event(&InitiatorEvent::EbFetched(
+            pid.clone(),
+            id.clone(),
+            leiosfetch::Response::Block(body(12)),
+        ));
+        assert_eq!(
+            actions,
+            vec![Action::FetchEbTxs(pid, id.clone(), Bitmaps::all(12))]
+        );
         assert_eq!(d.ebs[&id].stage, EbStage::TxsOffered);
     }
 

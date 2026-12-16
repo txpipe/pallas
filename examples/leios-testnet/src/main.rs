@@ -26,7 +26,7 @@
 //! RUST_LOG=info cargo run -p leios-testnet --features pallas-network2/unstable
 //! ```
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use pallas_codec::minicbor::{Decoder, data::Type};
@@ -58,150 +58,103 @@ const LEIOS_RELAY: &str = "leios-node.play.dev.cardano.org:3001";
 /// Network magic for the Leios testnet (a nod to CIP-0164).
 const LEIOS_TESTNET_MAGIC: u64 = 164;
 
-/// Chain-sync intersection point to start following from, so we sync near the
-/// tip instead of replaying the chain from origin.
-///
-/// The Musashi testnet resets periodically; if sync stalls or the intersection
-/// is not found, replace this with a current point from the chain.
-const INTERSECT_SLOT: u64 = 2812236;
-const INTERSECT_HASH: &str = "9d8a43aa5ddfa5e2e379ad14b38c3edf98cb6898ed480726fec9da9b68aa3d0e";
+/// Fewest bytes an entry of an EB body takes, 34 for the transaction hash and 1
+/// for the size.
+const MIN_ENTRY_SIZE: usize = 35;
 
-/// How many of an EB's transactions to fetch per request. We only request txs a
-/// peer has offered (so it holds the closure), and bound each request to one
-/// 64-tx bitmap window — requesting a whole large EB at once can exceed the
-/// relay's per-response limits. A real client pages across windows as needed.
-const MAX_TXS_PER_FETCH: usize = 64;
+/// Returns the points chain sync intersects at, the relay's tip first and then
+/// origin, which every chain holds.
+fn sync_start(tip: Point) -> Vec<Point> {
+    vec![tip, Point::Origin]
+}
+
+/// Returns a behavior that proposes v11 to v16 with the testnet magic.
+fn leios_behavior() -> InitiatorBehavior {
+    // The default behavior only proposes a mainnet v13 handshake, which does
+    // not carry the Leios overlay. Swap in a version table that proposes
+    // v11..=v16 with the testnet magic so the peer can negotiate v16 and
+    // enable leios-notify / leios-fetch. The rest of the behavior (chain-sync,
+    // block-fetch, keepalive, ...) is left at its defaults.
+    InitiatorBehavior {
+        handshake: HandshakeBehavior::new(HandshakeConfig {
+            supported_version: VersionTable::v11_and_above_with_query(LEIOS_TESTNET_MAGIC, false),
+        }),
+        ..Default::default()
+    }
+}
+
+/// Returns the tip of the relay's chain, from its answer to an intersection at
+/// origin on a connection of its own.
+async fn relay_tip(peer: PeerId) -> Point {
+    let mut network = Manager::new(TcpInterface::new(), leios_behavior());
+    network.execute(InitiatorCommand::IncludePeer(peer));
+    network.execute(InitiatorCommand::StartSync(vec![Point::Origin]));
+    let mut housekeeping = tokio::time::interval(Duration::from_secs(3));
+
+    loop {
+        select! {
+            _ = housekeeping.tick() => {
+                network.execute(InitiatorCommand::Housekeeping);
+            }
+            evt = network.poll_next() => {
+                if let Some(tip) = evt.and_then(intersection_tip) {
+                    return tip;
+                }
+            }
+        }
+    }
+}
+
+/// Returns the tip of the relay's chain from its answer to an intersection.
+fn intersection_tip(event: InitiatorEvent) -> Option<Point> {
+    match event {
+        InitiatorEvent::IntersectionFound(_, _, tip) => Some(tip.0),
+        _ => None,
+    }
+}
+
+/// Transaction counts of fetched EB bodies and the transaction offers that
+/// arrived before their EB's body.
+#[derive(Default)]
+struct TxRequests {
+    counts: HashMap<EbId, usize>,
+    early_offers: HashSet<EbId>,
+}
+
+impl TxRequests {
+    /// Records an EB's transaction count and returns it when the EB's
+    /// transactions are offered and not yet requested.
+    fn counted(&mut self, eb: EbId, n: usize) -> Option<usize> {
+        let offered = self.early_offers.remove(&eb);
+        self.counts.insert(eb, n);
+        Some(n).filter(|n| offered && *n > 0)
+    }
+
+    /// Records an offer of an EB's transactions and returns the EB's transaction
+    /// count when its body is fetched.
+    fn offered(&mut self, eb: EbId) -> Option<usize> {
+        match self.counts.get(&eb) {
+            Some(n) => Some(*n).filter(|n| *n > 0),
+            None => {
+                self.early_offers.insert(eb);
+                None
+            }
+        }
+    }
+}
 
 struct LeiosNode {
     network: Manager<TcpInterface<AnyMessage>, InitiatorBehavior, AnyMessage>,
     housekeeping_interval: Interval,
-    /// Transaction count per EB, learned by decoding the EB body. Used to size a
-    /// correct tx bitmap when the peer later offers that EB's transactions.
-    eb_tx_counts: HashMap<EbId, usize>,
+    tx_requests: TxRequests,
 }
 
 impl LeiosNode {
     fn new() -> Self {
-        let interface = TcpInterface::new();
-
-        // The default behavior only proposes a mainnet v13 handshake, which does
-        // not carry the Leios overlay. Swap in a version table that proposes
-        // v11..=v16 with the testnet magic so the peer can negotiate v16 and
-        // enable leios-notify / leios-fetch. The rest of the behavior (chain-sync,
-        // block-fetch, keepalive, ...) is left at its defaults.
-        let behavior = InitiatorBehavior {
-            handshake: HandshakeBehavior::new(HandshakeConfig {
-                supported_version: VersionTable::v11_and_above_with_query(
-                    LEIOS_TESTNET_MAGIC,
-                    false,
-                ),
-            }),
-            ..Default::default()
-        };
-
-        let network = Manager::new(interface, behavior);
-
         Self {
-            network,
+            network: Manager::new(TcpInterface::new(), leios_behavior()),
             housekeeping_interval: tokio::time::interval(Duration::from_secs(3)),
-            eb_tx_counts: HashMap::new(),
-        }
-    }
-
-    fn handle_event(&mut self, event: InitiatorEvent) {
-        match event {
-            InitiatorEvent::PeerInitialized(pid, (version, _data)) => {
-                let leios = version >= LEIOS_MIN_VERSION;
-                tracing::info!(%pid, version, leios, "peer initialized");
-                if !leios {
-                    tracing::warn!(
-                        %pid,
-                        version,
-                        min = LEIOS_MIN_VERSION,
-                        "peer negotiated a pre-Leios version; no EBs will be diffused"
-                    );
-                }
-            }
-
-            // --- Praos chain-sync (runs underneath Leios) ---
-            InitiatorEvent::IntersectionFound(pid, point, tip) => {
-                tracing::info!(%pid, ?point, tip = %fmt_eb(&tip.0), "intersection found");
-                self.network.execute(InitiatorCommand::ContinueSync(pid));
-            }
-            InitiatorEvent::BlockHeaderReceived(pid, header, tip) => {
-                tracing::info!(%pid, variant = header.variant, tip_block = tip.1, "header received");
-                self.network.execute(InitiatorCommand::ContinueSync(pid));
-            }
-            InitiatorEvent::RollbackReceived(pid, point, tip) => {
-                tracing::warn!(%pid, ?point, tip_block = tip.1, "rollback received");
-                self.network.execute(InitiatorCommand::ContinueSync(pid));
-            }
-
-            // --- Leios: server-pushed announcements / offers (leios-notify) ---
-            InitiatorEvent::EbNotification(pid, notification) => {
-                self.handle_notification(pid, notification);
-            }
-
-            // --- Leios: pulled bodies / txs (leios-fetch) ---
-            InitiatorEvent::EbFetched(pid, eb, response) => match response {
-                leiosfetch::Response::Block(body) => {
-                    // The EB body is a `{ tx_hash => size }` map; its entry count
-                    // is the EB's transaction count. Remember it so we can size a
-                    // correct tx bitmap once the peer offers the transactions.
-                    let n = eb_tx_count(body.raw_bytes());
-                    tracing::info!(%pid, eb = %fmt_eb(&eb), bytes = body.raw_bytes().len(), txs = n, "EB body fetched");
-                    self.eb_tx_counts.insert(eb, n);
-                }
-                leiosfetch::Response::BlockTxs { txs } => {
-                    let total: usize = txs.iter().map(|tx| tx.raw_bytes().len()).sum();
-                    tracing::info!(%pid, eb = %fmt_eb(&eb), count = txs.len(), bytes = total, "EB transactions fetched");
-                    for (i, tx) in txs.iter().enumerate() {
-                        tracing::debug!(%pid, index = i, bytes = tx.raw_bytes().len(), "  tx");
-                    }
-                }
-            },
-
-            other => {
-                tracing::debug!(?other, "unhandled event");
-            }
-        }
-    }
-
-    fn handle_notification(&mut self, pid: PeerId, notification: leiosnotify::Notification) {
-        match notification {
-            leiosnotify::Notification::BlockOffer(eb_id, size) => {
-                tracing::info!(%pid, eb = %fmt_eb(&eb_id), size, "EB offered → fetching body");
-                // Pull the body to learn the EB's tx count; we fetch the txs
-                // later, when the peer offers them (`BlockTxsOffer`).
-                self.network.execute(InitiatorCommand::FetchEb(pid, eb_id));
-            }
-            leiosnotify::Notification::BlockAnnouncement(raw) => {
-                tracing::info!(%pid, bytes = raw.raw_bytes().len(), "EB announced");
-            }
-            leiosnotify::Notification::BlockTxsOffer(eb_id) => {
-                // The peer signals it holds this EB's transaction closure, so it
-                // can serve a BlockTxsRequest. Requesting txs a peer has NOT
-                // offered makes the prototype relay reset the connection, so we
-                // only fetch in response to this offer, sized from the body's tx
-                // count (learned when we fetched the body).
-                match self.eb_tx_counts.get(&eb_id).copied() {
-                    Some(n) if n > 0 => {
-                        let want = n.min(MAX_TXS_PER_FETCH);
-                        tracing::info!(%pid, eb = %fmt_eb(&eb_id), want, total = n, "txs offered → fetching");
-                        self.network.execute(InitiatorCommand::FetchEbTxs(
-                            pid,
-                            eb_id,
-                            leiosfetch::Bitmaps::all(want),
-                        ));
-                    }
-                    _ => {
-                        tracing::info!(%pid, eb = %fmt_eb(&eb_id), "txs offered (body not yet fetched)");
-                    }
-                }
-            }
-            leiosnotify::Notification::Votes(votes) => {
-                tracing::info!(%pid, count = votes.len(), "votes received");
-            }
+            tx_requests: TxRequests::default(),
         }
     }
 
@@ -213,7 +166,9 @@ impl LeiosNode {
             }
             evt = self.network.poll_next() => {
                 if let Some(evt) = evt {
-                    self.handle_event(evt);
+                    for command in handle_event(&mut self.tx_requests, evt) {
+                        self.network.execute(command);
+                    }
                 }
             }
         }
@@ -226,6 +181,116 @@ impl LeiosNode {
     }
 }
 
+/// Returns the commands that answer a network event.
+fn handle_event(requests: &mut TxRequests, event: InitiatorEvent) -> Vec<InitiatorCommand> {
+    match event {
+        InitiatorEvent::PeerInitialized(pid, (version, _data)) => {
+            let leios = version >= LEIOS_MIN_VERSION;
+            tracing::info!(%pid, version, leios, "peer initialized");
+            if !leios {
+                tracing::warn!(
+                    %pid,
+                    version,
+                    min = LEIOS_MIN_VERSION,
+                    "peer negotiated a pre-Leios version; no EBs will be diffused"
+                );
+            }
+            vec![]
+        }
+
+        // --- Praos chain-sync (runs underneath Leios) ---
+        InitiatorEvent::IntersectionFound(pid, point, tip) => {
+            tracing::info!(%pid, ?point, tip = %fmt_eb(&tip.0), "intersection found");
+            vec![InitiatorCommand::ContinueSync(pid)]
+        }
+        InitiatorEvent::BlockHeaderReceived(pid, header, tip) => {
+            tracing::info!(%pid, variant = header.variant, tip_block = tip.1, "header received");
+            vec![InitiatorCommand::ContinueSync(pid)]
+        }
+        InitiatorEvent::RollbackReceived(pid, point, tip) => {
+            tracing::warn!(%pid, ?point, tip_block = tip.1, "rollback received");
+            vec![InitiatorCommand::ContinueSync(pid)]
+        }
+
+        // --- Leios: server-pushed announcements / offers (leios-notify) ---
+        InitiatorEvent::EbNotification(pid, notification) => {
+            handle_notification(requests, pid, notification)
+        }
+
+        // --- Leios: pulled bodies / txs (leios-fetch) ---
+        InitiatorEvent::EbFetched(pid, eb, response) => match response {
+            leiosfetch::Response::Block(body) => {
+                // The EB body is a `{ tx_hash => size }` map; its entry count
+                // is the EB's transaction count, which sizes the tx bitmap of
+                // the request for the offered transactions.
+                let n = eb_tx_count(body.raw_bytes());
+                tracing::info!(%pid, eb = %fmt_eb(&eb), bytes = body.raw_bytes().len(), txs = n, "EB body fetched");
+                match requests.counted(eb.clone(), n) {
+                    Some(n) => vec![fetch_txs(pid, eb, n)],
+                    None => vec![],
+                }
+            }
+            leiosfetch::Response::BlockTxs { txs } => {
+                let total: usize = txs.iter().map(|tx| tx.raw_bytes().len()).sum();
+                tracing::info!(%pid, eb = %fmt_eb(&eb), count = txs.len(), bytes = total, "EB transactions fetched");
+                for (i, tx) in txs.iter().enumerate() {
+                    tracing::debug!(%pid, index = i, bytes = tx.raw_bytes().len(), "  tx");
+                }
+                vec![]
+            }
+        },
+
+        other => {
+            tracing::debug!(?other, "unhandled event");
+            vec![]
+        }
+    }
+}
+
+/// Returns the commands that answer a leios-notify notification.
+fn handle_notification(
+    requests: &mut TxRequests,
+    pid: PeerId,
+    notification: leiosnotify::Notification,
+) -> Vec<InitiatorCommand> {
+    match notification {
+        leiosnotify::Notification::BlockOffer(eb_id, size) => {
+            tracing::info!(%pid, eb = %fmt_eb(&eb_id), size, "EB offered → fetching body");
+            // Pull the body to learn the EB's tx count; we fetch the txs
+            // later, when the peer offers them (`BlockTxsOffer`).
+            vec![InitiatorCommand::FetchEb(pid, eb_id)]
+        }
+        leiosnotify::Notification::BlockAnnouncement(raw) => {
+            tracing::info!(%pid, bytes = raw.raw_bytes().len(), "EB announced");
+            vec![]
+        }
+        leiosnotify::Notification::BlockTxsOffer(eb_id) => {
+            // The peer signals it holds this EB's transaction closure, so it
+            // can serve a BlockTxsRequest. Requesting txs a peer has NOT
+            // offered makes the prototype relay reset the connection, so we
+            // only fetch once we hold both this offer and the body's tx
+            // count, whichever arrives first.
+            match requests.offered(eb_id.clone()) {
+                Some(n) => vec![fetch_txs(pid, eb_id, n)],
+                None => {
+                    tracing::info!(%pid, eb = %fmt_eb(&eb_id), "txs offered (body not yet fetched)");
+                    vec![]
+                }
+            }
+        }
+        leiosnotify::Notification::Votes(votes) => {
+            tracing::info!(%pid, count = votes.len(), "votes received");
+            vec![]
+        }
+    }
+}
+
+/// Returns the request for every one of an EB's `n` offered transactions.
+fn fetch_txs(pid: PeerId, eb_id: EbId, n: usize) -> InitiatorCommand {
+    tracing::info!(%pid, eb = %fmt_eb(&eb_id), want = n, "fetching offered txs");
+    InitiatorCommand::FetchEbTxs(pid, eb_id, leiosfetch::Bitmaps::all(n))
+}
+
 /// Formats an EB reference (`[slot, hash]`) for logging.
 fn fmt_eb(eb: &Point) -> String {
     match eb {
@@ -234,11 +299,11 @@ fn fmt_eb(eb: &Point) -> String {
     }
 }
 
-/// Counts the transactions in an EB body, which is a `{ tx_hash => size }` CBOR
-/// map — the number of entries is the transaction count.
+/// Counts the transactions in an EB body, the entries of its `{ tx_hash => size }`
+/// CBOR map, up to the most that its length can hold.
 fn eb_tx_count(body: &[u8]) -> usize {
     let mut d = Decoder::new(body);
-    match d.map() {
+    let entries = match d.map() {
         Ok(Some(n)) => n as usize,
         // Indefinite-length map: count key/value pairs until the break marker.
         Ok(None) => {
@@ -252,7 +317,8 @@ fn eb_tx_count(body: &[u8]) -> usize {
             n
         }
         Err(_) => 0,
-    }
+    };
+    entries.min(body.len() / MIN_ENTRY_SIZE)
 }
 
 #[tokio::main]
@@ -266,7 +332,7 @@ async fn main() {
 
     let mut node = LeiosNode::new();
 
-    let peer = LEIOS_RELAY
+    let peer: PeerId = LEIOS_RELAY
         .parse()
         .expect("LEIOS_RELAY should be a valid host:port");
 
@@ -276,16 +342,238 @@ async fn main() {
         "connecting to Leios testnet"
     );
 
+    let tip = relay_tip(peer.clone()).await;
+    tracing::info!(tip = %fmt_eb(&tip), "relay tip read");
+
     node.network.execute(InitiatorCommand::IncludePeer(peer));
-    // Start chain-sync near the tip (not origin) so we follow live blocks without
-    // replaying the whole chain. The Leios overlay diffuses EBs over the same
-    // connection independently of where we are in chain-sync.
-    let intersect = Point::Specific(
-        INTERSECT_SLOT,
-        hex::decode(INTERSECT_HASH).expect("INTERSECT_HASH should be valid hex"),
-    );
+    // The Leios overlay diffuses EBs over the same connection independently of
+    // where we are in chain-sync.
     node.network
-        .execute(InitiatorCommand::StartSync(vec![intersect]));
+        .execute(InitiatorCommand::StartSync(sync_start(tip)));
 
     node.run_forever().await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pallas_codec::minicbor::Encoder;
+    use pallas_network2::protocol::{AnyCbor, chainsync::Tip};
+
+    fn eb() -> EbId {
+        Point::Specific(7, vec![0xAB; 32])
+    }
+
+    fn peer() -> PeerId {
+        PeerId {
+            host: "relay".to_string(),
+            port: 3001,
+        }
+    }
+
+    fn txs_offer(eb: EbId) -> InitiatorEvent {
+        InitiatorEvent::EbNotification(peer(), leiosnotify::Notification::BlockTxsOffer(eb))
+    }
+
+    fn fetched_body(eb: EbId, body: Vec<u8>) -> InitiatorEvent {
+        InitiatorEvent::EbFetched(
+            peer(),
+            eb,
+            leiosfetch::Response::Block(AnyCbor::from_raw_bytes(body)),
+        )
+    }
+
+    fn body_of(n: usize) -> Vec<u8> {
+        let mut e = Encoder::new(Vec::new());
+        e.map(n as u64).unwrap();
+        for i in 0..n {
+            e.bytes(&[i as u8; 32]).unwrap().u32(100).unwrap();
+        }
+        e.into_writer()
+    }
+
+    fn the_one_request(commands: Vec<InitiatorCommand>) -> (PeerId, EbId, leiosfetch::Bitmaps) {
+        match <[InitiatorCommand; 1]>::try_from(commands) {
+            Ok([InitiatorCommand::FetchEbTxs(pid, eb, bitmaps)]) => (pid, eb, bitmaps),
+            other => panic!("expected one FetchEbTxs, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn chain_sync_starts_at_the_tip_and_falls_back_to_origin() {
+        let tip = Point::Specific(1_000, vec![0xCD; 32]);
+        assert_eq!(sync_start(tip.clone()), vec![tip, Point::Origin]);
+    }
+
+    #[test]
+    fn the_tip_is_read_from_an_intersection_at_origin() {
+        let tip = Point::Specific(1_000, vec![0xCD; 32]);
+        let event = InitiatorEvent::IntersectionFound(peer(), Point::Origin, Tip(tip.clone(), 40));
+        assert_eq!(intersection_tip(event), Some(tip));
+    }
+
+    #[test]
+    fn a_body_declaring_more_entries_than_it_holds_requests_nothing() {
+        let body = vec![0xBB, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF];
+        let mut requests = TxRequests::default();
+        handle_event(&mut requests, txs_offer(eb()));
+        let commands = handle_event(&mut requests, fetched_body(eb(), body));
+        assert!(commands.is_empty(), "{commands:?}");
+    }
+
+    #[test]
+    fn an_indefinite_body_of_two_byte_entries_requests_what_its_length_can_hold() {
+        let entries = 64 * usize::from(u16::MAX) + 1;
+        let mut body = vec![0xBF];
+        body.resize(1 + 2 * entries, 0x00);
+        body.push(0xFF);
+        let most = body.len() / 35;
+        let mut requests = TxRequests::default();
+        handle_event(&mut requests, txs_offer(eb()));
+        let commands = handle_event(&mut requests, fetched_body(eb(), body));
+        assert_eq!(
+            the_one_request(commands),
+            (peer(), eb(), leiosfetch::Bitmaps::from_indices(0..most))
+        );
+    }
+
+    #[test]
+    fn an_offer_then_a_body_of_100_sends_one_request_for_all_100() {
+        let mut requests = TxRequests::default();
+        let commands = handle_event(&mut requests, txs_offer(eb()));
+        assert!(commands.is_empty(), "{commands:?}");
+        let commands = handle_event(&mut requests, fetched_body(eb(), body_of(100)));
+        assert_eq!(
+            the_one_request(commands),
+            (peer(), eb(), leiosfetch::Bitmaps::from_indices(0..100))
+        );
+    }
+
+    #[test]
+    fn a_body_of_100_then_an_offer_sends_one_request_for_all_100() {
+        let mut requests = TxRequests::default();
+        let commands = handle_event(&mut requests, fetched_body(eb(), body_of(100)));
+        assert!(commands.is_empty(), "{commands:?}");
+        let commands = handle_event(&mut requests, txs_offer(eb()));
+        assert_eq!(
+            the_one_request(commands),
+            (peer(), eb(), leiosfetch::Bitmaps::from_indices(0..100))
+        );
+    }
+
+    #[test]
+    fn an_offer_before_the_body_requests_nothing() {
+        let mut requests = TxRequests::default();
+        assert_eq!(requests.offered(eb()), None);
+    }
+
+    #[test]
+    fn a_body_before_the_offer_requests_nothing() {
+        let mut requests = TxRequests::default();
+        assert_eq!(requests.counted(eb(), 12), None);
+    }
+
+    #[test]
+    fn an_empty_body_requests_nothing() {
+        let mut requests = TxRequests::default();
+        assert_eq!(requests.offered(eb()), None);
+        assert_eq!(requests.counted(eb(), 0), None);
+        assert_eq!(requests.offered(eb()), None);
+    }
+
+    #[test]
+    fn an_offer_after_the_body_requests_its_count() {
+        let mut requests = TxRequests::default();
+        requests.counted(eb(), 12);
+        assert_eq!(requests.offered(eb()), Some(12));
+    }
+
+    #[test]
+    fn a_body_after_the_offer_requests_its_count() {
+        let mut requests = TxRequests::default();
+        requests.offered(eb());
+        assert_eq!(requests.counted(eb(), 12), Some(12));
+    }
+
+    #[test]
+    fn an_offer_requests_every_transaction_of_a_large_body() {
+        let mut requests = TxRequests::default();
+        requests.counted(eb(), 1534);
+        assert_eq!(requests.offered(eb()), Some(1534));
+    }
+
+    #[test]
+    fn a_large_body_requests_every_offered_transaction() {
+        let mut requests = TxRequests::default();
+        requests.offered(eb());
+        assert_eq!(requests.counted(eb(), 1534), Some(1534));
+    }
+
+    #[test]
+    fn a_late_body_requests_once() {
+        let mut requests = TxRequests::default();
+        requests.offered(eb());
+        requests.counted(eb(), 12);
+        assert_eq!(requests.counted(eb(), 12), None);
+    }
+
+    const W49_BLOCK: &[u8] = include_bytes!("../../../test_data/leios-rc-2026w49/fetch-block.cbor");
+
+    const W49_TXS: &[u8] =
+        include_bytes!("../../../test_data/leios-rc-2026w49/fetch-block-txs.cbor");
+
+    #[test]
+    fn an_offer_before_a_recorded_block_requests_every_delivered_transaction() {
+        use pallas_codec::minicbor;
+        use pallas_codec::utils::{Bytes, KeyValuePairs, TagWrap};
+        use pallas_crypto::hash::{Hash, Hasher};
+
+        let (_, body): (u16, TagWrap<Bytes, 24>) = minicbor::decode(W49_BLOCK).unwrap();
+        let (_, txs): (u16, Vec<TagWrap<Bytes, 24>>) = minicbor::decode(W49_TXS).unwrap();
+        let references: KeyValuePairs<Hash<32>, u32> = minicbor::decode(&body).unwrap();
+        let delivered: Vec<usize> = txs
+            .iter()
+            .map(|tx| {
+                let id = Hasher::<256>::hash(tx);
+                references
+                    .iter()
+                    .position(|(reference, _)| *reference == id)
+                    .expect("each delivered transaction is one of the block's")
+            })
+            .collect();
+        assert_eq!(
+            delivered.last(),
+            Some(&(references.len() - 1)),
+            "fixture precondition"
+        );
+
+        let eb = Point::Specific(765082, Hasher::<256>::hash(&body).to_vec());
+        let mut requests = TxRequests::default();
+        assert_eq!(requests.offered(eb.clone()), None);
+        assert_eq!(
+            requests.counted(eb, eb_tx_count(&body)),
+            Some(references.len())
+        );
+    }
+
+    #[test]
+    fn an_offer_then_the_recorded_block_sends_one_request_for_all_1349() {
+        use pallas_codec::minicbor;
+        use pallas_codec::utils::{Bytes, KeyValuePairs, TagWrap};
+        use pallas_crypto::hash::{Hash, Hasher};
+
+        let (_, body): (u16, TagWrap<Bytes, 24>) = minicbor::decode(W49_BLOCK).unwrap();
+        let references: KeyValuePairs<Hash<32>, u32> = minicbor::decode(&body).unwrap();
+        assert_eq!(references.len(), 1349, "fixture precondition");
+
+        let eb = Point::Specific(765082, Hasher::<256>::hash(&body).to_vec());
+        let mut requests = TxRequests::default();
+        let commands = handle_event(&mut requests, txs_offer(eb.clone()));
+        assert!(commands.is_empty(), "{commands:?}");
+        let commands = handle_event(&mut requests, fetched_body(eb.clone(), body.to_vec()));
+        assert_eq!(
+            the_one_request(commands),
+            (peer(), eb, leiosfetch::Bitmaps::from_indices(0..1349))
+        );
+    }
 }
