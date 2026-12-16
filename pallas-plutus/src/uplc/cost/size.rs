@@ -1474,4 +1474,100 @@ mod tests {
         assert_eq!(lazy.memory_usage(), 42);
         assert_eq!(calls.get(), 1);
     }
+
+    #[test]
+    fn multi_chunk_streams_have_hand_computed_sizes() {
+        let i0 = PlutusData::BigInt(BigInt::Int(Int::from(0))); // size 5, 1 node
+        let b9 = PlutusData::BoundedBytes(BoundedBytes::from(vec![0u8; 9])); // size 6, 1 node
+        let list = |xs| PlutusData::Array(MaybeIndefArray::Def(xs));
+        let constr = |xs| {
+            PlutusData::Constr(Constr {
+                tag: 121,
+                any_constructor: None,
+                fields: MaybeIndefArray::Def(xs),
+            })
+        };
+        let map = |kvs| PlutusData::Map(KeyValuePairs::Def(kvs));
+
+        // A container followed by a sibling, and maps with several entries.
+        let nested_list = list(vec![list(vec![i0.clone()]), i0.clone()]);
+        let nested_constr = constr(vec![constr(vec![i0.clone()]), i0.clone()]);
+        let pairs = map(vec![(i0.clone(), i0.clone()), (i0.clone(), i0.clone())]);
+        let mixed = map(vec![
+            (list(vec![i0.clone()]), constr(vec![b9.clone(), i0.clone()])),
+            (map(vec![]), b9.clone()),
+            (b9, i0),
+        ]);
+        for (data, size, nodes) in [
+            (&nested_list, 18, 4),
+            (&nested_constr, 18, 4),
+            (&pairs, 24, 5),
+            (&mixed, 49, 10),
+        ] {
+            assert_eq!(data_size(data), size, "{data:?}");
+            assert_eq!(data_node_count(data), nodes, "{data:?}");
+        }
+
+        // Two streams of several chunks each.
+        let (small, large) = (
+            || SizeStream::data(&nested_list),
+            || SizeStream::data(&pairs),
+        );
+        assert_eq!(min_streams(small(), large()).0, 18);
+        assert_eq!(min_streams(large(), small()).0, 18);
+        assert_eq!(compare_streams(small(), small()), StreamCmp::Equal(18));
+        let text = "a".repeat(250);
+        assert_eq!(
+            compare_streams(SizeStream::str(&text), SizeStream::str(&text)),
+            StreamCmp::Equal(250)
+        );
+
+        // Several chunks against one precomputed size.
+        let one = SizeStream::single;
+        assert_eq!(min_streams(large(), one(18)).0, 18);
+        assert_eq!(min_streams(one(18), large()).0, 18);
+        assert_eq!(compare_streams(small(), one(18)), StreamCmp::Equal(18));
+        assert_eq!(compare_streams(one(18), small()), StreamCmp::Equal(18));
+        assert_eq!(
+            compare_streams(one(19), small()),
+            StreamCmp::Greater { a: Some(19), b: 18 }
+        );
+        assert_eq!(
+            compare_streams(small(), one(19)),
+            StreamCmp::Less { a: 18, b: Some(19) }
+        );
+    }
+
+    #[test]
+    fn constant_streams_match_the_wrapped_measure() {
+        let value = make_value(&[(b"p", &[(b"t", 1), (b"u", 2)]), (b"q", &[(b"t", 3)])]);
+        for (constant, size) in [
+            (Constant::Integer(IBig::from(1u8) << 6400), 101),
+            (Constant::ByteString(vec![0; 1000]), 125),
+            (Constant::Value(value), 3),
+        ] {
+            assert_eq!(
+                constant
+                    .memory_usage_stream()
+                    .fold(0i64, i64::saturating_add),
+                size,
+                "{constant:?}"
+            );
+        }
+
+        // A string held in a constant or a `String` is scanned only as far as needed.
+        let long = "a".repeat(50_000);
+        let long_constant = Constant::String(long.clone());
+        for stream in [
+            long_constant.memory_usage_stream(),
+            long.memory_usage_stream(),
+        ] {
+            reset_visit_counters();
+            assert_eq!(
+                compare_streams(stream, SizeStream::str("a")),
+                StreamCmp::Greater { a: None, b: 1 }
+            );
+            assert!(str_chunks_visited() <= 2);
+        }
+    }
 }

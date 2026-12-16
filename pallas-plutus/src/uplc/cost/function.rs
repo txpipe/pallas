@@ -1793,4 +1793,85 @@ mod tests {
         // Drop deep_big iteratively via Constant::Data to avoid recursive PlutusData::drop.
         drop(Constant::Data(deep_big));
     }
+
+    #[test]
+    fn eval_lazy_matches_eager_eval_on_streamed_arguments() {
+        use ModelTwoArguments as Two;
+
+        let lin = OneVariableLinear {
+            intercept: 10,
+            slope: 3,
+        };
+        // Different slopes, so swapped arguments change the cost.
+        let lin2 = TwoVariableLinear {
+            intercept: 10,
+            slope1: 3,
+            slope2: 4,
+        };
+        let or_two = |model| ConstantOrTwoArguments {
+            constant: 77,
+            model: Box::new(model),
+        };
+        let shapes = [
+            Two::LinearInX(lin),
+            Two::LinearInY(lin),
+            Two::LinearInXAndY(lin2),
+            Two::MinSize(lin),
+            Two::MaxSize(lin),
+            Two::LinearOnDiagonal(ConstantOrLinear {
+                constant: 99,
+                intercept: 10,
+                slope: 3,
+            }),
+            Two::ConstOffDiagonal(ConstantOrOneArgument {
+                constant: 98,
+                model: ModelOneArgument::LinearInX(lin),
+            }),
+            Two::ConstAboveDiagonal(or_two(Two::LinearInXAndY(lin2))),
+            Two::ConstBelowDiagonal(or_two(Two::LinearInXAndY(lin2))),
+            Two::AboveAndBelowDiagonal(or_two(Two::LinearInXAndY(lin2))),
+        ];
+        // Strings stream in chunks of 100 characters.
+        let sizes = [0i64, 1, 99, 100, 101, 250];
+        let text = |size: i64| "a".repeat(size as usize);
+
+        // Every pair of shapes, so the memory shape runs on what the CPU shape cached.
+        for cpu in &shapes {
+            for memory in &shapes {
+                let f = CostingFun::new(cpu.clone(), memory.clone());
+                for x in sizes {
+                    for y in sizes {
+                        let expected = f.eval(x, y);
+                        let (sx, sy) = (text(x), text(y));
+                        let (cx, cy) = (CountingMeasure::new(x), CountingMeasure::new(y));
+                        assert_eq!(f.eval_lazy(&sx, &sy), expected, "{f:?} ({x}, {y})");
+                        assert_eq!(f.eval_lazy(&cx, &sy), expected, "{f:?} ({x}, {y})");
+                        assert_eq!(f.eval_lazy(&sx, &cy), expected, "{f:?} ({x}, {y})");
+                        assert_eq!(f.eval_lazy(&cx, &cy), expected, "{f:?} ({x}, {y})");
+                    }
+                }
+            }
+        }
+
+        let three_shapes = [
+            ModelThreeArguments::LinearInMaxYZ(lin),
+            ModelThreeArguments::LinearInYAndZ(lin2),
+            ModelThreeArguments::ExpModCost(ExpModCosting {
+                coefficient00: 100,
+                coefficient11: 20,
+                coefficient12: 3,
+            }),
+        ];
+        for model in &three_shapes {
+            for x in sizes {
+                for (y, z) in [(1, 100), (100, 1), (100, 100), (2, 250)] {
+                    assert_eq!(
+                        model.eval_lazy(&text(x), &text(y), &text(z)),
+                        model.eval(x, y, z),
+                        "{model:?} ({x}, {y}, {z})"
+                    );
+                }
+            }
+        }
+    }
 }

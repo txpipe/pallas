@@ -654,43 +654,37 @@ mod tests {
         )
         .unwrap();
 
-        // Every builtin's lazy helper matches its eager helper.
-        for &fun in DefaultFunction::ALL {
-            let (eager, lazy) = match fun.arity() {
-                1 => (bc.eval_one(fun, 2), bc.eval_one_lazy(fun, LazySize(|| 2))),
-                2 => (
-                    bc.eval_two(fun, 2, 3),
-                    bc.eval_two_lazy(fun, LazySize(|| 2), LazySize(|| 3)),
-                ),
-                3 => (
-                    bc.eval_three(fun, 2, 3, 5),
-                    bc.eval_three_lazy(fun, LazySize(|| 2), LazySize(|| 3), LazySize(|| 5)),
-                ),
-                4 => (
-                    bc.eval_four(fun, 2, 3, 5, 7),
-                    bc.eval_four_lazy(
-                        fun,
-                        LazySize(|| 2),
-                        LazySize(|| 3),
-                        LazySize(|| 5),
-                        LazySize(|| 7),
+        // Every builtin's lazy helper matches its eager helper, whichever argument is larger.
+        for [x, y, z, u, v, w] in [
+            [2, 3, 5, 7, 11, 13],
+            [13, 11, 7, 5, 3, 2],
+            [4, 4, 4, 4, 4, 4],
+            [0, 9, 1, 8, 2, 7],
+        ] {
+            let lazy_size = |size: i64| LazySize(move || size);
+            let (lx, ly, lz) = (lazy_size(x), lazy_size(y), lazy_size(z));
+            let (lu, lv, lw) = (lazy_size(u), lazy_size(v), lazy_size(w));
+            for &fun in DefaultFunction::ALL {
+                let (eager, lazy) = match fun.arity() {
+                    1 => (bc.eval_one(fun, x), bc.eval_one_lazy(fun, lx)),
+                    2 => (bc.eval_two(fun, x, y), bc.eval_two_lazy(fun, lx, ly)),
+                    3 => (
+                        bc.eval_three(fun, x, y, z),
+                        bc.eval_three_lazy(fun, lx, ly, lz),
                     ),
-                ),
-                6 => (
-                    bc.eval_six(fun, 2, 3, 5, 7, 11, 13),
-                    bc.eval_six_lazy(
-                        fun,
-                        LazySize(|| 2),
-                        LazySize(|| 3),
-                        LazySize(|| 5),
-                        LazySize(|| 7),
-                        LazySize(|| 11),
-                        LazySize(|| 13),
+                    4 => (
+                        bc.eval_four(fun, x, y, z, u),
+                        bc.eval_four_lazy(fun, lx, ly, lz, lu),
                     ),
-                ),
-                other => panic!("unexpected arity {other}"),
-            };
-            assert_eq!(lazy, eager, "{fun}");
+                    6 => (
+                        bc.eval_six(fun, x, y, z, u, v, w),
+                        bc.eval_six_lazy(fun, lx, ly, lz, lu, lv, lw),
+                    ),
+                    other => panic!("unexpected arity {other}"),
+                };
+                assert!(eager.is_some(), "{fun}");
+                assert_eq!(lazy, eager, "{fun}");
+            }
         }
 
         // Absent / arity-mismatched lookup never measures its arguments.
