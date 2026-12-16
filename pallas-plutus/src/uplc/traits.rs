@@ -1105,4 +1105,18 @@ mod tests {
         drop(root_a);
         assert_eq!(Arc::strong_count(&dag_a), 1);
     }
+
+    #[test]
+    fn pair_eq_compares_a_shared_half_with_each_of_its_partners() {
+        let int = |n: u8| Arc::new(Constant::Integer(n.into()));
+
+        // Halves are visited second first, so the matching half comes first and
+        // must not settle the comparison of the other one.
+        let one = int(1);
+        let shared = Constant::Pair(Arc::clone(&one), one);
+        let distinct = Constant::Pair(int(2), int(1));
+        assert_ne!(shared, distinct);
+        assert_ne!(distinct, shared);
+        assert_eq!(shared, Constant::Pair(int(1), int(1)));
+    }
 }

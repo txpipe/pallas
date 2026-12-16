@@ -1365,3 +1365,154 @@ fn all_unit_pair_subtrees_are_shared_across_sequence_elements() {
         other => panic!("expected Term::Constant, got {other:?}"),
     }
 }
+
+#[test]
+fn data_constant_cbor_rules_hold_for_every_leaf_and_head_width() {
+    fn decode_data(cbor: &[u8]) -> Result<PlutusData, DecodeError> {
+        let mut w = FlatWriter::new();
+        w.version(1, 0, 0).bits(4, 4).type_tags(&[8]).bytes(cbor);
+        let program = decode_program(&w.finish(), Language::V3, PV11)?;
+        let Term::Constant(constant) = &program.term else {
+            panic!("expected Term::Constant, got {:?}", program.term);
+        };
+        let Constant::Data(data) = constant.as_ref() else {
+            panic!("expected Constant::Data, got {constant:?}");
+        };
+        Ok(data.clone())
+    }
+    fn cbor(head: &[u8], payload_len: usize, tail: &[u8]) -> Vec<u8> {
+        let mut out = head.to_vec();
+        out.resize(head.len() + payload_len, 0xaa);
+        out.extend_from_slice(tail);
+        out
+    }
+
+    let rejected = [
+        // An oversized string, chunk or bignum after a valid leaf.
+        cbor(&[0x82, 0x41, 0x00, 0x58, 0x41], 65, &[]),
+        cbor(&[0x82, 0x00, 0x58, 0x41], 65, &[]),
+        cbor(&[0x5f, 0x41, 0x00, 0x58, 0x41], 65, &[0xff]),
+        cbor(&[0x82, 0x41, 0x00, 0xc2, 0x58, 0x41], 65, &[]),
+        // Oversized strings in every wider length form.
+        cbor(&[0x59, 0x01, 0x00], 256, &[]),
+        cbor(&[0x59, 0x00, 0x41], 65, &[]),
+        cbor(&[0x5a, 0, 0, 0, 0x41], 65, &[]),
+        cbor(&[0x5b, 0, 0, 0, 0, 0, 0, 0, 0x41], 65, &[]),
+        // Bignum tags in every non-minimal form, and one after a valid leaf.
+        vec![0xd9, 0x00, 0x02, 0x41, 0x01],
+        vec![0xda, 0, 0, 0, 0x02, 0x41, 0x01],
+        vec![0xdb, 0, 0, 0, 0, 0, 0, 0, 0x03, 0x41, 0x01],
+        vec![0x82, 0x41, 0x00, 0xd8, 0x02, 0x41, 0x01],
+    ];
+    for bytes in &rejected {
+        assert!(
+            matches!(decode_data(bytes), Err(DecodeError::InvalidPlutusData(_))),
+            "{bytes:02x?} should be rejected"
+        );
+    }
+
+    // Eight-byte integer head.
+    assert_eq!(
+        decode_data(&[0x1b, 0x00, 0x00, 0x01, 0x8b, 0xcf, 0xe5, 0x68, 0x00]),
+        Ok(PlutusData::BigInt(BigInt::Int(Int::from(
+            0x018b_cfe5_6800_i64
+        ))))
+    );
+
+    // Definite list and map whose lengths need a two-byte head. The 28-byte
+    // string's own head (`58 1c`) is not a valid head if the walk is misaligned.
+    let list = decode_data(&cbor(&[0x98, 0x18, 0x58, 0x1c], 28, &[0x00; 23]))
+        .expect("24-element definite list");
+    let PlutusData::Array(items) = &list else {
+        panic!("expected PlutusData::Array, got {list:?}");
+    };
+    assert_eq!(items.len(), 24);
+    assert_eq!(
+        items[0],
+        PlutusData::BoundedBytes(BoundedBytes::from(vec![0xaa; 28]))
+    );
+
+    let map = decode_data(&cbor(&[0xb8, 0x18, 0x58, 0x1c], 28, &[0x00; 47]))
+        .expect("24-entry definite map");
+    let PlutusData::Map(entries) = &map else {
+        panic!("expected PlutusData::Map, got {map:?}");
+    };
+    assert_eq!(entries.len(), 24);
+
+    // Indefinite map.
+    let map = decode_data(&[0xbf, 0x00, 0x01, 0xff]).expect("indefinite map");
+    let PlutusData::Map(entries) = &map else {
+        panic!("expected PlutusData::Map, got {map:?}");
+    };
+    assert_eq!(entries.len(), 1);
+}
+
+#[test]
+fn unit_pairs_and_empty_sequences_decode_to_their_declared_shape() {
+    fn decode_constant(tags: &[u8], write: impl FnOnce(&mut FlatWriter)) -> Constant {
+        let mut w = FlatWriter::new();
+        w.version(1, 0, 0).bits(4, 4).type_tags(tags);
+        write(&mut w);
+        let program = decode_program(&w.finish(), Language::V3, PV11).expect("decode constant");
+        let Term::Constant(constant) = &program.term else {
+            panic!("expected Term::Constant, got {:?}", program.term);
+        };
+        constant.as_ref().clone()
+    }
+    let pair = |fst: Constant, snd: Constant| Constant::Pair(Arc::new(fst), Arc::new(snd));
+    let pair_ty = |fst: Type, snd: Type| Type::Pair(Arc::new(fst), Arc::new(snd));
+    let two_elements = |w: &mut FlatWriter| {
+        w.bit(true).bit(true).bit(false);
+    };
+
+    // `list (pair (pair unit unit) unit)` and its mirror image.
+    let units = pair(Constant::Unit, Constant::Unit);
+    let units_ty = pair_ty(Type::Unit, Type::Unit);
+    let left = pair(units.clone(), Constant::Unit);
+    assert_eq!(
+        decode_constant(&[7, 5, 7, 7, 6, 7, 7, 6, 3, 3, 3], two_elements),
+        Constant::List(
+            Arc::new(pair_ty(units_ty.clone(), Type::Unit)),
+            vec![left.clone(), left]
+        )
+    );
+    let right = pair(Constant::Unit, units);
+    assert_eq!(
+        decode_constant(&[7, 5, 7, 7, 6, 3, 7, 7, 6, 3, 3], two_elements),
+        Constant::List(
+            Arc::new(pair_ty(Type::Unit, units_ty)),
+            vec![right.clone(), right]
+        )
+    );
+
+    // `list (pair integer unit)`: only the second half is free of input bits.
+    assert_eq!(
+        decode_constant(&[7, 5, 7, 7, 6, 0, 3], |w| {
+            w.bit(true)
+                .integer(&IBig::from(5))
+                .bit(true)
+                .integer(&IBig::from(6))
+                .bit(false);
+        }),
+        Constant::List(
+            Arc::new(pair_ty(Type::Integer, Type::Unit)),
+            vec![
+                pair(Constant::Integer(IBig::from(5)), Constant::Unit),
+                pair(Constant::Integer(IBig::from(6)), Constant::Unit),
+            ]
+        )
+    );
+
+    // Empty `list integer` and `array integer` keep their own variant.
+    let empty = |w: &mut FlatWriter| {
+        w.bit(false);
+    };
+    assert_eq!(
+        decode_constant(&[7, 5, 0], empty),
+        Constant::List(Arc::new(Type::Integer), vec![])
+    );
+    assert_eq!(
+        decode_constant(&[7, 12, 0], empty),
+        Constant::Array(Arc::new(Type::Integer), vec![])
+    );
+}
