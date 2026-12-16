@@ -5,9 +5,11 @@
 //! `PlutusCore.Default.Builtins` (Plutus tag `1.73.0.0`).
 
 mod builtin;
+pub mod flat;
 mod traits;
 
 pub use builtin::{DefaultFunction, UnknownBuiltinName, UnknownBuiltinTag};
+pub use flat::{DecodeError, decode_program, decode_script};
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -217,6 +219,17 @@ impl Value {
     /// Returns the canonical nested map representation.
     pub fn as_map(&self) -> &BTreeMap<Vec<u8>, BTreeMap<Vec<u8>, i128>> {
         &self.0
+    }
+
+    pub(crate) fn from_validated_map(map: BTreeMap<Vec<u8>, BTreeMap<Vec<u8>, i128>>) -> Self {
+        debug_assert!(map.iter().all(|(currency, tokens)| {
+            currency.len() <= Self::MAX_KEY_LEN
+                && !tokens.is_empty()
+                && tokens
+                    .iter()
+                    .all(|(token, &qty)| token.len() <= Self::MAX_KEY_LEN && qty != 0)
+        }));
+        Self(map)
     }
 }
 
