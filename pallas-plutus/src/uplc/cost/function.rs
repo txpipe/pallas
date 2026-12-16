@@ -728,11 +728,13 @@ mod tests {
 
         // MinSize / MaxSize
         assert_eq!(ModelTwoArguments::MinSize(lin).eval(5, 7), 25);
+        assert_eq!(ModelTwoArguments::MinSize(lin).eval(7, 5), 25);
         assert_eq!(
             ModelTwoArguments::MinSize(lin).eval(i64::MAX, i64::MAX),
             i64::MAX
         );
         assert_eq!(ModelTwoArguments::MaxSize(lin).eval(5, 7), 31);
+        assert_eq!(ModelTwoArguments::MaxSize(lin).eval(7, 5), 31);
         assert_eq!(ModelTwoArguments::MaxSize(lin).eval(0, i64::MAX), i64::MAX);
 
         // LinearOnDiagonal: on x == y -> 10 + 3*x; off diagonal -> 99
@@ -743,6 +745,7 @@ mod tests {
         });
         assert_eq!(diag.eval(5, 5), 25);
         assert_eq!(diag.eval(5, 6), 99);
+        assert_eq!(diag.eval(6, 5), 99);
         assert_eq!(diag.eval(i64::MAX, i64::MAX), i64::MAX);
 
         // ConstOffDiagonal: on x == y -> nested ModelOneArgument; off diagonal -> 99
@@ -756,6 +759,7 @@ mod tests {
         });
         assert_eq!(off.eval(4, 4), 1 + 2 * 4 + 3 * 16);
         assert_eq!(off.eval(4, 5), 99);
+        assert_eq!(off.eval(5, 4), 99);
         assert_eq!(off.eval(i64::MAX, i64::MAX), i64::MAX);
 
         // ConstAboveDiagonal: constant when x < y; nested model when x >= y.

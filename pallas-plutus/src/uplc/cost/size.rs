@@ -535,6 +535,19 @@ mod tests {
             5
         );
 
+        // Multi-word and all-0xff payloads: -2^100 (2 words), -2^72 (2), -2^128 (3), 1000 bytes (125).
+        let mut pow100_minus_1 = vec![0xff; 13];
+        pow100_minus_1[0] = 0x0f;
+        for (payload, words) in [
+            (pow100_minus_1, 2),
+            (vec![0xff; 9], 2),
+            (vec![0xff; 16], 3),
+            (vec![0x01; 1000], 125),
+        ] {
+            let n = PlutusData::BigInt(BigInt::BigNInt(BoundedBytes::from(payload)));
+            assert_eq!(data_size(&n), 4 + words);
+        }
+
         // BoundedBytes: empty -> 4 + 1 = 5, 9 bytes -> 4 + 2 = 6.
         let b_empty = PlutusData::BoundedBytes(BoundedBytes::from(vec![]));
         let b_9 = PlutusData::BoundedBytes(BoundedBytes::from(vec![0u8; 9]));
@@ -642,8 +655,14 @@ mod tests {
     #[test]
     fn constant_size_covers_every_constant_variant() {
         assert_eq!(Constant::Integer(IBig::from(0)).memory_usage(), 1);
+        assert_eq!(
+            Constant::Integer(IBig::from(1u8) << 6400).memory_usage(),
+            101
+        );
         assert_eq!(Constant::ByteString(vec![]).memory_usage(), 1);
+        assert_eq!(Constant::ByteString(vec![0; 1000]).memory_usage(), 125);
         assert_eq!(Constant::String("hello".into()).memory_usage(), 5);
+        assert_eq!(Constant::String("éé".into()).memory_usage(), 2);
         assert_eq!(Constant::Unit.memory_usage(), 1);
         assert_eq!(Constant::Bool(true).memory_usage(), 1);
         assert_eq!(
@@ -692,5 +711,32 @@ mod tests {
             Constant::Value(make_value(&[(b"p", &[(b"t", 1), (b"u", 2)])])).memory_usage(),
             2
         );
+    }
+
+    #[test]
+    fn unwrapped_types_use_their_default_measure() {
+        assert_eq!((IBig::from(1u8) << 64).memory_usage(), 2);
+        assert_eq!([0u8; 9].as_slice().memory_usage(), 2);
+        assert_eq!(vec![0u8; 17].memory_usage(), 3);
+        assert_eq!("ééééé".memory_usage(), 5);
+        assert_eq!(String::from("ééééé").memory_usage(), 5);
+        assert_eq!(().memory_usage(), 1);
+        assert_eq!(true.memory_usage(), 1);
+        assert_eq!(200u8.memory_usage(), 1);
+        assert_eq!(u64::MAX.memory_usage(), 1);
+        assert_eq!('é'.memory_usage(), 1);
+        let data = PlutusData::Array(MaybeIndefArray::Def(vec![PlutusData::BoundedBytes(
+            BoundedBytes::from(vec![0u8; 9]),
+        )]));
+        assert_eq!(data.memory_usage(), 10);
+        assert_eq!(
+            Bls12_381G1Element::from_compressed([0; 48]).memory_usage(),
+            18
+        );
+        assert_eq!(
+            Bls12_381G2Element::from_compressed([0; 96]).memory_usage(),
+            36
+        );
+        assert_eq!(Bls12_381MlResult::from_bytes(vec![]).memory_usage(), 72);
     }
 }
