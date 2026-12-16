@@ -3,16 +3,21 @@
 use std::collections::BTreeMap;
 use std::num::NonZeroU32;
 
-use pallas_codec::minicbor::{self, Decode, Decoder, Encode, Encoder, decode, encode};
-use pallas_codec::utils::Nullable;
+use pallas_codec::minicbor::{self, Decode, Decoder, Encode, Encoder, data::Type, decode, encode};
+use pallas_codec::utils::{Bytes, CborWrap, KeyValuePairs, Nullable};
 
 use super::codec::{DEFINITE_LENGTH_LIMIT, encode_cost_model};
-use super::{BlockQuery, Client, ClientError, LedgerQuery, Request};
+use super::{Addrs, BlockQuery, Client, ClientError, LedgerQuery, Request, TxIns};
 pub use super::{
-    Coin, CostModel, DRepVotingThresholds, ExUnitPrices, ExUnits, PoolVotingThresholds,
-    PositiveInterval, ProtocolVersion, RationalNumber, UnitInterval,
+    Coin, CostModel, DRepVotingThresholds, DatumOption, ExUnitPrices, ExUnits,
+    LegacyTransactionOutput, PoolVotingThresholds, PositiveInterval, ProtocolVersion,
+    RationalNumber, UTxO, UnitInterval, Value,
 };
 use crate::miniprotocols::localtxsubmission::SMaybe;
+use crate::miniprotocols::localtxsubmission::native_script::impl_native_script;
+pub use crate::miniprotocols::localtxsubmission::primitives::{
+    AddrKeyhash, PlutusScript, StakeCredential,
+};
 
 /// Protocol parameters of the Dijkstra era, one field per entry of the ledger's `eraPParams` in its order.
 #[derive(Encode, Decode, Debug, PartialEq, Eq, Clone)]
@@ -222,9 +227,416 @@ pub async fn get_current_pparams(
     Ok(result)
 }
 
+/// Get the UTxO of the Dijkstra era held at the given addresses.
+pub async fn get_utxo_by_address(
+    client: &mut Client,
+    era: u16,
+    val: Addrs,
+) -> Result<UTxOByAddress, ClientError> {
+    let query = BlockQuery::GetUTxOByAddress(val);
+    let query = LedgerQuery::BlockQuery(era, query);
+    let query = Request::LedgerQuery(query);
+    let (result,) = client.query(query).await?;
+
+    Ok(result)
+}
+
+/// Get the UTxO of the Dijkstra era at the given transaction inputs.
+pub async fn get_utxo_by_txin(
+    client: &mut Client,
+    era: u16,
+    val: TxIns,
+) -> Result<UTxOByTxin, ClientError> {
+    let query = BlockQuery::GetUTxOByTxIn(val);
+    let query = LedgerQuery::BlockQuery(era, query);
+    let query = Request::LedgerQuery(query);
+    let (result,) = client.query(query).await?;
+
+    Ok(result)
+}
+
+/// Get the whole UTxO of the Dijkstra era.
+pub async fn get_utxo_whole(client: &mut Client, era: u16) -> Result<UTxOWhole, ClientError> {
+    let query = BlockQuery::GetUTxOWhole;
+    let query = LedgerQuery::BlockQuery(era, query);
+    let query = Request::LedgerQuery(query);
+    let (result,) = client.query(query).await?;
+
+    Ok(result)
+}
+
+pub type UTxOByAddress = KeyValuePairs<UTxO, TransactionOutput>;
+
+pub type UTxOByTxin = UTxOByAddress;
+
+pub type UTxOWhole = UTxOByAddress;
+
+/// Transaction output of a Dijkstra UTxO reply, in its map or array form.
+#[derive(Debug, PartialEq, Eq, Clone)]
+pub enum TransactionOutput {
+    Current(PostAlonsoTransactionOutput),
+    Legacy(LegacyTransactionOutput),
+}
+
+/// Map form of a Dijkstra transaction output.
+#[derive(Debug, Encode, Decode, PartialEq, Eq, Clone)]
+#[cbor(map)]
+pub struct PostAlonsoTransactionOutput {
+    #[n(0)]
+    pub address: Bytes,
+
+    #[n(1)]
+    pub amount: Value,
+
+    #[n(2)]
+    pub inline_datum: Option<DatumOption>,
+
+    #[n(3)]
+    pub script_ref: Option<CborWrap<ScriptRef>>,
+}
+
+/// Script a Dijkstra output holds as its reference script.
+#[derive(Debug, PartialEq, Eq, Clone)]
+pub enum ScriptRef {
+    NativeScript(NativeScript),
+    PlutusV1Script(PlutusScript<1>),
+    PlutusV2Script(PlutusScript<2>),
+    PlutusV3Script(PlutusScript<3>),
+    PlutusV4Script(PlutusScript<4>),
+}
+
+/// Native script of the Dijkstra era, the Shelley scripts and a guard credential.
+///
+/// Encoding writes each child list with a definite length, whatever length the decoded bytes used.
+#[derive(Debug)]
+pub enum NativeScript {
+    ScriptPubkey(AddrKeyhash),
+    ScriptAll(Vec<NativeScript>),
+    ScriptAny(Vec<NativeScript>),
+    ScriptNOfK(i64, Vec<NativeScript>),
+    InvalidBefore(u64),
+    InvalidHereafter(u64),
+    ScriptRequireGuard(StakeCredential),
+}
+
+impl_native_script!(NativeScript { 6 => ScriptRequireGuard(StakeCredential) });
+
+impl<'b, C> Decode<'b, C> for TransactionOutput {
+    fn decode(d: &mut Decoder<'b>, ctx: &mut C) -> Result<Self, decode::Error> {
+        match d.datatype()? {
+            Type::Map | Type::MapIndef => Ok(Self::Current(d.decode_with(ctx)?)),
+            Type::Array | Type::ArrayIndef => Ok(Self::Legacy(d.decode_with(ctx)?)),
+            _ => Err(decode::Error::message(
+                "unknown cbor data type for TransactionOutput enum",
+            )),
+        }
+    }
+}
+
+impl<C> Encode<C> for TransactionOutput {
+    fn encode<W: encode::Write>(
+        &self,
+        e: &mut Encoder<W>,
+        ctx: &mut C,
+    ) -> Result<(), encode::Error<W::Error>> {
+        match self {
+            Self::Current(x) => e.encode_with(x, ctx)?,
+            Self::Legacy(x) => e.encode_with(x, ctx)?,
+        };
+
+        Ok(())
+    }
+}
+
+impl<'b, C> Decode<'b, C> for ScriptRef {
+    fn decode(d: &mut Decoder<'b>, ctx: &mut C) -> Result<Self, decode::Error> {
+        d.array()?;
+
+        match d.u8()? {
+            0 => Ok(Self::NativeScript(d.decode_with(ctx)?)),
+            1 => Ok(Self::PlutusV1Script(d.decode_with(ctx)?)),
+            2 => Ok(Self::PlutusV2Script(d.decode_with(ctx)?)),
+            3 => Ok(Self::PlutusV3Script(d.decode_with(ctx)?)),
+            4 => Ok(Self::PlutusV4Script(d.decode_with(ctx)?)),
+            x => Err(decode::Error::message(format!(
+                "invalid variant for script enum: {x}"
+            ))),
+        }
+    }
+}
+
+impl<C> Encode<C> for ScriptRef {
+    fn encode<W: encode::Write>(
+        &self,
+        e: &mut Encoder<W>,
+        ctx: &mut C,
+    ) -> Result<(), encode::Error<W::Error>> {
+        match self {
+            Self::NativeScript(x) => e.encode_with((0, x), ctx)?,
+            Self::PlutusV1Script(x) => e.encode_with((1, x), ctx)?,
+            Self::PlutusV2Script(x) => e.encode_with((2, x), ctx)?,
+            Self::PlutusV3Script(x) => e.encode_with((3, x), ctx)?,
+            Self::PlutusV4Script(x) => e.encode_with((4, x), ctx)?,
+        };
+
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use super::UTxOByAddress;
     use pallas_codec::minicbor;
+
+    const COIN: &str = "011a000f4240";
+
+    fn reply(output: &str) -> Vec<u8> {
+        let input = format!("825820{}01", "00".repeat(32));
+        hex::decode(format!("a1{input}{output}")).unwrap()
+    }
+
+    fn address() -> String {
+        format!("00581d61{}", "00".repeat(28))
+    }
+
+    fn output_with_script_ref(script_ref: &str) -> String {
+        let len = script_ref.len() / 2;
+        let header = if len < 24 {
+            format!("{:02x}", 0x40 + len)
+        } else {
+            format!("58{len:02x}")
+        };
+        format!("a3{}{COIN}03d818{header}{script_ref}", address())
+    }
+
+    fn reads_and_reencodes(bytes: &[u8]) -> String {
+        let reply: UTxOByAddress = minicbor::decode(bytes).unwrap();
+        assert_eq!(
+            hex::encode(minicbor::to_vec(&reply).unwrap()),
+            hex::encode(bytes)
+        );
+        format!("{reply:?}")
+    }
+
+    fn refusal(bytes: &[u8]) -> String {
+        minicbor::decode::<UTxOByAddress>(bytes)
+            .expect_err("the reply is refused")
+            .to_string()
+    }
+
+    #[test]
+    fn a_reply_with_every_output_key_reads_and_reencodes() {
+        let output = format!(
+            "a4{}{COIN}0282005820{}03d81849820346450101002499",
+            address(),
+            "11".repeat(32)
+        );
+
+        let debug = reads_and_reencodes(&reply(&output));
+
+        assert!(debug.contains("Hash("), "{debug}");
+        assert!(debug.contains("PlutusV3Script"), "{debug}");
+    }
+
+    #[test]
+    fn a_reply_with_only_the_required_output_keys_reads_and_reencodes() {
+        reads_and_reencodes(&reply(&format!("a2{}{COIN}", address())));
+    }
+
+    #[test]
+    fn a_reply_with_an_array_output_reads_and_reencodes() {
+        let output = format!(
+            "83581d61{}1a000f42405820{}",
+            "00".repeat(28),
+            "22".repeat(32)
+        );
+
+        let debug = reads_and_reencodes(&reply(&output));
+
+        assert!(debug.contains("Legacy("), "{debug}");
+    }
+
+    #[test]
+    fn a_reply_missing_the_output_amount_is_refused() {
+        let error = refusal(&reply(&format!("a1{}", address())));
+
+        assert!(error.contains("missing value"), "{error}");
+    }
+
+    #[test]
+    fn a_reply_with_every_shelley_native_script_reads_and_reencodes() {
+        let native = format!(
+            "8201848200581c{}82028083030181820405820509",
+            "00".repeat(28)
+        );
+
+        let debug = reads_and_reencodes(&reply(&output_with_script_ref(&format!("8200{native}"))));
+
+        for variant in [
+            "ScriptAll",
+            "ScriptPubkey",
+            "ScriptAny",
+            "ScriptNOfK",
+            "InvalidBefore",
+            "InvalidHereafter",
+        ] {
+            assert!(debug.contains(variant), "{variant} in {debug}");
+        }
+    }
+
+    #[test]
+    fn a_reply_with_a_guard_native_script_reads_and_reencodes() {
+        for (credential, read_as) in [
+            (
+                format!("8200581c{}", "00".repeat(28)),
+                "ScriptRequireGuard(AddrKeyhash(",
+            ),
+            (
+                format!("8201581c{}", "11".repeat(28)),
+                "ScriptRequireGuard(ScriptHash(",
+            ),
+        ] {
+            let script_ref = format!("82008206{credential}");
+
+            let debug = reads_and_reencodes(&reply(&output_with_script_ref(&script_ref)));
+
+            assert!(debug.contains(read_as), "{debug}");
+        }
+    }
+
+    #[test]
+    fn a_reply_with_a_native_script_variant_no_era_defines_is_refused() {
+        let error = refusal(&reply(&output_with_script_ref("8200820700")));
+
+        assert!(
+            error.contains("unknown variant id for native script"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn each_plutus_script_tag_reads_as_its_language_and_reencodes() {
+        use super::{PlutusScript, ScriptRef};
+
+        fn program<const VERSION: usize>() -> PlutusScript<VERSION> {
+            PlutusScript(hex::decode("450101002499").unwrap().into())
+        }
+
+        for (bytes, expected) in [
+            ("820146450101002499", ScriptRef::PlutusV1Script(program())),
+            ("820246450101002499", ScriptRef::PlutusV2Script(program())),
+            ("820346450101002499", ScriptRef::PlutusV3Script(program())),
+            ("820446450101002499", ScriptRef::PlutusV4Script(program())),
+        ] {
+            let script: ScriptRef = minicbor::decode(&hex::decode(bytes).unwrap()).unwrap();
+
+            assert_eq!(script, expected, "{bytes}");
+            assert_eq!(hex::encode(minicbor::to_vec(&script).unwrap()), bytes);
+        }
+    }
+
+    #[test]
+    fn a_reply_with_a_script_tag_no_era_defines_is_refused() {
+        let error = refusal(&reply(&output_with_script_ref("820546450101002499")));
+
+        assert!(
+            error.contains("invalid variant for script enum: 5"),
+            "{error}"
+        );
+    }
+
+    /// The node's reply to `GetUTxOByAddress` for one address of the rc-2026w49 testnet, without the one element array the node writes around it.
+    const UTXO_REPLY: &[u8] = include_bytes!(
+        "../../../../../test_data/leios-rc-2026w49-local-state-query/get-utxo-by-address.cbor"
+    );
+
+    async fn connect() -> (
+        crate::miniprotocols::localstate::Client,
+        crate::miniprotocols::localstate::Server,
+        [crate::multiplexer::RunningPlexer; 2],
+    ) {
+        use crate::miniprotocols::PROTOCOL_N2C_STATE_QUERY;
+        use crate::miniprotocols::localstate::{Client, Server};
+        use crate::multiplexer::{Bearer, Plexer};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (client, server) =
+            tokio::join!(Bearer::connect_tcp(addr), Bearer::accept_tcp(&listener));
+        let mut client = Plexer::new(client.unwrap());
+        let mut server = Plexer::new(server.unwrap().0);
+        let client_channel = client.subscribe_client(PROTOCOL_N2C_STATE_QUERY);
+        let server_channel = server.subscribe_server(PROTOCOL_N2C_STATE_QUERY);
+
+        (
+            Client::new(client_channel),
+            Server::new(server_channel),
+            [client.spawn(), server.spawn()],
+        )
+    }
+
+    #[tokio::test]
+    async fn each_utxo_query_reads_the_node_reply() {
+        use super::super::{Addr, BlockQuery, LedgerQuery, Request, TransactionInput};
+        use crate::miniprotocols::localstate::ClientQueryRequest;
+        use pallas_codec::utils::AnyCbor;
+
+        let address: Addr = hex::decode("000c55c637903e6d677f647c33114afe85f17641ae4e12b62f2a150e43ec1836e53dcb0fa7d7d01c9e04743ae0ec2b376cbbe75602846b36f2")
+            .unwrap()
+            .into();
+        let txin = TransactionInput {
+            transaction_id: [0x07; 32].into(),
+            index: 0,
+        };
+        let (mut client, mut server, _plexers) = connect().await;
+
+        let (replies, requests) = tokio::join!(
+            async {
+                client.acquire(None).await.unwrap();
+                [
+                    super::get_utxo_by_address(&mut client, 7, vec![address.clone()]).await,
+                    super::get_utxo_by_txin(&mut client, 7, [txin.clone()].into()).await,
+                    super::get_utxo_whole(&mut client, 7).await,
+                ]
+            },
+            async {
+                server.recv_while_idle().await.unwrap();
+                server.send_acquired().await.unwrap();
+                let mut requests = Vec::new();
+                for _ in 0..3 {
+                    let ClientQueryRequest::Query(query) =
+                        server.recv_while_acquired().await.unwrap()
+                    else {
+                        panic!("the client sends a query");
+                    };
+                    requests.push(query.into_decode::<Request>().unwrap());
+                    let result = (AnyCbor::from_raw_bytes(UTXO_REPLY.to_vec()),);
+                    server
+                        .send_result(AnyCbor::from_encode(result))
+                        .await
+                        .unwrap();
+                }
+                requests
+            },
+        );
+
+        assert_eq!(
+            requests,
+            [
+                BlockQuery::GetUTxOByAddress(vec![address]),
+                BlockQuery::GetUTxOByTxIn([txin].into()),
+                BlockQuery::GetUTxOWhole,
+            ]
+            .map(|query| Request::LedgerQuery(LedgerQuery::BlockQuery(7, query)))
+        );
+        for reply in replies {
+            let reply = reply.expect("the reply reads");
+            assert_eq!(
+                hex::encode(minicbor::to_vec(&reply).unwrap()),
+                hex::encode(UTXO_REPLY)
+            );
+        }
+    }
 
     /// The node's reply to `GetCurrentPParams` at epoch 39 of the rc-2026w49 testnet.
     const PPARAMS_REPLY: &[u8] = include_bytes!(
