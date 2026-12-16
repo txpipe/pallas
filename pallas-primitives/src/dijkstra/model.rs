@@ -1632,7 +1632,7 @@ impl<C> minicbor::Encode<C> for MempoolTransaction<'_> {
 impl Eq for MempoolTransaction<'_> {}
 
 /// A top level transaction, with the form it was read in so that it encodes
-/// back in that form.
+/// back in that form. Its array is always written with a definite length.
 #[derive(Clone, Serialize, Deserialize, Debug, PartialEq)]
 pub struct Tx<'b> {
     pub transaction_body: KeepRaw<'b, TransactionBody<'b>>,
