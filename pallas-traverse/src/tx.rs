@@ -2296,6 +2296,12 @@ mod tests {
                 ["45262f40ee42b0f71855608c466ff80dec3728859a2de93ef71e56d9105510a6"],
                 "{form}"
             );
+
+            let hash = "45262f40ee42b0f71855608c466ff80dec3728859a2de93ef71e56d9105510a6"
+                .parse()
+                .unwrap();
+            let found = sub.find_plutus_data(&hash).map(|x| x.original_hash());
+            assert_eq!(found, Some(hash), "{form}");
         }
     }
 
@@ -2349,7 +2355,45 @@ mod tests {
         let subs = top.sub_transactions();
         let sub = subs.first().expect("body key 23 holds one sub transaction");
         assert_eq!(raw(sub.top_level_plutus_data()), [first, second]);
+        assert!(
+            std::ptr::eq(
+                sub.top_level_plutus_data().as_ptr(),
+                top.plutus_data().as_ptr()
+            ),
+            "a sub transaction must borrow the top level datums, not copy them"
+        );
         assert_eq!(raw(sub.plutus_data()), [own]);
+    }
+
+    #[test]
+    fn a_datum_lookup_falls_back_to_the_top_level_transaction_only_from_a_sub_transaction() {
+        let (top_datum, own, absent): (&[u8], &[u8], &[u8]) = (&[0x01], &[0x02], &[0x03]);
+        // The integer 4 in two bytes: its hash is that of the bytes on the wire.
+        let top_second: &[u8] = &[0x18, 0x04];
+        let sub = testing::sub_body_with_hashes_and_treasury(5);
+        let sub_witness_set = testing::witness_set_with_plutus_data(&[own]);
+        let cbor = testing::dijkstra_block_tx(
+            &testing::body_with_witnessed_sub_transactions(&[(&sub, &sub_witness_set)]),
+            &testing::witness_set_with_plutus_data(&[top_datum, top_second]),
+            None,
+            true,
+        );
+        let find = |tx: &MultiEraTx<'_>, datum: &[u8]| {
+            tx.find_plutus_data(&Hasher::<256>::hash(datum))
+                .map(|x| x.raw_cbor().to_vec())
+        };
+
+        let top = MultiEraTx::decode_for_era(Era::Dijkstra, &cbor).unwrap();
+        let subs = top.sub_transactions();
+        let sub = subs.first().expect("body key 23 holds one sub transaction");
+
+        assert_eq!(find(sub, own).as_deref(), Some(own));
+        assert_eq!(find(sub, top_datum).as_deref(), Some(top_datum));
+        assert_eq!(find(sub, top_second).as_deref(), Some(top_second));
+        assert_eq!(find(sub, absent), None);
+
+        assert_eq!(find(&top, top_datum).as_deref(), Some(top_datum));
+        assert_eq!(find(&top, own), None);
     }
 
     /// The same accessors answer the sub transaction and the transaction

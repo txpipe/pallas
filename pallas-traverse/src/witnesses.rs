@@ -379,10 +379,18 @@ impl<'b> MultiEraTx<'b> {
         }
     }
 
+    /// Returns the datum with the given hash from the witness set of this
+    /// transaction. A Dijkstra sub transaction searches its own datums first
+    /// and then those of the top level transaction whose body lists it, which
+    /// can supply the datum of an output the sub transaction pays.
     pub fn find_plutus_data(&self, hash: &Hash<32>) -> Option<&KeepRaw<'b, PlutusData>> {
-        self.plutus_data()
-            .iter()
-            .find(|x| x.original_hash() == *hash)
+        let data = self.plutus_data().iter();
+        #[cfg(feature = "unstable")]
+        let mut data = data.chain(self.top_level_plutus_data());
+        #[cfg(not(feature = "unstable"))]
+        let mut data = data;
+
+        data.find(|x| x.original_hash() == *hash)
     }
 
     /// Returns the datums of the top level transaction whose body lists this
