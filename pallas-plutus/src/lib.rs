@@ -10,8 +10,9 @@
 //! # Overview
 //!
 //! - [`uplc`] — Untyped Plutus Core syntax (`Program`, `Term`, `Constant`, `Type`,
-//!   `DefaultFunction`), ledger [`uplc::Language`], [`uplc::ProtocolVersion`], and flat/script
-//!   deserialisation in [`uplc::flat`].
+//!   `DefaultFunction`), ledger [`uplc::Language`], [`uplc::ProtocolVersion`], flat/script
+//!   deserialisation in [`uplc::flat`], budgeting in [`uplc::cost`], and the CEK evaluator in
+//!   [`uplc::machine`].
 
 /// Untyped Plutus Core syntax, constant universe, and built-in functions.
 pub mod uplc;

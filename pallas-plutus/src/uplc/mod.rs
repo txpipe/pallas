@@ -5,11 +5,15 @@
 //! `PlutusCore.Default.Builtins` (Plutus tag `1.73.0.0`).
 
 mod builtin;
+pub mod cost;
 pub mod flat;
+pub mod machine;
 mod traits;
 
 pub use builtin::{DefaultFunction, UnknownBuiltinName, UnknownBuiltinTag};
+pub use cost::{BuiltinCosts, CostModel, ExBudget, MachineCosts, SemanticsVariant};
 pub use flat::{DecodeError, decode_program, decode_script};
+pub use machine::{EvalOutcome, MachineError};
 
 use std::collections::BTreeMap;
 use std::fmt;
