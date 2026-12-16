@@ -1601,8 +1601,8 @@ fn a_pool_registration_re_encodes_each_bls_key_state() {
     );
 }
 
-/// A transaction read from an indefinite array leaves the decoder past the
-/// array's break, so what follows it decodes in turn.
+/// A transaction read from an indefinite array, after another value, leaves the
+/// decoder past the array's break, so what follows it decodes in turn.
 #[test]
 fn an_indefinite_transaction_is_read_up_to_its_break() {
     let bytes = hex::decode(TEST_BLOCKS[WITH_TRANSACTIONS].1).unwrap();
@@ -1618,15 +1618,21 @@ fn an_indefinite_transaction_is_read_up_to_its_break() {
         Nullable::Some(aux) => aux.raw_cbor(),
         _ => &[0xf6],
     };
-    let next_value = 0x07;
+    let (previous_value, next_value) = (0x06, 0x07);
 
     for (form, items) in [
         ("mempool", vec![body, witnesses, aux]),
         ("legacy mempool", vec![body, witnesses, &[0xf5], aux]),
         ("block", vec![body, witnesses, aux, &[0xf5]]),
     ] {
-        let cbor = [&[0x9f][..], &items.concat(), &[0xff, next_value]].concat();
+        let cbor = [
+            &[previous_value, 0x9f][..],
+            &items.concat(),
+            &[0xff, next_value],
+        ]
+        .concat();
         let mut d = minicbor::Decoder::new(&cbor);
+        assert_eq!(d.u8().expect(form), previous_value, "{form}");
 
         let _: Tx = d.decode().expect(form);
 

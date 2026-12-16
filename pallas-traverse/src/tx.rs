@@ -1778,6 +1778,38 @@ mod tests {
         }
     }
 
+    /// No fixture read above has auxiliary data, so without this a form that
+    /// dropped it on the way out would go unnoticed.
+    #[test]
+    fn a_transaction_with_auxiliary_data_encodes_back_in_the_form_it_was_read_in() {
+        let (body, witnesses) = (testing::minimal_body(), testing::empty_witness_set());
+        let aux = testing::post_alonzo_aux_data(&testing::native_script_pubkey(1), None);
+
+        for (form, wire) in [
+            (
+                "mempool",
+                testing::dijkstra_mempool_tx(&body, &witnesses, Some(&aux)),
+            ),
+            (
+                "valid block",
+                testing::dijkstra_block_tx(&body, &witnesses, Some(&aux), true),
+            ),
+            (
+                "invalid block",
+                testing::dijkstra_block_tx(&body, &witnesses, Some(&aux), false),
+            ),
+        ] {
+            for tx in [
+                MultiEraTx::decode_for_era(Era::Dijkstra, &wire).expect(form),
+                MultiEraTx::decode(&wire).expect(form),
+            ] {
+                assert_eq!(tx.era(), Era::Dijkstra, "{form}");
+                assert!(tx.has_aux_data(), "{form}");
+                assert_eq!(tx.encode(), wire, "{form}");
+            }
+        }
+    }
+
     #[test]
     fn a_legacy_flagged_mempool_transaction_encodes_without_its_flag_as_the_node_does() {
         let cbor = dijkstra_block_bytes();
