@@ -1026,7 +1026,9 @@ impl<'b> MultiEraTx<'b> {
     }
 
     /// Returns the producer's verdict on the transaction, which for a sub
-    /// transaction is the verdict on the transaction whose body lists it.
+    /// transaction is the verdict on the transaction whose body lists it. A
+    /// Dijkstra transaction read in the mempool form carries no verdict and is
+    /// reported valid.
     pub fn is_valid(&self) -> bool {
         match self {
             MultiEraTx::AlonzoCompatible(x, _) => x.success,
@@ -1189,7 +1191,7 @@ impl<'b> MultiEraTx<'b> {
     }
 
     /// A Dijkstra sub transaction reports the Dijkstra era but is not a
-    /// `BlockTransaction`, so `as_dijkstra` returns nothing for one and this
+    /// `dijkstra::Tx`, so `as_dijkstra` returns nothing for one and this
     /// method is how a caller reaches it.
     #[cfg(feature = "unstable")]
     pub fn as_dijkstra_sub(&self) -> Option<&dijkstra::SubTransaction<'_>> {
