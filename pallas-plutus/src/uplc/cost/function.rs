@@ -2794,4 +2794,68 @@ mod tests {
         );
         assert_eq!(str_chunks_visited(), 2);
     }
+
+    #[test]
+    fn unsaturated_multichunk_quadratic_stream_includes_cross_term() {
+        use pallas_codec::utils::MaybeIndefArray;
+        use pallas_primitives::{BigInt, Int, PlutusData};
+
+        // Text chunks for 101 ASCII scalars are [100, 1]; chunk deltas for c2 = 1 are
+        // 100^2 = 10_000 and (2 * 1 * 1 * 100) + 1^2 = 201, totaling 10_201.
+        let s101 = "a".repeat(101);
+        let quad_sq = OneVariableQuadratic {
+            c0: 0,
+            c1: 0,
+            c2: 1,
+        };
+        assert_eq!(
+            ModelOneArgument::QuadraticInX(quad_sq).eval_lazy(s101.as_str()),
+            10_201
+        );
+        assert_eq!(
+            ModelTwoArguments::QuadraticInY(quad_sq).eval_lazy("a", s101.as_str()),
+            10_201
+        );
+        assert_eq!(
+            ModelThreeArguments::QuadraticInZ(quad_sq).eval_lazy("a", "a", s101.as_str()),
+            10_201
+        );
+
+        // Three-chunk string [100, 100, 5] with non-zero c0, c1, c2 != 1:
+        // 7 + 3 * 205 + 2 * 205^2 = 7 + 615 + 84_050 = 84_672.
+        let s205 = "a".repeat(205);
+        let quad_full = OneVariableQuadratic {
+            c0: 7,
+            c1: 3,
+            c2: 2,
+        };
+        assert_eq!(
+            ModelOneArgument::QuadraticInX(quad_full).eval_lazy(s205.as_str()),
+            84_672
+        );
+        assert_eq!(ModelOneArgument::QuadraticInX(quad_full).eval(205), 84_672);
+
+        // Multi-chunk PlutusData [4, 5, 5] (total size 14): 14^2 = 196,
+        // and 7 + 3 * 14 + 2 * 14^2 = 441.
+        let i0 = PlutusData::BigInt(BigInt::Int(Int::from(0)));
+        let data_pair = PlutusData::Array(MaybeIndefArray::Def(vec![i0.clone(), i0]));
+        assert_eq!(
+            ModelOneArgument::QuadraticInX(quad_sq).eval_lazy(&data_pair),
+            196
+        );
+        assert_eq!(
+            ModelOneArgument::QuadraticInX(quad_full).eval_lazy(&data_pair),
+            441
+        );
+
+        // Mixed CPU/memory costing preserves chunkwise quadratic cross term.
+        let mixed = CostingFun::new(
+            ModelOneArgument::LinearInX(OneVariableLinear {
+                intercept: 0,
+                slope: 1,
+            }),
+            ModelOneArgument::QuadraticInX(quad_sq),
+        );
+        assert_eq!(mixed.eval_lazy(s101.as_str()), ExBudget::new(101, 10_201));
+    }
 }
