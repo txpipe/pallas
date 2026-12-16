@@ -2111,11 +2111,13 @@ mod tests {
     #[test]
     fn a_datum_lookup_falls_back_to_the_top_level_transaction_only_from_a_sub_transaction() {
         let (top_datum, own, absent): (&[u8], &[u8], &[u8]) = (&[0x01], &[0x02], &[0x03]);
+        // The integer 4 in two bytes: its hash is that of the bytes on the wire.
+        let top_second: &[u8] = &[0x18, 0x04];
         let sub = testing::sub_body_with_hashes_and_treasury(5);
         let sub_witness_set = testing::witness_set_with_plutus_data(&[own]);
         let cbor = testing::dijkstra_block_tx(
             &testing::body_with_witnessed_sub_transactions(&[(&sub, &sub_witness_set)]),
-            &testing::witness_set_with_plutus_data(&[top_datum]),
+            &testing::witness_set_with_plutus_data(&[top_datum, top_second]),
             None,
             true,
         );
@@ -2130,6 +2132,7 @@ mod tests {
 
         assert_eq!(find(sub, own).as_deref(), Some(own));
         assert_eq!(find(sub, top_datum).as_deref(), Some(top_datum));
+        assert_eq!(find(sub, top_second).as_deref(), Some(top_second));
         assert_eq!(find(sub, absent), None);
 
         assert_eq!(find(&top, top_datum).as_deref(), Some(top_datum));
