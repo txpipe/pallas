@@ -11,7 +11,11 @@ use cryptoxide::sha3::{Keccak256, Sha3_256};
 /// Compute the SHA2-256 digest (FIPS 180-4) of `bytes`.
 pub fn sha2_256(bytes: &[u8]) -> [u8; 32] {
     let mut hasher = Sha256::new();
-    hasher.input(bytes);
+    // Feed <256-byte multiples of the 64-byte block size so cryptoxide 0.4.4
+    // stays on its alignment-safe reference path instead of its SSE4.1/AVX paths.
+    for chunk in bytes.chunks(192) {
+        hasher.input(chunk);
+    }
     let mut out = [0u8; 32];
     hasher.result(&mut out);
     out
@@ -87,6 +91,36 @@ mod tests {
             hex::encode(sha2_256(&million_a)),
             "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0"
         );
+    }
+
+    #[test]
+    fn sha2_256_unaligned_slices() {
+        let payload: Vec<u8> = (0..1025).map(|i| (i % 251) as u8).collect();
+        let expected = [
+            (
+                257,
+                "a2c6cad2ffa699b14538231fef914f45d30440389e6f8d79091efba836165a2b",
+            ),
+            (
+                513,
+                "c2525d534358baf2020a2560015aa2adbd23d94eeec6455c24092aafdd8cf1b5",
+            ),
+            (
+                1025,
+                "bc0b6b10b89b9487a12fda2a8cc13194e7091c217aabf8b92846274026f4bcd0",
+            ),
+        ];
+
+        for offset in 0..4 {
+            let mut shifted = vec![0xeeu8; offset + payload.len()];
+            shifted[offset..].copy_from_slice(&payload);
+            for (len, digest) in expected {
+                assert_eq!(
+                    hex::encode(sha2_256(&shifted[offset..offset + len])),
+                    digest
+                );
+            }
+        }
     }
 
     // NIST FIPS 202 / CAVP SHA3_256ShortMessage.rsp vectors.
