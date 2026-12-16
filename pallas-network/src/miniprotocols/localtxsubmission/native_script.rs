@@ -6,6 +6,7 @@ use pallas_codec::{
         Arity, MAX_DECODE_DEPTH, TreeDecode, TreeNode, Visit, decode_tree_with_max_depth, eq_tree,
         fold_tree, walk_tree,
     },
+    utils::skip_array_rest,
 };
 
 impl TreeNode for Script {
@@ -23,12 +24,21 @@ impl TreeNode for Script {
     }
 }
 struct Node(Script);
+struct Builder {
+    script: Script,
+    len: Option<u64>,
+    /// Elements of the node's array read so far, its child list included.
+    read: u64,
+}
 impl<'b, C> TreeDecode<'b, C> for Node {
-    type Builder = Script;
-    fn begin(d: &mut Decoder<'b>, ctx: &mut C) -> Result<(Script, Arity), minicbor::decode::Error> {
-        // Preserve this codec's existing outer-array handling. Child arrays
-        // may be definite or indefinite, just as with Vec::decode.
-        d.array()?;
+    type Builder = Builder;
+    fn begin(
+        d: &mut Decoder<'b>,
+        ctx: &mut C,
+    ) -> Result<(Builder, Arity), minicbor::decode::Error> {
+        // Nodes and child lists may each be definite or indefinite. A definite
+        // length shorter than the variant's fields is accepted.
+        let len = d.array()?;
         let script = match d.u32()? {
             0 => Script::ScriptPubkey(d.decode_with(ctx)?),
             1 => Script::ScriptAll(Vec::new()),
@@ -50,14 +60,27 @@ impl<'b, C> TreeDecode<'b, C> for Node {
         } else {
             Arity::Leaf
         };
-        Ok((script, arity))
+        let read = match script {
+            Script::ScriptNOfK(_, _) => 3,
+            _ => 2,
+        };
+        Ok((Builder { script, len, read }, arity))
     }
-    fn child(node: &mut Script, child: Node) -> Result<(), minicbor::decode::Error> {
-        node.children_mut().expect("container").push(child.0);
+    fn child(builder: &mut Builder, child: Node) -> Result<(), minicbor::decode::Error> {
+        builder
+            .script
+            .children_mut()
+            .expect("container")
+            .push(child.0);
         Ok(())
     }
-    fn end(node: Script, _: &mut Decoder<'b>, _: &mut C) -> Result<Node, minicbor::decode::Error> {
-        Ok(Node(node))
+    fn end(
+        builder: Builder,
+        d: &mut Decoder<'b>,
+        _: &mut C,
+    ) -> Result<Node, minicbor::decode::Error> {
+        skip_array_rest(d, builder.len, builder.read)?;
+        Ok(Node(builder.script))
     }
 }
 impl Script {
