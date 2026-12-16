@@ -6,6 +6,48 @@
 //! Haskell reference.
 
 use super::ExBudget;
+use super::size::{ExMemoryUsage, SizeStream, StreamCmp, compare_streams, min_streams};
+
+/// Caches a lazily evaluated argument size across CPU and memory costing models.
+struct LazyArg<T> {
+    value: T,
+    cached: Option<i64>,
+}
+
+impl<T: ExMemoryUsage> LazyArg<T> {
+    #[inline]
+    fn new(value: T) -> Self {
+        Self {
+            value,
+            cached: None,
+        }
+    }
+
+    #[inline]
+    fn get(&mut self) -> i64 {
+        if let Some(size) = self.cached {
+            return size;
+        }
+        let size = self.value.memory_usage();
+        self.cached = Some(size);
+        size
+    }
+
+    #[inline]
+    fn stream(&self) -> SizeStream<'_> {
+        match self.cached {
+            Some(size) => SizeStream::single(size),
+            None => self.value.memory_usage_stream(),
+        }
+    }
+
+    #[inline]
+    fn set_exact(&mut self, exact: Option<i64>) {
+        if let Some(size) = exact {
+            self.cached = Some(size);
+        }
+    }
+}
 
 /// Saturating floor division by an unsigned divisor (`Data.SatInt.dividedBy`).
 ///
@@ -196,9 +238,8 @@ pub struct ExpModCosting {
 }
 
 impl ExpModCosting {
-    /// Evaluates the `expModInteger` cost for sizes `(aa, ee, mm)`.
     #[inline]
-    pub fn eval(self, aa: i64, ee: i64, mm: i64) -> i64 {
+    fn eval_with_penalty(self, ee: i64, mm: i64, apply_penalty: bool) -> i64 {
         let cost0 = self
             .coefficient00
             .saturating_add(self.coefficient11.saturating_mul(ee).saturating_mul(mm))
@@ -208,11 +249,17 @@ impl ExpModCosting {
                     .saturating_mul(mm)
                     .saturating_mul(mm),
             );
-        if aa <= mm {
-            cost0
-        } else {
+        if apply_penalty {
             cost0.saturating_add(sat_divided_by(cost0, 2))
+        } else {
+            cost0
         }
+    }
+
+    /// Evaluates the `expModInteger` cost for sizes `(aa, ee, mm)`.
+    #[inline]
+    pub fn eval(self, aa: i64, ee: i64, mm: i64) -> i64 {
+        self.eval_with_penalty(ee, mm, aa > mm)
     }
 }
 
@@ -284,7 +331,10 @@ impl Default for ModelOneArgument {
 }
 
 impl ModelOneArgument {
-    /// Evaluates this one-argument costing model for argument size `x`.
+    /// Evaluates this one-argument costing model for a precomputed argument size `x`.
+    ///
+    /// The caller has already paid to measure `x`. For values whose size requires a traversal,
+    /// prefer [`Self::eval_lazy`], which skips measurement on constant shapes.
     #[inline]
     pub const fn eval(&self, x: i64) -> i64 {
         match *self {
@@ -293,13 +343,39 @@ impl ModelOneArgument {
             Self::QuadraticInX(f) => f.eval(x),
         }
     }
+
+    fn eval_arg<X: ExMemoryUsage>(&self, x: &mut LazyArg<X>) -> i64 {
+        match *self {
+            Self::ConstantCost(c) => c,
+            Self::LinearInX(f) => f.eval(x.get()),
+            Self::QuadraticInX(f) => f.eval(x.get()),
+        }
+    }
+
+    /// Evaluates this one-argument costing model, measuring `x` only if the shape depends on it.
+    #[inline]
+    pub fn eval_lazy(&self, x: impl ExMemoryUsage) -> i64 {
+        let mut x = LazyArg::new(x);
+        self.eval_arg(&mut x)
+    }
 }
 
 impl CostingFun<ModelOneArgument> {
-    /// Evaluates CPU and memory costs for one argument of size `x`.
+    /// Evaluates CPU and memory costs for a precomputed argument size `x`.
+    ///
+    /// The caller has already paid to measure `x`. Prefer [`Self::eval_lazy`] when `x` may
+    /// require a traversal so constant-cost shapes skip measurement.
     #[inline]
     pub const fn eval(&self, x: i64) -> ExBudget {
         ExBudget::new(self.cpu.eval(x), self.memory.eval(x))
+    }
+
+    /// Evaluates CPU and memory costs, measuring `x` at most once and skipping it if both shapes
+    /// are constant.
+    #[inline]
+    pub fn eval_lazy(&self, x: impl ExMemoryUsage) -> ExBudget {
+        let mut x = LazyArg::new(x);
+        ExBudget::new(self.cpu.eval_arg(&mut x), self.memory.eval_arg(&mut x))
     }
 }
 
@@ -351,7 +427,11 @@ impl Default for ModelTwoArguments {
 }
 
 impl ModelTwoArguments {
-    /// Evaluates this two-argument costing model for sizes `(x, y)`.
+    /// Evaluates this two-argument costing model for precomputed sizes `(x, y)`.
+    ///
+    /// The caller has already paid to measure both arguments. Prefer [`Self::eval_lazy`] for
+    /// values whose size requires a traversal so unused arguments are skipped and `MinSize` or
+    /// diagonal shapes stop once the smaller argument finishes.
     pub fn eval(&self, mut x: i64, mut y: i64) -> i64 {
         let mut current = self;
         loop {
@@ -410,13 +490,151 @@ impl ModelTwoArguments {
             }
         }
     }
+
+    fn eval_args<X: ExMemoryUsage, Y: ExMemoryUsage>(
+        &self,
+        x: &mut LazyArg<X>,
+        y: &mut LazyArg<Y>,
+    ) -> i64 {
+        let mut current = self;
+        loop {
+            match current {
+                Self::ConstantCost(c) => return *c,
+                Self::LinearInX(f) => return f.eval(x.get()),
+                Self::LinearInY(f) => return f.eval(y.get()),
+                Self::LinearInY2(s) => {
+                    return OneVariableLinear {
+                        intercept: s.intercept,
+                        slope: s.slope,
+                    }
+                    .eval(y.get());
+                }
+                Self::LinearInXAndY(f) => return f.eval(x.get(), y.get()),
+                Self::AddedSizes(f) => return f.eval(x.get().saturating_add(y.get())),
+                Self::SubtractedSizes(s) => return s.eval(x.get(), y.get()),
+                Self::MultipliedSizes(f) => return f.eval(x.get().saturating_mul(y.get())),
+                Self::MinSize(f) => {
+                    let (min_val, exact_x, exact_y) = min_streams(x.stream(), y.stream());
+                    x.set_exact(exact_x);
+                    y.set_exact(exact_y);
+                    return f.eval(min_val);
+                }
+                Self::MaxSize(f) => return f.eval(x.get().max(y.get())),
+                Self::LinearOnDiagonal(c) => match compare_streams(x.stream(), y.stream()) {
+                    StreamCmp::Equal(v) => {
+                        x.set_exact(Some(v));
+                        y.set_exact(Some(v));
+                        return OneVariableLinear {
+                            intercept: c.intercept,
+                            slope: c.slope,
+                        }
+                        .eval(v);
+                    }
+                    StreamCmp::Less { a, b } => {
+                        x.set_exact(Some(a));
+                        y.set_exact(b);
+                        return c.constant;
+                    }
+                    StreamCmp::Greater { a, b } => {
+                        x.set_exact(a);
+                        y.set_exact(Some(b));
+                        return c.constant;
+                    }
+                },
+                Self::ConstOffDiagonal(c) => match compare_streams(x.stream(), y.stream()) {
+                    StreamCmp::Equal(v) => {
+                        x.set_exact(Some(v));
+                        y.set_exact(Some(v));
+                        return c.model.eval(v);
+                    }
+                    StreamCmp::Less { a, b } => {
+                        x.set_exact(Some(a));
+                        y.set_exact(b);
+                        return c.constant;
+                    }
+                    StreamCmp::Greater { a, b } => {
+                        x.set_exact(a);
+                        y.set_exact(Some(b));
+                        return c.constant;
+                    }
+                },
+                Self::ConstAboveDiagonal(c) => match compare_streams(x.stream(), y.stream()) {
+                    StreamCmp::Less { a, b } => {
+                        x.set_exact(Some(a));
+                        y.set_exact(b);
+                        return c.constant;
+                    }
+                    StreamCmp::Equal(v) => {
+                        x.set_exact(Some(v));
+                        y.set_exact(Some(v));
+                        return c.model.eval(v, v);
+                    }
+                    StreamCmp::Greater { a, b } => {
+                        x.set_exact(a);
+                        y.set_exact(Some(b));
+                        current = &c.model;
+                    }
+                },
+                Self::ConstBelowDiagonal(c) => match compare_streams(x.stream(), y.stream()) {
+                    StreamCmp::Greater { a, b } => {
+                        x.set_exact(a);
+                        y.set_exact(Some(b));
+                        return c.constant;
+                    }
+                    StreamCmp::Equal(v) => {
+                        x.set_exact(Some(v));
+                        y.set_exact(Some(v));
+                        return c.model.eval(v, v);
+                    }
+                    StreamCmp::Less { a, b } => {
+                        x.set_exact(Some(a));
+                        y.set_exact(b);
+                        current = &c.model;
+                    }
+                },
+                Self::QuadraticInY(f) => return f.eval(y.get()),
+                Self::QuadraticInXAndY(f) => return f.eval(x.get(), y.get()),
+                Self::WithInteractionInXAndY(f) => return f.eval(x.get(), y.get()),
+                Self::AboveAndBelowDiagonal(c) => {
+                    let xv = x.get();
+                    let yv = y.get();
+                    let (hi, lo) = if xv >= yv { (xv, yv) } else { (yv, xv) };
+                    return c.model.eval(hi, lo);
+                }
+            }
+        }
+    }
+
+    /// Evaluates this two-argument costing model lazily, measuring only the arguments used by
+    /// the shape and bounding `MinSize` and diagonal comparisons to the smaller argument.
+    #[inline]
+    pub fn eval_lazy(&self, x: impl ExMemoryUsage, y: impl ExMemoryUsage) -> i64 {
+        let mut x = LazyArg::new(x);
+        let mut y = LazyArg::new(y);
+        self.eval_args(&mut x, &mut y)
+    }
 }
 
 impl CostingFun<ModelTwoArguments> {
-    /// Evaluates CPU and memory costs for two arguments of sizes `(x, y)`.
+    /// Evaluates CPU and memory costs for precomputed argument sizes `(x, y)`.
+    ///
+    /// The caller has already paid to measure both arguments. Prefer [`Self::eval_lazy`] when
+    /// either argument may require a traversal.
     #[inline]
     pub fn eval(&self, x: i64, y: i64) -> ExBudget {
         ExBudget::new(self.cpu.eval(x, y), self.memory.eval(x, y))
+    }
+
+    /// Evaluates CPU and memory costs lazily, measuring each argument only when needed and
+    /// bounding `MinSize` and diagonal comparisons to the smaller argument.
+    #[inline]
+    pub fn eval_lazy(&self, x: impl ExMemoryUsage, y: impl ExMemoryUsage) -> ExBudget {
+        let mut x = LazyArg::new(x);
+        let mut y = LazyArg::new(y);
+        ExBudget::new(
+            self.cpu.eval_args(&mut x, &mut y),
+            self.memory.eval_args(&mut x, &mut y),
+        )
     }
 }
 
@@ -452,7 +670,10 @@ impl Default for ModelThreeArguments {
 }
 
 impl ModelThreeArguments {
-    /// Evaluates this three-argument costing model for sizes `(x, y, z)`.
+    /// Evaluates this three-argument costing model for precomputed sizes `(x, y, z)`.
+    ///
+    /// The caller has already paid to measure all three arguments. Prefer [`Self::eval_lazy`]
+    /// when any argument may require a traversal.
     #[inline]
     pub fn eval(&self, x: i64, y: i64, z: i64) -> i64 {
         match *self {
@@ -474,13 +695,89 @@ impl ModelThreeArguments {
             Self::ExpModCost(f) => f.eval(x, y, z),
         }
     }
+
+    fn eval_args<X: ExMemoryUsage, Y: ExMemoryUsage, Z: ExMemoryUsage>(
+        &self,
+        x: &mut LazyArg<X>,
+        y: &mut LazyArg<Y>,
+        z: &mut LazyArg<Z>,
+    ) -> i64 {
+        match *self {
+            Self::ConstantCost(c) => c,
+            Self::LinearInX(f) => f.eval(x.get()),
+            Self::LinearInY(f) => f.eval(y.get()),
+            Self::LinearInZ(f) => f.eval(z.get()),
+            Self::QuadraticInZ(f) => f.eval(z.get()),
+            Self::LiteralInYOrLinearInZ(f) => {
+                let yv = y.get();
+                if yv == 0 { f.eval(z.get()) } else { yv }
+            }
+            Self::LinearInMaxYZ(f) => f.eval(y.get().max(z.get())),
+            Self::LinearInYAndZ(f) => f.eval(y.get(), z.get()),
+            Self::QuadraticInYAndZ(f) => f.eval(y.get(), z.get()),
+            Self::ExpModCost(f) => {
+                let ee = y.get();
+                let mm = z.get();
+                let apply_penalty = match compare_streams(x.stream(), SizeStream::single(mm)) {
+                    StreamCmp::Less { a, .. } => {
+                        x.set_exact(Some(a));
+                        false
+                    }
+                    StreamCmp::Equal(v) => {
+                        x.set_exact(Some(v));
+                        false
+                    }
+                    StreamCmp::Greater { a, .. } => {
+                        x.set_exact(a);
+                        true
+                    }
+                };
+                f.eval_with_penalty(ee, mm, apply_penalty)
+            }
+        }
+    }
+
+    /// Evaluates this three-argument costing model lazily, measuring only the arguments used by
+    /// the shape.
+    #[inline]
+    pub fn eval_lazy(
+        &self,
+        x: impl ExMemoryUsage,
+        y: impl ExMemoryUsage,
+        z: impl ExMemoryUsage,
+    ) -> i64 {
+        let mut x = LazyArg::new(x);
+        let mut y = LazyArg::new(y);
+        let mut z = LazyArg::new(z);
+        self.eval_args(&mut x, &mut y, &mut z)
+    }
 }
 
 impl CostingFun<ModelThreeArguments> {
-    /// Evaluates CPU and memory costs for three arguments of sizes `(x, y, z)`.
+    /// Evaluates CPU and memory costs for precomputed argument sizes `(x, y, z)`.
+    ///
+    /// The caller has already paid to measure all three arguments. Prefer [`Self::eval_lazy`]
+    /// when any argument may require a traversal.
     #[inline]
     pub fn eval(&self, x: i64, y: i64, z: i64) -> ExBudget {
         ExBudget::new(self.cpu.eval(x, y, z), self.memory.eval(x, y, z))
+    }
+
+    /// Evaluates CPU and memory costs lazily, measuring only the arguments used by either shape.
+    #[inline]
+    pub fn eval_lazy(
+        &self,
+        x: impl ExMemoryUsage,
+        y: impl ExMemoryUsage,
+        z: impl ExMemoryUsage,
+    ) -> ExBudget {
+        let mut x = LazyArg::new(x);
+        let mut y = LazyArg::new(y);
+        let mut z = LazyArg::new(z);
+        ExBudget::new(
+            self.cpu.eval_args(&mut x, &mut y, &mut z),
+            self.memory.eval_args(&mut x, &mut y, &mut z),
+        )
     }
 }
 
@@ -500,7 +797,10 @@ impl Default for ModelFourArguments {
 }
 
 impl ModelFourArguments {
-    /// Evaluates this four-argument costing model for sizes `(x, y, z, u)`.
+    /// Evaluates this four-argument costing model for precomputed sizes `(x, y, z, u)`.
+    ///
+    /// The caller has already paid to measure all four arguments. Prefer [`Self::eval_lazy`]
+    /// when any argument may require a traversal.
     #[inline]
     pub const fn eval(&self, _x: i64, _y: i64, _z: i64, u: i64) -> i64 {
         match *self {
@@ -508,13 +808,49 @@ impl ModelFourArguments {
             Self::LinearInU(f) => f.eval(u),
         }
     }
+
+    fn eval_args<U: ExMemoryUsage>(&self, u: &mut LazyArg<U>) -> i64 {
+        match *self {
+            Self::ConstantCost(c) => c,
+            Self::LinearInU(f) => f.eval(u.get()),
+        }
+    }
+
+    /// Evaluates this four-argument costing model lazily, measuring only `u` when linear.
+    #[inline]
+    pub fn eval_lazy(
+        &self,
+        _x: impl ExMemoryUsage,
+        _y: impl ExMemoryUsage,
+        _z: impl ExMemoryUsage,
+        u: impl ExMemoryUsage,
+    ) -> i64 {
+        let mut u = LazyArg::new(u);
+        self.eval_args(&mut u)
+    }
 }
 
 impl CostingFun<ModelFourArguments> {
-    /// Evaluates CPU and memory costs for four arguments of sizes `(x, y, z, u)`.
+    /// Evaluates CPU and memory costs for precomputed argument sizes `(x, y, z, u)`.
+    ///
+    /// The caller has already paid to measure all four arguments. Prefer [`Self::eval_lazy`]
+    /// when any argument may require a traversal.
     #[inline]
     pub const fn eval(&self, x: i64, y: i64, z: i64, u: i64) -> ExBudget {
         ExBudget::new(self.cpu.eval(x, y, z, u), self.memory.eval(x, y, z, u))
+    }
+
+    /// Evaluates CPU and memory costs lazily, measuring only `u` if either shape depends on it.
+    #[inline]
+    pub fn eval_lazy(
+        &self,
+        _x: impl ExMemoryUsage,
+        _y: impl ExMemoryUsage,
+        _z: impl ExMemoryUsage,
+        u: impl ExMemoryUsage,
+    ) -> ExBudget {
+        let mut u = LazyArg::new(u);
+        ExBudget::new(self.cpu.eval_args(&mut u), self.memory.eval_args(&mut u))
     }
 }
 
@@ -532,9 +868,27 @@ impl Default for ModelFiveArguments {
 }
 
 impl ModelFiveArguments {
-    /// Evaluates this five-argument costing model.
+    /// Evaluates this five-argument costing model for precomputed sizes.
+    ///
+    /// The caller has already paid to measure all five arguments. Prefer [`Self::eval_lazy`] to
+    /// skip measurement altogether.
     #[inline]
     pub const fn eval(&self, _x: i64, _y: i64, _z: i64, _u: i64, _v: i64) -> i64 {
+        match *self {
+            Self::ConstantCost(c) => c,
+        }
+    }
+
+    /// Evaluates this five-argument costing model lazily without measuring any argument.
+    #[inline]
+    pub fn eval_lazy(
+        &self,
+        _x: impl ExMemoryUsage,
+        _y: impl ExMemoryUsage,
+        _z: impl ExMemoryUsage,
+        _u: impl ExMemoryUsage,
+        _v: impl ExMemoryUsage,
+    ) -> i64 {
         match *self {
             Self::ConstantCost(c) => c,
         }
@@ -542,12 +896,31 @@ impl ModelFiveArguments {
 }
 
 impl CostingFun<ModelFiveArguments> {
-    /// Evaluates CPU and memory costs for five arguments.
+    /// Evaluates CPU and memory costs for five precomputed argument sizes.
+    ///
+    /// The caller has already paid to measure all five arguments. Prefer [`Self::eval_lazy`] to
+    /// skip measurement altogether.
     #[inline]
     pub const fn eval(&self, x: i64, y: i64, z: i64, u: i64, v: i64) -> ExBudget {
         ExBudget::new(
             self.cpu.eval(x, y, z, u, v),
             self.memory.eval(x, y, z, u, v),
+        )
+    }
+
+    /// Evaluates CPU and memory costs lazily without measuring any argument.
+    #[inline]
+    pub fn eval_lazy(
+        &self,
+        x: impl ExMemoryUsage,
+        y: impl ExMemoryUsage,
+        z: impl ExMemoryUsage,
+        u: impl ExMemoryUsage,
+        v: impl ExMemoryUsage,
+    ) -> ExBudget {
+        ExBudget::new(
+            self.cpu.eval_lazy(&x, &y, &z, &u, &v),
+            self.memory.eval_lazy(&x, &y, &z, &u, &v),
         )
     }
 }
@@ -566,9 +939,28 @@ impl Default for ModelSixArguments {
 }
 
 impl ModelSixArguments {
-    /// Evaluates this six-argument costing model.
+    /// Evaluates this six-argument costing model for precomputed sizes.
+    ///
+    /// The caller has already paid to measure all six arguments. Prefer [`Self::eval_lazy`] to
+    /// skip measurement altogether.
     #[inline]
     pub const fn eval(&self, _x: i64, _y: i64, _z: i64, _u: i64, _v: i64, _w: i64) -> i64 {
+        match *self {
+            Self::ConstantCost(c) => c,
+        }
+    }
+
+    /// Evaluates this six-argument costing model lazily without measuring any argument.
+    #[inline]
+    pub fn eval_lazy(
+        &self,
+        _x: impl ExMemoryUsage,
+        _y: impl ExMemoryUsage,
+        _z: impl ExMemoryUsage,
+        _u: impl ExMemoryUsage,
+        _v: impl ExMemoryUsage,
+        _w: impl ExMemoryUsage,
+    ) -> i64 {
         match *self {
             Self::ConstantCost(c) => c,
         }
@@ -576,12 +968,32 @@ impl ModelSixArguments {
 }
 
 impl CostingFun<ModelSixArguments> {
-    /// Evaluates CPU and memory costs for six arguments.
+    /// Evaluates CPU and memory costs for six precomputed argument sizes.
+    ///
+    /// The caller has already paid to measure all six arguments. Prefer [`Self::eval_lazy`] to
+    /// skip measurement altogether.
     #[inline]
     pub const fn eval(&self, x: i64, y: i64, z: i64, u: i64, v: i64, w: i64) -> ExBudget {
         ExBudget::new(
             self.cpu.eval(x, y, z, u, v, w),
             self.memory.eval(x, y, z, u, v, w),
+        )
+    }
+
+    /// Evaluates CPU and memory costs lazily without measuring any argument.
+    #[inline]
+    pub fn eval_lazy(
+        &self,
+        x: impl ExMemoryUsage,
+        y: impl ExMemoryUsage,
+        z: impl ExMemoryUsage,
+        u: impl ExMemoryUsage,
+        v: impl ExMemoryUsage,
+        w: impl ExMemoryUsage,
+    ) -> ExBudget {
+        ExBudget::new(
+            self.cpu.eval_lazy(&x, &y, &z, &u, &v, &w),
+            self.memory.eval_lazy(&x, &y, &z, &u, &v, &w),
         )
     }
 }
@@ -973,5 +1385,412 @@ mod tests {
             .eval(1, 2, 3, 4, 5, 6),
             ExBudget::new(94375, 32)
         );
+    }
+
+    struct CountingMeasure {
+        size: i64,
+        calls: std::cell::Cell<usize>,
+    }
+
+    impl CountingMeasure {
+        fn new(size: i64) -> Self {
+            Self {
+                size,
+                calls: std::cell::Cell::new(0),
+            }
+        }
+
+        fn calls(&self) -> usize {
+            self.calls.get()
+        }
+    }
+
+    impl ExMemoryUsage for CountingMeasure {
+        fn memory_usage(&self) -> i64 {
+            self.calls.set(self.calls.get() + 1);
+            self.size
+        }
+    }
+
+    #[test]
+    fn eval_lazy_matches_eager_eval_for_every_shape_and_skips_unused_args() {
+        let lin = OneVariableLinear {
+            intercept: 10,
+            slope: 3,
+        };
+        let lin2 = TwoVariableLinear {
+            intercept: 10,
+            slope1: 3,
+            slope2: 4,
+        };
+        let quad1 = OneVariableQuadratic {
+            c0: 5,
+            c1: 2,
+            c2: 3,
+        };
+        let quad2 = TwoVariableQuadratic {
+            minimum: 50,
+            c00: 10,
+            c10: 2,
+            c01: 3,
+            c20: 4,
+            c11: 5,
+            c02: -6,
+        };
+        let sub = SubtractedSizes {
+            intercept: 10,
+            slope: 3,
+            minimum: 2,
+        };
+        let inter = TwoVariableWithInteraction {
+            c00: 100,
+            c10: 2,
+            c01: 3,
+            c11: 5,
+        };
+
+        // ModelOneArgument: all shapes.
+        let one_shapes = [
+            (ModelOneArgument::ConstantCost(42), 0usize),
+            (ModelOneArgument::LinearInX(lin), 1),
+            (ModelOneArgument::QuadraticInX(quad1), 1),
+        ];
+        for (model, expected_calls) in &one_shapes {
+            for &x in &[0, 5, i64::MAX] {
+                let cx = CountingMeasure::new(x);
+                assert_eq!(model.eval_lazy(&cx), model.eval(x));
+                assert_eq!(cx.calls(), *expected_calls, "{model:?} x={x}");
+            }
+        }
+        // CostingFun<ModelOneArgument> caches x across cpu and memory.
+        let cx = CountingMeasure::new(7);
+        let cf1 = CostingFun::new(
+            ModelOneArgument::LinearInX(lin),
+            ModelOneArgument::QuadraticInX(quad1),
+        );
+        assert_eq!(cf1.eval_lazy(&cx), cf1.eval(7));
+        assert_eq!(cx.calls(), 1);
+        let cx_const = CountingMeasure::new(7);
+        let cf1_const = CostingFun::new(
+            ModelOneArgument::ConstantCost(11),
+            ModelOneArgument::ConstantCost(22),
+        );
+        assert_eq!(cf1_const.eval_lazy(&cx_const), cf1_const.eval(7));
+        assert_eq!(cx_const.calls(), 0);
+
+        // ModelTwoArguments: all 18 shapes across x < y, x == y, x > y, and saturation.
+        let two_shapes: Vec<(ModelTwoArguments, usize, usize)> = vec![
+            (ModelTwoArguments::ConstantCost(99), 0, 0),
+            (ModelTwoArguments::LinearInX(lin), 1, 0),
+            (ModelTwoArguments::LinearInY(lin), 0, 1),
+            (ModelTwoArguments::LinearInY2(sub), 0, 1),
+            (ModelTwoArguments::LinearInXAndY(lin2), 1, 1),
+            (ModelTwoArguments::AddedSizes(lin), 1, 1),
+            (ModelTwoArguments::SubtractedSizes(sub), 1, 1),
+            (ModelTwoArguments::MultipliedSizes(lin), 1, 1),
+            (ModelTwoArguments::MinSize(lin), 1, 1),
+            (ModelTwoArguments::MaxSize(lin), 1, 1),
+            (
+                ModelTwoArguments::LinearOnDiagonal(ConstantOrLinear {
+                    constant: 99,
+                    intercept: 10,
+                    slope: 3,
+                }),
+                1,
+                1,
+            ),
+            (
+                ModelTwoArguments::ConstOffDiagonal(ConstantOrOneArgument {
+                    constant: 99,
+                    model: ModelOneArgument::QuadraticInX(quad1),
+                }),
+                1,
+                1,
+            ),
+            (
+                ModelTwoArguments::ConstAboveDiagonal(ConstantOrTwoArguments {
+                    constant: 77,
+                    model: Box::new(ModelTwoArguments::MultipliedSizes(lin)),
+                }),
+                1,
+                1,
+            ),
+            (
+                ModelTwoArguments::ConstBelowDiagonal(ConstantOrTwoArguments {
+                    constant: 88,
+                    model: Box::new(ModelTwoArguments::AddedSizes(lin)),
+                }),
+                1,
+                1,
+            ),
+            (ModelTwoArguments::QuadraticInY(quad1), 0, 1),
+            (ModelTwoArguments::QuadraticInXAndY(quad2), 1, 1),
+            (ModelTwoArguments::WithInteractionInXAndY(inter), 1, 1),
+            (
+                ModelTwoArguments::AboveAndBelowDiagonal(ConstantOrTwoArguments {
+                    constant: 123,
+                    model: Box::new(ModelTwoArguments::SubtractedSizes(sub)),
+                }),
+                1,
+                1,
+            ),
+        ];
+        for (model, exp_x, exp_y) in &two_shapes {
+            for &(x, y) in &[(3, 7), (5, 5), (9, 4), (0, i64::MAX), (i64::MAX, i64::MAX)] {
+                let cx = CountingMeasure::new(x);
+                let cy = CountingMeasure::new(y);
+                assert_eq!(model.eval_lazy(&cx, &cy), model.eval(x, y));
+                assert_eq!(cx.calls(), *exp_x, "{model:?} ({x}, {y})");
+                assert_eq!(cy.calls(), *exp_y, "{model:?} ({x}, {y})");
+            }
+        }
+        // CostingFun<ModelTwoArguments> caches both arguments across cpu and memory.
+        let cx = CountingMeasure::new(4);
+        let cy = CountingMeasure::new(9);
+        let cf2_min = CostingFun::new(
+            ModelTwoArguments::MinSize(lin),
+            ModelTwoArguments::MinSize(lin),
+        );
+        assert_eq!(cf2_min.eval_lazy(&cx, &cy), cf2_min.eval(4, 9));
+        assert_eq!((cx.calls(), cy.calls()), (1, 1));
+
+        // ModelThreeArguments: all 10 shapes.
+        let expmod = ExpModCosting {
+            coefficient00: 100,
+            coefficient11: 20,
+            coefficient12: 3,
+        };
+        let three_shapes: Vec<(ModelThreeArguments, [usize; 3])> = vec![
+            (ModelThreeArguments::ConstantCost(7), [0, 0, 0]),
+            (ModelThreeArguments::LinearInX(lin), [1, 0, 0]),
+            (ModelThreeArguments::LinearInY(lin), [0, 1, 0]),
+            (ModelThreeArguments::LinearInZ(lin), [0, 0, 1]),
+            (ModelThreeArguments::QuadraticInZ(quad1), [0, 0, 1]),
+            (ModelThreeArguments::LinearInMaxYZ(lin), [0, 1, 1]),
+            (ModelThreeArguments::LinearInYAndZ(lin2), [0, 1, 1]),
+            (ModelThreeArguments::QuadraticInYAndZ(quad2), [0, 1, 1]),
+            (ModelThreeArguments::ExpModCost(expmod), [1, 1, 1]),
+        ];
+        for (model, exp) in &three_shapes {
+            for &(x, y, z) in &[(4, 2, 5), (5, 2, 5), (6, 2, 5), (0, 0, i64::MAX)] {
+                let cx = CountingMeasure::new(x);
+                let cy = CountingMeasure::new(y);
+                let cz = CountingMeasure::new(z);
+                assert_eq!(model.eval_lazy(&cx, &cy, &cz), model.eval(x, y, z));
+                assert_eq!([cx.calls(), cy.calls(), cz.calls()], *exp, "{model:?}");
+            }
+        }
+        // LiteralInYOrLinearInZ: skips z when y != 0, measures z when y == 0, never measures x.
+        let lit = ModelThreeArguments::LiteralInYOrLinearInZ(lin);
+        let (cx, cy, cz) = (
+            CountingMeasure::new(9),
+            CountingMeasure::new(42),
+            CountingMeasure::new(6),
+        );
+        assert_eq!(lit.eval_lazy(&cx, &cy, &cz), lit.eval(9, 42, 6));
+        assert_eq!([cx.calls(), cy.calls(), cz.calls()], [0, 1, 0]);
+        let (cx, cy, cz) = (
+            CountingMeasure::new(9),
+            CountingMeasure::new(0),
+            CountingMeasure::new(6),
+        );
+        assert_eq!(lit.eval_lazy(&cx, &cy, &cz), lit.eval(9, 0, 6));
+        assert_eq!([cx.calls(), cy.calls(), cz.calls()], [0, 1, 1]);
+
+        // CostingFun<ModelThreeArguments>: writeBits-like (LinearInY, LinearInX) skips z.
+        let (cx, cy, cz) = (
+            CountingMeasure::new(3),
+            CountingMeasure::new(4),
+            CountingMeasure::new(5),
+        );
+        let cf3 = CostingFun::new(
+            ModelThreeArguments::LinearInY(lin),
+            ModelThreeArguments::LinearInX(lin),
+        );
+        assert_eq!(cf3.eval_lazy(&cx, &cy, &cz), cf3.eval(3, 4, 5));
+        assert_eq!([cx.calls(), cy.calls(), cz.calls()], [1, 1, 0]);
+
+        // ModelFourArguments, ModelFiveArguments, ModelSixArguments.
+        let (cx, cy, cz, cu) = (
+            CountingMeasure::new(1),
+            CountingMeasure::new(2),
+            CountingMeasure::new(3),
+            CountingMeasure::new(4),
+        );
+        let cf4_const = CostingFun::new(
+            ModelFourArguments::ConstantCost(11),
+            ModelFourArguments::ConstantCost(22),
+        );
+        assert_eq!(
+            cf4_const.eval_lazy(&cx, &cy, &cz, &cu),
+            cf4_const.eval(1, 2, 3, 4)
+        );
+        assert_eq!(
+            [cx.calls(), cy.calls(), cz.calls(), cu.calls()],
+            [0, 0, 0, 0]
+        );
+        let cf4_lin = CostingFun::new(
+            ModelFourArguments::LinearInU(lin),
+            ModelFourArguments::LinearInU(lin),
+        );
+        assert_eq!(
+            cf4_lin.eval_lazy(&cx, &cy, &cz, &cu),
+            cf4_lin.eval(1, 2, 3, 4)
+        );
+        assert_eq!(
+            [cx.calls(), cy.calls(), cz.calls(), cu.calls()],
+            [0, 0, 0, 1]
+        );
+
+        let (c1, c2, c3, c4, c5, c6) = (
+            CountingMeasure::new(1),
+            CountingMeasure::new(2),
+            CountingMeasure::new(3),
+            CountingMeasure::new(4),
+            CountingMeasure::new(5),
+            CountingMeasure::new(6),
+        );
+        let cf5 = CostingFun::new(
+            ModelFiveArguments::ConstantCost(12),
+            ModelFiveArguments::ConstantCost(3),
+        );
+        assert_eq!(
+            cf5.eval_lazy(&c1, &c2, &c3, &c4, &c5),
+            cf5.eval(1, 2, 3, 4, 5)
+        );
+        assert_eq!(
+            [c1.calls(), c2.calls(), c3.calls(), c4.calls(), c5.calls()],
+            [0; 5]
+        );
+
+        let cf6 = CostingFun::new(
+            ModelSixArguments::ConstantCost(94_375),
+            ModelSixArguments::ConstantCost(32),
+        );
+        assert_eq!(
+            cf6.eval_lazy(&c1, &c2, &c3, &c4, &c5, &c6),
+            cf6.eval(1, 2, 3, 4, 5, 6)
+        );
+        assert_eq!(
+            [
+                c1.calls(),
+                c2.calls(),
+                c3.calls(),
+                c4.calls(),
+                c5.calls(),
+                c6.calls()
+            ],
+            [0; 6]
+        );
+    }
+
+    #[test]
+    fn min_size_and_diagonal_models_bound_large_data_traversal_in_either_order() {
+        use pallas_codec::utils::{KeyValuePairs, MaybeIndefArray};
+        use pallas_primitives::{BigInt, Int, PlutusData};
+
+        use super::super::size::{DataNodeCount, data_nodes_visited, reset_visit_counters};
+        use crate::uplc::Constant;
+
+        let small = PlutusData::BigInt(BigInt::Int(Int::from(0))); // size 5, 1 node
+        let flat_big = PlutusData::Array(MaybeIndefArray::Def(vec![small.clone(); 50_000]));
+        let map_big = PlutusData::Map(KeyValuePairs::Def(vec![
+            (small.clone(), small.clone());
+            25_000
+        ]));
+        let mut deep_big = small.clone();
+        for _ in 0..5_000 {
+            deep_big = PlutusData::Array(MaybeIndefArray::Def(vec![deep_big]));
+        }
+
+        let min_fun = CostingFun::new(
+            ModelTwoArguments::MinSize(OneVariableLinear {
+                intercept: 1_060_367,
+                slope: 12_586,
+            }),
+            ModelTwoArguments::ConstantCost(1),
+        );
+        let expected_small = min_fun.eval(5, 5);
+
+        for big in [&flat_big, &map_big, &deep_big] {
+            reset_visit_counters();
+            assert_eq!(min_fun.eval_lazy(big, &small), expected_small);
+            assert!(
+                data_nodes_visited() <= 4,
+                "(big, small) visited={}",
+                data_nodes_visited()
+            );
+
+            reset_visit_counters();
+            assert_eq!(min_fun.eval_lazy(&small, big), expected_small);
+            assert!(
+                data_nodes_visited() <= 4,
+                "(small, big) visited={}",
+                data_nodes_visited()
+            );
+        }
+
+        // Wrapped Constant::Data and DataNodeCount also bound visits in either order.
+        let big_const = Constant::Data(flat_big.clone());
+        let small_const = Constant::Data(small.clone());
+        reset_visit_counters();
+        assert_eq!(min_fun.eval_lazy(&big_const, &small_const), expected_small);
+        assert!(data_nodes_visited() <= 4);
+        reset_visit_counters();
+        assert_eq!(min_fun.eval_lazy(&small_const, &big_const), expected_small);
+        assert!(data_nodes_visited() <= 4);
+
+        let expected_one_node = min_fun.eval(1, 1);
+        reset_visit_counters();
+        assert_eq!(
+            min_fun.eval_lazy(DataNodeCount(&flat_big), DataNodeCount(&small)),
+            expected_one_node
+        );
+        assert!(data_nodes_visited() <= 4);
+        reset_visit_counters();
+        assert_eq!(
+            min_fun.eval_lazy(DataNodeCount(&small), DataNodeCount(&flat_big)),
+            expected_one_node
+        );
+        assert!(data_nodes_visited() <= 4);
+
+        // Diagonal shapes stop early when one Data is small and the other is large.
+        let diag = ModelTwoArguments::LinearOnDiagonal(ConstantOrLinear {
+            constant: 777,
+            intercept: 10,
+            slope: 3,
+        });
+        reset_visit_counters();
+        assert_eq!(diag.eval_lazy(&flat_big, &small), 777);
+        assert!(data_nodes_visited() <= 4);
+        reset_visit_counters();
+        assert_eq!(diag.eval_lazy(&small, &flat_big), 777);
+        assert!(data_nodes_visited() <= 4);
+
+        let above = ModelTwoArguments::ConstAboveDiagonal(ConstantOrTwoArguments {
+            constant: 888,
+            model: Box::new(ModelTwoArguments::ConstantCost(111)),
+        });
+        reset_visit_counters();
+        assert_eq!(above.eval_lazy(&small, &flat_big), 888);
+        assert!(data_nodes_visited() <= 4);
+        // When x > y and nested model is constant, big is still bounded.
+        reset_visit_counters();
+        assert_eq!(above.eval_lazy(&flat_big, &small), 111);
+        assert!(data_nodes_visited() <= 4);
+
+        let below = ModelTwoArguments::ConstBelowDiagonal(ConstantOrTwoArguments {
+            constant: 999,
+            model: Box::new(ModelTwoArguments::ConstantCost(222)),
+        });
+        reset_visit_counters();
+        assert_eq!(below.eval_lazy(&flat_big, &small), 999);
+        assert!(data_nodes_visited() <= 4);
+        reset_visit_counters();
+        assert_eq!(below.eval_lazy(&small, &flat_big), 222);
+        assert!(data_nodes_visited() <= 4);
+
+        // Drop deep_big iteratively via Constant::Data to avoid recursive PlutusData::drop.
+        drop(Constant::Data(deep_big));
     }
 }

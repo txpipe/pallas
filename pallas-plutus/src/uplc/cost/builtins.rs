@@ -13,6 +13,7 @@ use super::function::{
     ModelTwoArguments, OneVariableLinear, OneVariableQuadratic, SubtractedSizes, TwoVariableLinear,
     TwoVariableQuadratic, TwoVariableWithInteraction,
 };
+use super::size::ExMemoryUsage;
 use super::{CostModelError, ExBudget};
 
 /// Builtin costing-shape variant corresponding to `builtinCostModel{A..E}.json`.
@@ -283,25 +284,75 @@ impl BuiltinCosts {
         self.get(fun).and_then(BuiltinCostingFun::as_six)
     }
 
-    /// Evaluates a one-argument builtin's cost, returning `None` if absent or mismatched.
+    /// Evaluates a one-argument builtin's cost from a precomputed size `x`, returning `None` if
+    /// absent or mismatched.
+    ///
+    /// The caller has already paid to measure `x`. Prefer [`Self::eval_one_lazy`] when `x` may
+    /// require a traversal so constant-cost builtins skip measurement.
     #[inline]
     pub fn eval_one(&self, fun: DefaultFunction, x: i64) -> Option<ExBudget> {
         self.get_one(fun).map(|f| f.eval(x))
     }
 
-    /// Evaluates a two-argument builtin's cost, returning `None` if absent or mismatched.
+    /// Evaluates a one-argument builtin's cost lazily, measuring `x` only if required by the
+    /// CPU or memory shape. Returns `None` if absent or mismatched.
+    #[inline]
+    pub fn eval_one_lazy(&self, fun: DefaultFunction, x: impl ExMemoryUsage) -> Option<ExBudget> {
+        self.get_one(fun).map(|f| f.eval_lazy(x))
+    }
+
+    /// Evaluates a two-argument builtin's cost from precomputed sizes `(x, y)`, returning `None`
+    /// if absent or mismatched.
+    ///
+    /// The caller has already paid to measure both arguments. Prefer [`Self::eval_two_lazy`] so
+    /// unused arguments are skipped and `MinSize` or diagonal shapes bound traversal to the
+    /// smaller argument.
     #[inline]
     pub fn eval_two(&self, fun: DefaultFunction, x: i64, y: i64) -> Option<ExBudget> {
         self.get_two(fun).map(|f| f.eval(x, y))
     }
 
-    /// Evaluates a three-argument builtin's cost, returning `None` if absent or mismatched.
+    /// Evaluates a two-argument builtin's cost lazily, skipping unused arguments and bounding
+    /// `MinSize` and diagonal comparisons to the smaller argument. Returns `None` if absent or
+    /// mismatched.
+    #[inline]
+    pub fn eval_two_lazy(
+        &self,
+        fun: DefaultFunction,
+        x: impl ExMemoryUsage,
+        y: impl ExMemoryUsage,
+    ) -> Option<ExBudget> {
+        self.get_two(fun).map(|f| f.eval_lazy(x, y))
+    }
+
+    /// Evaluates a three-argument builtin's cost from precomputed sizes `(x, y, z)`, returning
+    /// `None` if absent or mismatched.
+    ///
+    /// The caller has already paid to measure all three arguments. Prefer
+    /// [`Self::eval_three_lazy`] when any argument may require a traversal.
     #[inline]
     pub fn eval_three(&self, fun: DefaultFunction, x: i64, y: i64, z: i64) -> Option<ExBudget> {
         self.get_three(fun).map(|f| f.eval(x, y, z))
     }
 
-    /// Evaluates a four-argument builtin's cost, returning `None` if absent or mismatched.
+    /// Evaluates a three-argument builtin's cost lazily, measuring only the arguments used by
+    /// the CPU or memory shape. Returns `None` if absent or mismatched.
+    #[inline]
+    pub fn eval_three_lazy(
+        &self,
+        fun: DefaultFunction,
+        x: impl ExMemoryUsage,
+        y: impl ExMemoryUsage,
+        z: impl ExMemoryUsage,
+    ) -> Option<ExBudget> {
+        self.get_three(fun).map(|f| f.eval_lazy(x, y, z))
+    }
+
+    /// Evaluates a four-argument builtin's cost from precomputed sizes `(x, y, z, u)`, returning
+    /// `None` if absent or mismatched.
+    ///
+    /// The caller has already paid to measure all four arguments. Prefer
+    /// [`Self::eval_four_lazy`] when any argument may require a traversal.
     #[inline]
     pub fn eval_four(
         &self,
@@ -314,7 +365,25 @@ impl BuiltinCosts {
         self.get_four(fun).map(|f| f.eval(x, y, z, u))
     }
 
-    /// Evaluates a six-argument builtin's cost, returning `None` if absent or mismatched.
+    /// Evaluates a four-argument builtin's cost lazily, measuring only the arguments used by the
+    /// CPU or memory shape. Returns `None` if absent or mismatched.
+    #[inline]
+    pub fn eval_four_lazy(
+        &self,
+        fun: DefaultFunction,
+        x: impl ExMemoryUsage,
+        y: impl ExMemoryUsage,
+        z: impl ExMemoryUsage,
+        u: impl ExMemoryUsage,
+    ) -> Option<ExBudget> {
+        self.get_four(fun).map(|f| f.eval_lazy(x, y, z, u))
+    }
+
+    /// Evaluates a six-argument builtin's cost from precomputed sizes, returning `None` if
+    /// absent or mismatched.
+    ///
+    /// The caller has already paid to measure all six arguments. Prefer [`Self::eval_six_lazy`]
+    /// to skip measurement on constant-cost builtins.
     #[inline]
     #[allow(clippy::too_many_arguments)]
     pub fn eval_six(
@@ -328,6 +397,23 @@ impl BuiltinCosts {
         w: i64,
     ) -> Option<ExBudget> {
         self.get_six(fun).map(|f| f.eval(x, y, z, u, v, w))
+    }
+
+    /// Evaluates a six-argument builtin's cost lazily without measuring unused arguments.
+    /// Returns `None` if absent or mismatched.
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub fn eval_six_lazy(
+        &self,
+        fun: DefaultFunction,
+        x: impl ExMemoryUsage,
+        y: impl ExMemoryUsage,
+        z: impl ExMemoryUsage,
+        u: impl ExMemoryUsage,
+        v: impl ExMemoryUsage,
+        w: impl ExMemoryUsage,
+    ) -> Option<ExBudget> {
+        self.get_six(fun).map(|f| f.eval_lazy(x, y, z, u, v, w))
     }
 }
 

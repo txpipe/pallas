@@ -4,6 +4,12 @@
 //! Recursive traversals over `PlutusData` are iterative so deeply nested inputs
 //! never overflow the native call stack.
 
+use std::collections::BTreeMap;
+use std::collections::btree_map::Values;
+use std::fmt;
+use std::iter::FusedIterator;
+use std::slice;
+
 use dashu_int::IBig;
 use dashu_int::ops::BitTest;
 use pallas_codec::utils::{KeyValuePairs, MaybeIndefArray};
@@ -107,9 +113,29 @@ pub fn bytestring_size(bytes: &[u8]) -> i64 {
 }
 
 /// Default memory usage of a Unicode string: number of Unicode scalar values (`0` for `""`).
+///
+/// Traverses the full string eagerly. For bounded or lazy costing, see
+/// [`string_size_bounded`] and [`ExMemoryUsage::memory_usage_stream`].
 #[inline]
 pub fn string_size(s: &str) -> i64 {
     usize_to_sat_i64(s.chars().count())
+}
+
+/// Bounded variant of [`string_size`] returning `string_size(s).min(limit)`.
+///
+/// Stops scanning `s` once `limit` Unicode scalar values have been counted.
+pub fn string_size_bounded(s: &str, limit: i64) -> i64 {
+    if limit <= 0 {
+        return limit;
+    }
+    let mut count = 0i64;
+    for _ in s.chars() {
+        count += 1;
+        if count >= limit {
+            return limit;
+        }
+    }
+    count
 }
 
 /// UTF-8 byte-length measure (`TextCostedByByteLength`): `len_in_bytes / 4`.
@@ -164,49 +190,425 @@ pub fn integer_literally(n: &IBig) -> i64 {
     i64::try_from(&mag).unwrap_or(i64::MAX)
 }
 
-fn push_data_children<'a>(node: &'a PlutusData, stack: &mut Vec<&'a PlutusData>) {
-    match node {
-        PlutusData::Constr(c) => match &c.fields {
-            MaybeIndefArray::Def(xs) | MaybeIndefArray::Indef(xs) => stack.extend(xs.iter()),
-        },
-        PlutusData::Map(KeyValuePairs::Def(kvs) | KeyValuePairs::Indef(kvs)) => {
-            for (k, v) in kvs {
-                stack.push(k);
-                stack.push(v);
+#[cfg(test)]
+thread_local! {
+    static DATA_NODES_VISITED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static STR_CHUNKS_VISITED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn reset_visit_counters() {
+    DATA_NODES_VISITED.with(|c| c.set(0));
+    STR_CHUNKS_VISITED.with(|c| c.set(0));
+}
+
+#[cfg(test)]
+pub(crate) fn data_nodes_visited() -> usize {
+    DATA_NODES_VISITED.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+pub(crate) fn str_chunks_visited() -> usize {
+    STR_CHUNKS_VISITED.with(std::cell::Cell::get)
+}
+
+enum DataFrame<'a> {
+    Slice(slice::Iter<'a, PlutusData>),
+    Map {
+        iter: slice::Iter<'a, (PlutusData, PlutusData)>,
+        pending_value: Option<&'a PlutusData>,
+    },
+}
+
+/// Iterative pre-order cursor over `PlutusData` using O(depth) stack and O(1) work per node.
+struct DataCursor<'a> {
+    next: Option<&'a PlutusData>,
+    stack: Vec<DataFrame<'a>>,
+}
+
+impl<'a> DataCursor<'a> {
+    #[inline]
+    fn new(root: &'a PlutusData) -> Self {
+        Self {
+            next: Some(root),
+            stack: Vec::new(),
+        }
+    }
+
+    fn next_node(&mut self) -> Option<&'a PlutusData> {
+        let node = match self.next.take() {
+            Some(n) => n,
+            None => self.pop_from_stack()?,
+        };
+
+        #[cfg(test)]
+        DATA_NODES_VISITED.with(|c| c.set(c.get() + 1));
+
+        match node {
+            PlutusData::Constr(c) => {
+                let slice = match &c.fields {
+                    MaybeIndefArray::Def(xs) | MaybeIndefArray::Indef(xs) => xs.as_slice(),
+                };
+                if !slice.is_empty() {
+                    self.stack.push(DataFrame::Slice(slice.iter()));
+                }
+            }
+            PlutusData::Array(MaybeIndefArray::Def(xs) | MaybeIndefArray::Indef(xs)) => {
+                if !xs.is_empty() {
+                    self.stack.push(DataFrame::Slice(xs.as_slice().iter()));
+                }
+            }
+            PlutusData::Map(KeyValuePairs::Def(kvs) | KeyValuePairs::Indef(kvs)) => {
+                if !kvs.is_empty() {
+                    self.stack.push(DataFrame::Map {
+                        iter: kvs.as_slice().iter(),
+                        pending_value: None,
+                    });
+                }
+            }
+            PlutusData::BigInt(_) | PlutusData::BoundedBytes(_) => {}
+        }
+
+        Some(node)
+    }
+
+    fn pop_from_stack(&mut self) -> Option<&'a PlutusData> {
+        while let Some(frame) = self.stack.last_mut() {
+            match frame {
+                DataFrame::Slice(iter) => {
+                    if let Some(child) = iter.next() {
+                        if iter.len() == 0 {
+                            self.stack.pop();
+                        }
+                        return Some(child);
+                    }
+                    self.stack.pop();
+                }
+                DataFrame::Map {
+                    iter,
+                    pending_value,
+                } => {
+                    if let Some(val) = pending_value.take() {
+                        if iter.len() == 0 {
+                            self.stack.pop();
+                        }
+                        return Some(val);
+                    }
+                    if let Some((k, v)) = iter.next() {
+                        *pending_value = Some(v);
+                        return Some(k);
+                    }
+                    self.stack.pop();
+                }
             }
         }
-        PlutusData::Array(MaybeIndefArray::Def(xs) | MaybeIndefArray::Indef(xs)) => {
-            stack.extend(xs.iter());
+        None
+    }
+}
+
+/// Incremental stream of size chunks whose saturating sum equals [`ExMemoryUsage::memory_usage`].
+///
+/// Mirrors `CostStream` from the Plutus Core reference so costing shapes such as `MinSize` and
+/// diagonal comparisons can interleave two arguments and stop once the smaller one is exhausted.
+pub struct SizeStream<'a> {
+    inner: SizeStreamInner<'a>,
+}
+
+enum SizeStreamInner<'a> {
+    Single(Option<i64>),
+    Data(DataCursor<'a>),
+    DataNodes(DataCursor<'a>),
+    Str(&'a str),
+    ValueTotal(Values<'a, Vec<u8>, BTreeMap<Vec<u8>, i128>>),
+}
+
+impl fmt::Debug for SizeStream<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.inner {
+            SizeStreamInner::Single(v) => f.debug_tuple("SizeStream::Single").field(v).finish(),
+            SizeStreamInner::Data(_) => f.write_str("SizeStream::Data(..)"),
+            SizeStreamInner::DataNodes(_) => f.write_str("SizeStream::DataNodes(..)"),
+            SizeStreamInner::Str(_) => f.write_str("SizeStream::Str(..)"),
+            SizeStreamInner::ValueTotal(_) => f.write_str("SizeStream::ValueTotal(..)"),
         }
-        PlutusData::BigInt(_) | PlutusData::BoundedBytes(_) => {}
+    }
+}
+
+impl<'a> SizeStream<'a> {
+    /// Creates a stream yielding a single precomputed size.
+    #[inline]
+    pub fn single(size: i64) -> Self {
+        Self {
+            inner: SizeStreamInner::Single(Some(size)),
+        }
+    }
+
+    /// Creates an incremental stream for [`data_size`].
+    #[inline]
+    pub fn data(data: &'a PlutusData) -> Self {
+        Self {
+            inner: SizeStreamInner::Data(DataCursor::new(data)),
+        }
+    }
+
+    /// Creates an incremental stream for [`data_node_count`].
+    #[inline]
+    pub fn data_nodes(data: &'a PlutusData) -> Self {
+        Self {
+            inner: SizeStreamInner::DataNodes(DataCursor::new(data)),
+        }
+    }
+
+    /// Creates an incremental stream for [`string_size`], yielding chunks of up to 100 scalars.
+    #[inline]
+    pub fn str(s: &'a str) -> Self {
+        Self {
+            inner: SizeStreamInner::Str(s),
+        }
+    }
+
+    /// Creates an incremental stream for [`value_total_size`], yielding one chunk per policy.
+    #[inline]
+    pub fn value_total(value: &'a Value) -> Self {
+        Self {
+            inner: SizeStreamInner::ValueTotal(value.as_map().values()),
+        }
+    }
+}
+
+impl Iterator for SizeStream<'_> {
+    type Item = i64;
+
+    fn next(&mut self) -> Option<i64> {
+        match &mut self.inner {
+            SizeStreamInner::Single(slot) => slot.take(),
+            SizeStreamInner::Data(cursor) => cursor.next_node().map(|node| match node {
+                PlutusData::BigInt(n) => 4i64.saturating_add(plutus_bigint_size(n)),
+                PlutusData::BoundedBytes(bs) => 4i64.saturating_add(bytestring_size(bs)),
+                _ => 4,
+            }),
+            SizeStreamInner::DataNodes(cursor) => cursor.next_node().map(|_| 1),
+            SizeStreamInner::Str(s) => {
+                if s.is_empty() {
+                    return None;
+                }
+                #[cfg(test)]
+                STR_CHUNKS_VISITED.with(|c| c.set(c.get() + 1));
+                let mut count = 0i64;
+                let mut chars = s.chars();
+                while count < 100 && chars.next().is_some() {
+                    count += 1;
+                }
+                *s = chars.as_str();
+                Some(count)
+            }
+            SizeStreamInner::ValueTotal(iter) => {
+                iter.next().map(|inner| usize_to_sat_i64(inner.len()))
+            }
+        }
+    }
+}
+
+impl FusedIterator for SizeStream<'_> {}
+
+struct RunningStream<'a> {
+    stream: SizeStream<'a>,
+    total: i64,
+    done: bool,
+}
+
+impl<'a> RunningStream<'a> {
+    #[inline]
+    fn new(mut stream: SizeStream<'a>) -> Self {
+        if let SizeStreamInner::Single(slot) = &mut stream.inner {
+            let total = slot.take().unwrap_or(0);
+            return Self {
+                stream,
+                total,
+                done: true,
+            };
+        }
+        Self {
+            stream,
+            total: 0,
+            done: false,
+        }
+    }
+
+    #[inline]
+    fn step(&mut self) {
+        if self.done {
+            return;
+        }
+        match self.stream.next() {
+            Some(chunk) => {
+                debug_assert!(chunk >= 0);
+                self.total = self.total.saturating_add(chunk);
+                if self.total == i64::MAX {
+                    self.done = true;
+                }
+            }
+            None => {
+                self.done = true;
+            }
+        }
+    }
+
+    #[inline]
+    fn advance_to(&mut self, target: i64) {
+        while !self.done && self.total < target {
+            self.step();
+        }
+    }
+
+    #[inline]
+    fn advance_past(&mut self, target: i64) {
+        while !self.done && self.total <= target {
+            self.step();
+        }
+    }
+}
+
+/// Computes `min(sum(a), sum(b))`, stopping as soon as the smaller stream is exhausted and the
+/// larger stream has reached at least that total. Returns `(min, exact_a, exact_b)`.
+pub(crate) fn min_streams(a: SizeStream<'_>, b: SizeStream<'_>) -> (i64, Option<i64>, Option<i64>) {
+    let mut sa = RunningStream::new(a);
+    let mut sb = RunningStream::new(b);
+
+    loop {
+        if sa.done {
+            sb.advance_to(sa.total);
+            return (
+                sa.total.min(sb.total),
+                Some(sa.total),
+                sb.done.then_some(sb.total),
+            );
+        }
+        if sb.done {
+            sa.advance_to(sb.total);
+            return (
+                sa.total.min(sb.total),
+                sa.done.then_some(sa.total),
+                Some(sb.total),
+            );
+        }
+        if sa.total <= sb.total {
+            sa.step();
+        } else {
+            sb.step();
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StreamCmp {
+    Less { a: i64, b: Option<i64> },
+    Equal(i64),
+    Greater { a: Option<i64>, b: i64 },
+}
+
+/// Compares `sum(a)` against `sum(b)`, stopping once the smaller stream finishes and the larger
+/// strictly exceeds it.
+pub(crate) fn compare_streams(a: SizeStream<'_>, b: SizeStream<'_>) -> StreamCmp {
+    let mut sa = RunningStream::new(a);
+    let mut sb = RunningStream::new(b);
+
+    loop {
+        if sa.done {
+            sb.advance_past(sa.total);
+            return match sa.total.cmp(&sb.total) {
+                std::cmp::Ordering::Less => StreamCmp::Less {
+                    a: sa.total,
+                    b: sb.done.then_some(sb.total),
+                },
+                std::cmp::Ordering::Equal => {
+                    debug_assert!(sb.done);
+                    StreamCmp::Equal(sa.total)
+                }
+                std::cmp::Ordering::Greater => {
+                    debug_assert!(sb.done);
+                    StreamCmp::Greater {
+                        a: Some(sa.total),
+                        b: sb.total,
+                    }
+                }
+            };
+        }
+        if sb.done {
+            sa.advance_past(sb.total);
+            return match sa.total.cmp(&sb.total) {
+                std::cmp::Ordering::Less => {
+                    debug_assert!(sa.done);
+                    StreamCmp::Less {
+                        a: sa.total,
+                        b: Some(sb.total),
+                    }
+                }
+                std::cmp::Ordering::Equal => {
+                    debug_assert!(sa.done);
+                    StreamCmp::Equal(sa.total)
+                }
+                std::cmp::Ordering::Greater => StreamCmp::Greater {
+                    a: sa.done.then_some(sa.total),
+                    b: sb.total,
+                },
+            };
+        }
+        if sa.total <= sb.total {
+            sa.step();
+        } else {
+            sb.step();
+        }
     }
 }
 
 /// Default memory usage of a `PlutusData` tree (`ExMemoryUsage Data`).
 ///
 /// Charges `4` per node plus the integer or byte-string payload size for `I` and `B` leaves.
-/// Constructor tags are not counted.
+/// Constructor tags are not counted. Traverses the full tree eagerly; for bounded or lazy
+/// costing, see [`data_size_bounded`] and [`ExMemoryUsage::memory_usage_stream`].
 pub fn data_size(data: &PlutusData) -> i64 {
-    let mut total: i64 = 0;
-    let mut stack = vec![data];
-    while let Some(node) = stack.pop() {
-        total = total.saturating_add(4);
-        match node {
-            PlutusData::BigInt(n) => total = total.saturating_add(plutus_bigint_size(n)),
-            PlutusData::BoundedBytes(bs) => total = total.saturating_add(bytestring_size(bs)),
-            _ => push_data_children(node, &mut stack),
+    SizeStream::data(data).fold(0i64, i64::saturating_add)
+}
+
+/// Bounded variant of [`data_size`] returning `data_size(data).min(limit)`.
+///
+/// Stops traversing `data` as soon as the accumulated size reaches `limit`.
+pub fn data_size_bounded(data: &PlutusData, limit: i64) -> i64 {
+    if limit <= 0 {
+        return limit;
+    }
+    let mut total = 0i64;
+    for chunk in SizeStream::data(data) {
+        total = total.saturating_add(chunk);
+        if total >= limit {
+            return limit;
         }
     }
     total
 }
 
 /// Node count of a `PlutusData` tree (`DataNodeCount`), counting `1` per node.
+///
+/// Traverses the full tree eagerly; for bounded or lazy costing, see [`data_node_count_bounded`]
+/// and [`ExMemoryUsage::memory_usage_stream`].
 pub fn data_node_count(data: &PlutusData) -> i64 {
-    let mut count: i64 = 0;
-    let mut stack = vec![data];
-    while let Some(node) = stack.pop() {
-        count = count.saturating_add(1);
-        push_data_children(node, &mut stack);
+    SizeStream::data_nodes(data).fold(0i64, i64::saturating_add)
+}
+
+/// Bounded variant of [`data_node_count`] returning `data_node_count(data).min(limit)`.
+///
+/// Stops traversing `data` as soon as `limit` nodes have been visited.
+pub fn data_node_count_bounded(data: &PlutusData, limit: i64) -> i64 {
+    if limit <= 0 {
+        return limit;
+    }
+    let mut count = 0i64;
+    for chunk in SizeStream::data_nodes(data) {
+        count = count.saturating_add(chunk);
+        if count >= limit {
+            return limit;
+        }
     }
     count
 }
@@ -272,12 +674,41 @@ pub fn constant_size(constant: &Constant) -> i64 {
 pub trait ExMemoryUsage {
     /// Returns this value's costing size as a saturating `i64`.
     fn memory_usage(&self) -> i64;
+
+    /// Returns an incremental stream of size chunks whose saturating sum equals
+    /// [`Self::memory_usage`].
+    ///
+    /// Types whose size requires a traversal override this so lazy `MinSize` and diagonal
+    /// costing paths can stop once the smaller argument finishes.
+    #[inline]
+    fn memory_usage_stream(&self) -> SizeStream<'_> {
+        SizeStream::single(self.memory_usage())
+    }
 }
 
 impl<T: ExMemoryUsage + ?Sized> ExMemoryUsage for &T {
     #[inline]
     fn memory_usage(&self) -> i64 {
         (**self).memory_usage()
+    }
+
+    #[inline]
+    fn memory_usage_stream(&self) -> SizeStream<'_> {
+        (**self).memory_usage_stream()
+    }
+}
+
+/// Wraps a zero-argument closure as a lazily evaluated [`ExMemoryUsage`] measure.
+///
+/// Useful for callers that hold an unlifted slice or custom value and want costing shapes to
+/// evaluate the size only if the shape depends on that argument.
+#[derive(Debug, Clone, Copy)]
+pub struct LazySize<F>(pub F);
+
+impl<F: Fn() -> i64> ExMemoryUsage for LazySize<F> {
+    #[inline]
+    fn memory_usage(&self) -> i64 {
+        (self.0)()
     }
 }
 
@@ -299,23 +730,83 @@ impl_memory_usage! {
     IBig => |v| integer_size(v),
     [u8] => |v| bytestring_size(v),
     Vec<u8> => |v| bytestring_size(v),
-    str => |v| string_size(v),
-    String => |v| string_size(v),
     () => |_v| UNIT_SIZE,
     bool => |_v| BOOL_SIZE,
     u8 => |_v| 1,
     u64 => |_v| 1,
     char => |_v| 1,
-    PlutusData => |v| data_size(v),
     Bls12_381G1Element => |_v| BLS12_381_G1_SIZE,
     Bls12_381G2Element => |_v| BLS12_381_G2_SIZE,
     Bls12_381MlResult => |_v| BLS12_381_ML_RESULT_SIZE,
-    Value => |v| value_total_size(v),
-    Constant => |v| constant_size(v),
+}
+
+impl ExMemoryUsage for str {
+    #[inline]
+    fn memory_usage(&self) -> i64 {
+        string_size(self)
+    }
+
+    #[inline]
+    fn memory_usage_stream(&self) -> SizeStream<'_> {
+        SizeStream::str(self)
+    }
+}
+
+impl ExMemoryUsage for String {
+    #[inline]
+    fn memory_usage(&self) -> i64 {
+        string_size(self)
+    }
+
+    #[inline]
+    fn memory_usage_stream(&self) -> SizeStream<'_> {
+        SizeStream::str(self.as_str())
+    }
+}
+
+impl ExMemoryUsage for PlutusData {
+    #[inline]
+    fn memory_usage(&self) -> i64 {
+        data_size(self)
+    }
+
+    #[inline]
+    fn memory_usage_stream(&self) -> SizeStream<'_> {
+        SizeStream::data(self)
+    }
+}
+
+impl ExMemoryUsage for Value {
+    #[inline]
+    fn memory_usage(&self) -> i64 {
+        value_total_size(self)
+    }
+
+    #[inline]
+    fn memory_usage_stream(&self) -> SizeStream<'_> {
+        SizeStream::value_total(self)
+    }
+}
+
+impl ExMemoryUsage for Constant {
+    #[inline]
+    fn memory_usage(&self) -> i64 {
+        constant_size(self)
+    }
+
+    #[inline]
+    fn memory_usage_stream(&self) -> SizeStream<'_> {
+        match self {
+            Constant::Data(d) => SizeStream::data(d),
+            Constant::String(s) => SizeStream::str(s),
+            Constant::Value(v) => SizeStream::value_total(v),
+            other => SizeStream::single(constant_size(other)),
+        }
+    }
 }
 
 macro_rules! define_size_wrapper {
-    ($( #[doc = $doc:expr] $name:ident($inner:ty) => $func:ident ),* $(,)?) => {
+    ($( #[doc = $doc:expr] $name:ident($inner:ty) => $func:ident $(, stream => $stream:ident)? ),* $(,)?) => {
         $(
             #[doc = $doc]
             #[derive(Debug, Clone, Copy)]
@@ -326,6 +817,13 @@ macro_rules! define_size_wrapper {
                 fn memory_usage(&self) -> i64 {
                     $func(self.0)
                 }
+
+                $(
+                    #[inline]
+                    fn memory_usage_stream(&self) -> SizeStream<'_> {
+                        SizeStream::$stream(self.0)
+                    }
+                )?
             }
         )*
     };
@@ -339,9 +837,9 @@ define_size_wrapper! {
     /// Wrapper costing a UTF-8 string by `byte_len / 4` (`TextCostedByByteLength`).
     TextCostedByByteLength(str) => text_byte_length_size,
     /// Wrapper costing `PlutusData` by its node count (`DataNodeCount`).
-    DataNodeCount(PlutusData) => data_node_count,
+    DataNodeCount(PlutusData) => data_node_count, stream => data_nodes,
     /// Wrapper costing a `Value` by its total `(currency, token)` count (`ValueTotalSize`).
-    ValueTotalSize(Value) => value_total_size,
+    ValueTotalSize(Value) => value_total_size, stream => value_total,
     /// Wrapper costing a `Value` by its policy count (`ValueOuterSize`).
     ValueOuterSize(Value) => value_outer_size,
     /// Wrapper costing a `Value` by its outer map depth (`ValueOuterDepth`).
@@ -738,5 +1236,242 @@ mod tests {
             36
         );
         assert_eq!(Bls12_381MlResult::from_bytes(vec![]).memory_usage(), 72);
+    }
+
+    #[test]
+    fn size_stream_sums_match_eager_measures_for_all_types() {
+        let i0 = PlutusData::BigInt(BigInt::Int(Int::from(0)));
+        let b9 = PlutusData::BoundedBytes(BoundedBytes::from(vec![0u8; 9]));
+        let nested_map = PlutusData::Map(KeyValuePairs::Def(vec![
+            (
+                PlutusData::Array(MaybeIndefArray::Def(vec![i0.clone()])),
+                PlutusData::Constr(Constr {
+                    tag: 121,
+                    any_constructor: None,
+                    fields: MaybeIndefArray::Def(vec![b9.clone(), i0.clone()]),
+                }),
+            ),
+            (b9.clone(), i0.clone()),
+        ]));
+
+        assert_eq!(
+            nested_map
+                .memory_usage_stream()
+                .fold(0i64, i64::saturating_add),
+            nested_map.memory_usage()
+        );
+        assert_eq!(
+            DataNodeCount(&nested_map)
+                .memory_usage_stream()
+                .fold(0i64, i64::saturating_add),
+            DataNodeCount(&nested_map).memory_usage()
+        );
+        let const_data = Constant::Data(nested_map);
+        assert_eq!(
+            const_data
+                .memory_usage_stream()
+                .fold(0i64, i64::saturating_add),
+            const_data.memory_usage()
+        );
+
+        for s in ["", "abc", &"a".repeat(100), &"🦀".repeat(250)] {
+            assert_eq!(
+                s.memory_usage_stream().fold(0i64, i64::saturating_add),
+                s.memory_usage()
+            );
+            let owned = s.to_owned();
+            assert_eq!(
+                owned.memory_usage_stream().fold(0i64, i64::saturating_add),
+                owned.memory_usage()
+            );
+            let cs = Constant::String(owned);
+            assert_eq!(
+                cs.memory_usage_stream().fold(0i64, i64::saturating_add),
+                cs.memory_usage()
+            );
+        }
+
+        let empty_val = Value::empty();
+        let multi_val = make_value(&[(b"p1", &[(b"a", 1), (b"b", 2)]), (b"p2", &[(b"c", 3)])]);
+        for v in [&empty_val, &multi_val] {
+            assert_eq!(
+                v.memory_usage_stream().fold(0i64, i64::saturating_add),
+                v.memory_usage()
+            );
+            assert_eq!(
+                ValueTotalSize(v)
+                    .memory_usage_stream()
+                    .fold(0i64, i64::saturating_add),
+                ValueTotalSize(v).memory_usage()
+            );
+        }
+    }
+
+    #[test]
+    fn bounded_measures_stop_early_on_large_inputs() {
+        let small = PlutusData::BigInt(BigInt::Int(Int::from(0))); // size 5, 1 node
+        let flat_big = PlutusData::Array(MaybeIndefArray::Def(vec![small.clone(); 50_000]));
+        let flat_size = 4 + 50_000 * 5;
+
+        for limit in [-5, 0, 1, 4, 5, 9, 100] {
+            reset_visit_counters();
+            assert_eq!(data_size_bounded(&flat_big, limit), flat_size.min(limit));
+            let visited = data_nodes_visited();
+            assert!(
+                visited <= (limit.max(0) as usize) / 4 + 2,
+                "limit={limit}, visited={visited}"
+            );
+
+            reset_visit_counters();
+            assert_eq!(
+                data_node_count_bounded(&flat_big, limit),
+                50_001i64.min(limit)
+            );
+            let visited_nodes = data_nodes_visited();
+            assert!(
+                visited_nodes <= (limit.max(0) as usize) + 1,
+                "limit={limit}, visited={visited_nodes}"
+            );
+        }
+
+        // Exact boundary checks on small data.
+        assert_eq!(data_size_bounded(&small, 5), 5);
+        assert_eq!(data_size_bounded(&small, 10), 5);
+        assert_eq!(data_node_count_bounded(&small, 1), 1);
+        assert_eq!(data_node_count_bounded(&small, 10), 1);
+
+        // String bounded scan.
+        let long_str = "🦀".repeat(50_000);
+        assert_eq!(string_size_bounded(&long_str, -1), -1);
+        assert_eq!(string_size_bounded(&long_str, 0), 0);
+        assert_eq!(string_size_bounded(&long_str, 7), 7);
+        assert_eq!(string_size_bounded("hi", 10), 2);
+        assert_eq!(string_size_bounded("", 0), 0);
+        assert_eq!(string_size_bounded("", -3), -3);
+    }
+
+    #[test]
+    fn min_and_compare_streams_bound_traversal_in_either_order() {
+        let small = PlutusData::BigInt(BigInt::Int(Int::from(0))); // size 5
+        let flat_big = PlutusData::Array(MaybeIndefArray::Def(vec![small.clone(); 50_000]));
+
+        // min_streams: (big, small) and (small, big) both visit <= 4 nodes.
+        reset_visit_counters();
+        let (m1, ea1, eb1) =
+            min_streams(flat_big.memory_usage_stream(), small.memory_usage_stream());
+        assert_eq!(m1, 5);
+        assert_eq!(ea1, None);
+        assert_eq!(eb1, Some(5));
+        assert!(
+            data_nodes_visited() <= 4,
+            "visited={}",
+            data_nodes_visited()
+        );
+
+        reset_visit_counters();
+        let (m2, ea2, eb2) =
+            min_streams(small.memory_usage_stream(), flat_big.memory_usage_stream());
+        assert_eq!(m2, 5);
+        assert_eq!(ea2, Some(5));
+        assert_eq!(eb2, None);
+        assert!(
+            data_nodes_visited() <= 4,
+            "visited={}",
+            data_nodes_visited()
+        );
+
+        // compare_streams: (big, small) -> Greater, (small, big) -> Less, both bounded.
+        reset_visit_counters();
+        assert_eq!(
+            compare_streams(flat_big.memory_usage_stream(), small.memory_usage_stream()),
+            StreamCmp::Greater { a: None, b: 5 }
+        );
+        assert!(
+            data_nodes_visited() <= 4,
+            "visited={}",
+            data_nodes_visited()
+        );
+
+        reset_visit_counters();
+        assert_eq!(
+            compare_streams(small.memory_usage_stream(), flat_big.memory_usage_stream()),
+            StreamCmp::Less { a: 5, b: None }
+        );
+        assert!(
+            data_nodes_visited() <= 4,
+            "visited={}",
+            data_nodes_visited()
+        );
+
+        // Equal streams return Equal(exact).
+        assert_eq!(
+            compare_streams(small.memory_usage_stream(), small.memory_usage_stream()),
+            StreamCmp::Equal(5)
+        );
+
+        // Strings: bounded chunks in both orders.
+        let long_str = "a".repeat(50_000);
+        reset_visit_counters();
+        let (sm1, _, _) = min_streams(long_str.memory_usage_stream(), "hi".memory_usage_stream());
+        assert_eq!(sm1, 2);
+        assert!(str_chunks_visited() <= 2, "chunks={}", str_chunks_visited());
+
+        reset_visit_counters();
+        assert_eq!(
+            compare_streams("hi".memory_usage_stream(), long_str.memory_usage_stream()),
+            StreamCmp::Less { a: 2, b: None }
+        );
+        assert!(str_chunks_visited() <= 2, "chunks={}", str_chunks_visited());
+
+        // Negative Single values and i64::MAX saturation.
+        assert_eq!(
+            min_streams(SizeStream::single(-5), small.memory_usage_stream()).0,
+            -5
+        );
+        assert_eq!(
+            compare_streams(SizeStream::single(-5), "".memory_usage_stream()),
+            StreamCmp::Less { a: -5, b: None }
+        );
+        assert_eq!(
+            compare_streams(SizeStream::single(i64::MAX), SizeStream::single(i64::MAX)),
+            StreamCmp::Equal(i64::MAX)
+        );
+        assert_eq!(
+            compare_streams(SizeStream::single(0), "".memory_usage_stream()),
+            StreamCmp::Equal(0)
+        );
+    }
+
+    #[test]
+    fn deep_branching_data_cursor_runs_on_2mib_stack() {
+        std::thread::Builder::new()
+            .stack_size(2 * 1024 * 1024)
+            .spawn(|| {
+                let depth = 5_000usize;
+                let leaf = PlutusData::BigInt(BigInt::Int(Int::from(1)));
+                let mut cur = leaf.clone();
+                for _ in 0..depth {
+                    // Two children per level keeps active frames on the cursor stack.
+                    cur = PlutusData::Array(MaybeIndefArray::Def(vec![leaf.clone(), cur]));
+                }
+                assert_eq!(data_size(&cur), (depth as i64) * 9 + 5);
+                assert_eq!(data_node_count(&cur), (depth as i64) * 2 + 1);
+                drop(Constant::Data(cur));
+            })
+            .expect("spawn 2 MiB thread")
+            .join()
+            .expect("2 MiB thread panicked");
+    }
+
+    #[test]
+    fn lazy_size_wrapper_invokes_closure_only_when_measured() {
+        let calls = std::cell::Cell::new(0usize);
+        let lazy = LazySize(|| {
+            calls.set(calls.get() + 1);
+            42
+        });
+        assert_eq!(calls.get(), 0);
+        assert_eq!(lazy.memory_usage(), 42);
+        assert_eq!(calls.get(), 1);
     }
 }

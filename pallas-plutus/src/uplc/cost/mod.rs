@@ -634,4 +634,128 @@ mod tests {
             Some(ExBudget::new(542_126, 182))
         );
     }
+
+    #[test]
+    fn builtin_costs_eval_lazy_matches_eager_and_bounds_work() {
+        use pallas_codec::utils::MaybeIndefArray;
+        use pallas_primitives::{BigInt, Int, PlutusData};
+
+        use super::size::{LazySize, data_nodes_visited, reset_visit_counters, str_chunks_visited};
+
+        let names = BuiltinCosts::param_names(CostModelVariant::E);
+        let params: Vec<(String, i64)> = names
+            .iter()
+            .enumerate()
+            .map(|(i, k)| (k.clone(), (i + 10) as i64))
+            .collect();
+        let bc = BuiltinCosts::from_named_params(
+            CostModelVariant::E,
+            params.iter().map(|(k, v)| (k.as_str(), *v)),
+        )
+        .unwrap();
+
+        // Every builtin's lazy helper matches its eager helper.
+        for &fun in DefaultFunction::ALL {
+            let (eager, lazy) = match fun.arity() {
+                1 => (bc.eval_one(fun, 2), bc.eval_one_lazy(fun, LazySize(|| 2))),
+                2 => (
+                    bc.eval_two(fun, 2, 3),
+                    bc.eval_two_lazy(fun, LazySize(|| 2), LazySize(|| 3)),
+                ),
+                3 => (
+                    bc.eval_three(fun, 2, 3, 5),
+                    bc.eval_three_lazy(fun, LazySize(|| 2), LazySize(|| 3), LazySize(|| 5)),
+                ),
+                4 => (
+                    bc.eval_four(fun, 2, 3, 5, 7),
+                    bc.eval_four_lazy(
+                        fun,
+                        LazySize(|| 2),
+                        LazySize(|| 3),
+                        LazySize(|| 5),
+                        LazySize(|| 7),
+                    ),
+                ),
+                6 => (
+                    bc.eval_six(fun, 2, 3, 5, 7, 11, 13),
+                    bc.eval_six_lazy(
+                        fun,
+                        LazySize(|| 2),
+                        LazySize(|| 3),
+                        LazySize(|| 5),
+                        LazySize(|| 7),
+                        LazySize(|| 11),
+                        LazySize(|| 13),
+                    ),
+                ),
+                other => panic!("unexpected arity {other}"),
+            };
+            assert_eq!(lazy, eager, "{fun}");
+        }
+
+        // Absent / arity-mismatched lookup never measures its arguments.
+        let empty = BuiltinCosts::empty();
+        let calls = std::cell::Cell::new(0usize);
+        let spy = LazySize(|| {
+            calls.set(calls.get() + 1);
+            1
+        });
+        assert_eq!(
+            empty.eval_one_lazy(DefaultFunction::SerialiseData, spy),
+            None
+        );
+        assert_eq!(bc.eval_one_lazy(DefaultFunction::AddInteger, spy), None);
+        assert_eq!(calls.get(), 0);
+
+        // Constant-cost Data builtins (unConstrData, chooseData) never walk Data.
+        let small = PlutusData::BigInt(BigInt::Int(Int::from(0)));
+        let big = PlutusData::Array(MaybeIndefArray::Def(vec![small.clone(); 50_000]));
+
+        reset_visit_counters();
+        assert_eq!(
+            bc.eval_one_lazy(DefaultFunction::UnConstrData, &big),
+            bc.eval_one(DefaultFunction::UnConstrData, 0)
+        );
+        assert_eq!(data_nodes_visited(), 0);
+
+        reset_visit_counters();
+        assert_eq!(
+            bc.eval_six_lazy(DefaultFunction::ChooseData, &big, (), (), (), (), ()),
+            bc.eval_six(DefaultFunction::ChooseData, 0, 1, 1, 1, 1, 1)
+        );
+        assert_eq!(data_nodes_visited(), 0);
+
+        // equalsData (MinSize) visits a bounded number of nodes whichever side is large.
+        let expected_eq_data = bc.eval_two(DefaultFunction::EqualsData, 5, 5);
+        reset_visit_counters();
+        assert_eq!(
+            bc.eval_two_lazy(DefaultFunction::EqualsData, &big, &small),
+            expected_eq_data
+        );
+        assert!(data_nodes_visited() <= 4);
+
+        reset_visit_counters();
+        assert_eq!(
+            bc.eval_two_lazy(DefaultFunction::EqualsData, &small, &big),
+            expected_eq_data
+        );
+        assert!(data_nodes_visited() <= 4);
+
+        // equalsString (LinearOnDiagonal) bounds scanning on mismatched lengths.
+        let long_str = "a".repeat(50_000);
+        let expected_eq_str = bc.eval_two(DefaultFunction::EqualsString, 50_000, 1);
+        reset_visit_counters();
+        assert_eq!(
+            bc.eval_two_lazy(DefaultFunction::EqualsString, long_str.as_str(), "a"),
+            expected_eq_str
+        );
+        assert!(str_chunks_visited() <= 2);
+
+        reset_visit_counters();
+        assert_eq!(
+            bc.eval_two_lazy(DefaultFunction::EqualsString, "a", long_str.as_str()),
+            expected_eq_str
+        );
+        assert!(str_chunks_visited() <= 2);
+    }
 }
