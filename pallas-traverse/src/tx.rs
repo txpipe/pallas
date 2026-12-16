@@ -1744,6 +1744,40 @@ mod tests {
         assert_eq!(tx.encode(), wire);
     }
 
+    /// Mempool form fixtures, and the block forms built from them by writing a
+    /// flag last, read through both entry points.
+    #[test]
+    fn a_transaction_encodes_back_in_the_form_it_was_read_in() {
+        for tx_str in [
+            include_str!("../../test_data/dijkstra-sub-batch.tx"),
+            include_str!("../../test_data/dijkstra-sub-output-top-datum.tx"),
+        ] {
+            let mempool = hex::decode(tx_str.trim()).expect("invalid hex");
+            assert_eq!(mempool[0], 0x83, "the fixture is the mempool form");
+            let block = |flag: u8| [&[0x84][..], &mempool[1..], &[flag]].concat();
+
+            let hash = MultiEraTx::decode_for_era(Era::Dijkstra, &mempool)
+                .expect("the mempool form is legal Dijkstra")
+                .hash();
+
+            for (form, wire, valid) in [
+                ("mempool", mempool.clone(), true),
+                ("valid block", block(0xf5), true),
+                ("invalid block", block(0xf4), false),
+            ] {
+                for tx in [
+                    MultiEraTx::decode_for_era(Era::Dijkstra, &wire).expect(form),
+                    MultiEraTx::decode(&wire).expect(form),
+                ] {
+                    assert_eq!(tx.era(), Era::Dijkstra, "{form}");
+                    assert_eq!(tx.encode(), wire, "{form}");
+                    assert_eq!(tx.is_valid(), valid, "{form}");
+                    assert_eq!(tx.hash(), hash, "{form}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn a_legacy_flagged_mempool_transaction_encodes_without_its_flag_as_the_node_does() {
         let cbor = dijkstra_block_bytes();
@@ -2231,6 +2265,32 @@ mod tests {
                 "{form}"
             );
         }
+    }
+
+    #[test]
+    fn a_sub_transaction_of_a_mempool_transaction_is_valid_and_reads_its_datums() {
+        let datum: &[u8] = &[0x01];
+        let sub = testing::sub_body_with_hashes_and_treasury(5);
+        let cbor = testing::dijkstra_mempool_tx(
+            &testing::body_with_witnessed_sub_transactions(&[(
+                &sub,
+                &testing::empty_witness_set(),
+            )]),
+            &testing::witness_set_with_plutus_data(&[datum]),
+            None,
+        );
+
+        let top = MultiEraTx::decode(&cbor).expect("the mempool form decodes");
+        let subs = top.sub_transactions();
+        let sub = subs.first().expect("body key 23 holds one sub transaction");
+
+        assert!(sub.is_valid());
+        let data: Vec<_> = sub
+            .top_level_plutus_data()
+            .iter()
+            .map(|x| x.raw_cbor())
+            .collect();
+        assert_eq!(data, [datum]);
     }
 
     #[test]
