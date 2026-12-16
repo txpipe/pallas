@@ -185,7 +185,9 @@ Where to start for common jobs:
   `TxValidationError::DijkstraTxValidationError` and the `localtxsubmission::dijkstra` module.
   Without it, a Dijkstra rejection fails to decode. It also adds the `queries_v16::dijkstra`
   module, whose `ProtocolParam` holds all 54 entries of the protocol parameters reply and whose
-  `get_current_pparams` reads it.
+  `get_current_pparams` reads it. Its `get_utxo_by_address`, `get_utxo_by_txin` and
+  `get_utxo_whole` read UTxO replies whose reference scripts may be PlutusV4 or a native script
+  with a guard.
 - `pallas-hardano/unstable` renders those rejections in the submit-api JSON.
 - `pallas-network2/unstable` adds `InitiatorEvent::PeerDisconnected` and `DisconnectReason`, and
   makes `InitiatorEvent` non-exhaustive, so a match over it needs a wildcard arm. It writes a
