@@ -325,7 +325,23 @@ pub struct EbReferencesAnnouncement {
 /// `endorser_block = { + base.hash => base.word32 }`
 /// (leios-fetch `messages.cddl`), each key the blake2b-256 of a transaction's
 /// `block_transaction` encoding and each value the size of that encoding.
-pub type EndorserBlock = KeyValuePairs<Hash<32>, u32>;
+#[derive(Serialize, Deserialize, Encode, Decode, Debug, PartialEq, Eq, Clone)]
+#[cbor(transparent)]
+pub struct EndorserBlock(pub KeyValuePairs<Hash<32>, u32>);
+
+impl From<KeyValuePairs<Hash<32>, u32>> for EndorserBlock {
+    fn from(value: KeyValuePairs<Hash<32>, u32>) -> Self {
+        EndorserBlock(value)
+    }
+}
+
+impl std::ops::Deref for EndorserBlock {
+    type Target = KeyValuePairs<Hash<32>, u32>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
 
 /// `bls_key = [bls_pubkey : bytes .size 192, bls_possession_proof : bytes .size 96]` (`defs.cddl`).
 #[derive(Serialize, Deserialize, Encode, Decode, Debug, PartialEq, Eq, Clone)]

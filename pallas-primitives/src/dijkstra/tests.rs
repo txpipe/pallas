@@ -180,6 +180,19 @@ fn endorser_block_isomorphic_decoding_encoding() {
     }
 }
 
+#[test]
+fn endorser_block_json_is_a_list_of_hash_and_size_pairs() {
+    let (_, body_str, _) = ENDORSER_BLOCKS[0];
+    let block: EndorserBlock = minicbor::decode(&hex::decode(body_str).unwrap()).unwrap();
+    let (hash, size) = block[0];
+
+    let json = serde_json::to_value(&block).unwrap();
+    assert_eq!(json, serde_json::json!([[hash.to_string(), size]]));
+
+    let read: EndorserBlock = serde_json::from_value(json).unwrap();
+    assert_eq!(read, block);
+}
+
 /// `Block::header` is a `KeepRaw` and re-emits the bytes it was decoded from,
 /// so the block round trip cannot catch a wrong header. This re-encodes the
 /// header through its own type, which is what exercises the field count.
