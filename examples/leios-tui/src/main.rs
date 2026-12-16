@@ -26,12 +26,13 @@ mod dashboard;
 mod logbuf;
 mod ui;
 
+use std::pin::pin;
 use std::time::Duration;
 
-use crossterm::event::EventStream;
-use futures::StreamExt;
+use crossterm::event::{Event, EventStream};
+use futures::{FutureExt, Stream, StreamExt};
 use pallas_network2::{
-    Manager,
+    Manager, PeerId,
     behavior::{
         AnyMessage,
         initiator::{
@@ -42,11 +43,11 @@ use pallas_network2::{
     interface::TcpInterface,
     protocol::{Point, handshake::n2n::VersionTable},
 };
-use ratatui::DefaultTerminal;
+use ratatui::{Terminal, backend::Backend};
 use tokio::{select, time::Interval};
 use tracing_subscriber::{EnvFilter, layer::SubscriberExt, util::SubscriberInitExt};
 
-use dashboard::{Action, Dashboard};
+use dashboard::{Action, Dashboard, fmt_eb};
 
 /// Public bootstrap relay for the Leios "Musashi Dojo" testnet.
 const LEIOS_RELAY: &str = "leios-node.play.dev.cardano.org:3001";
@@ -54,43 +55,76 @@ const LEIOS_RELAY: &str = "leios-node.play.dev.cardano.org:3001";
 /// Network magic for the Leios testnet.
 const LEIOS_TESTNET_MAGIC: u64 = 164;
 
-/// Chain-sync intersection point, so we follow near the tip instead of replaying
-/// from origin. The testnet resets periodically; replace with a current point if
-/// the intersection is not found.
-const INTERSECT_SLOT: u64 = 2889961;
-const INTERSECT_HASH: &str = "f0221534bd8fa9ec6c7b8c36348718b6a382c40cc39824681a2003af9c820eeb";
+/// Returns the points chain sync intersects at, the relay's tip first and then
+/// origin, which every chain holds.
+fn sync_start(tip: Point) -> Vec<Point> {
+    vec![tip, Point::Origin]
+}
+
+/// Returns a behavior that proposes v11 to v16 with the testnet magic, so the
+/// peer can negotiate v16 and enable the Leios mini-protocols.
+fn leios_behavior() -> InitiatorBehavior {
+    InitiatorBehavior {
+        handshake: HandshakeBehavior::new(HandshakeConfig {
+            supported_version: VersionTable::v11_and_above_with_query(LEIOS_TESTNET_MAGIC, false),
+        }),
+        ..Default::default()
+    }
+}
+
+/// Returns the tip of the relay's chain, from its answer to an intersection at
+/// origin on a connection of its own.
+async fn relay_tip(peer: PeerId) -> Point {
+    let mut network = Manager::new(TcpInterface::new(), leios_behavior());
+    network.execute(InitiatorCommand::IncludePeer(peer));
+    network.execute(InitiatorCommand::StartSync(vec![Point::Origin]));
+    let mut housekeeping = tokio::time::interval(Duration::from_secs(3));
+
+    loop {
+        select! {
+            _ = housekeeping.tick() => {
+                network.execute(InitiatorCommand::Housekeeping);
+            }
+            evt = network.poll_next() => {
+                if let Some(tip) = evt.and_then(intersection_tip) {
+                    return tip;
+                }
+            }
+        }
+    }
+}
+
+/// Returns the tip of the relay's chain from its answer to an intersection.
+fn intersection_tip(event: InitiatorEvent) -> Option<Point> {
+    match event {
+        InitiatorEvent::IntersectionFound(_, _, tip) => Some(tip.0),
+        _ => None,
+    }
+}
 
 struct LeiosNode {
     network: Manager<TcpInterface<AnyMessage>, InitiatorBehavior, AnyMessage>,
     housekeeping_interval: Interval,
     render_interval: Interval,
-    input: EventStream,
     dashboard: Dashboard,
 }
 
 impl LeiosNode {
     fn new(dashboard: Dashboard) -> Self {
-        let interface = TcpInterface::new();
-
-        // Propose v11..=v16 with the testnet magic so the peer can negotiate v16
-        // and enable the Leios mini-protocols.
-        let behavior = InitiatorBehavior {
-            handshake: HandshakeBehavior::new(HandshakeConfig {
-                supported_version: VersionTable::v11_and_above_with_query(
-                    LEIOS_TESTNET_MAGIC,
-                    false,
-                ),
-            }),
-            ..Default::default()
-        };
-
         Self {
-            network: Manager::new(interface, behavior),
+            network: Manager::new(TcpInterface::new(), leios_behavior()),
             housekeeping_interval: tokio::time::interval(Duration::from_secs(3)),
             render_interval: tokio::time::interval(Duration::from_millis(200)),
-            input: EventStream::new(),
             dashboard,
         }
+    }
+
+    /// Starts chain sync with the relay at its tip.
+    fn start_sync(&mut self, relay: PeerId, tip: Point) {
+        tracing::info!(tip = %fmt_eb(&tip), "relay tip read");
+        self.network.execute(InitiatorCommand::IncludePeer(relay));
+        self.network
+            .execute(InitiatorCommand::StartSync(sync_start(tip)));
     }
 
     /// Folds an event into the dashboard and issues any resulting commands.
@@ -110,11 +144,20 @@ impl LeiosNode {
         }
     }
 
-    async fn run(&mut self, terminal: &mut DefaultTerminal) -> std::io::Result<()> {
+    /// Draws the dashboard until the user quits, starting chain sync when `tip` is read.
+    async fn run<B: Backend>(
+        &mut self,
+        terminal: &mut Terminal<B>,
+        mut input: impl Stream<Item = std::io::Result<Event>> + Unpin,
+        relay: PeerId,
+        tip: impl Future<Output = Point>,
+    ) -> std::io::Result<()> {
+        let mut tip = pin!(tip.fuse());
         terminal.draw(|f| ui::draw(f, &self.dashboard))?;
 
         loop {
             select! {
+                tip = &mut tip => self.start_sync(relay.clone(), tip),
                 _ = self.housekeeping_interval.tick() => {
                     self.network.execute(InitiatorCommand::Housekeeping);
                 }
@@ -126,7 +169,7 @@ impl LeiosNode {
                         self.handle_event(evt);
                     }
                 }
-                ev = self.input.next() => {
+                ev = input.next() => {
                     if let Some(Ok(ev)) = ev
                         && self.dashboard.handle_input(ev)
                     {
@@ -149,7 +192,7 @@ async fn main() -> std::io::Result<()> {
     let dashboard = Dashboard::new(LEIOS_RELAY.to_string(), LEIOS_TESTNET_MAGIC, log);
     let mut node = LeiosNode::new(dashboard);
 
-    let peer = LEIOS_RELAY
+    let relay: PeerId = LEIOS_RELAY
         .parse()
         .expect("LEIOS_RELAY should be a valid host:port");
 
@@ -159,16 +202,58 @@ async fn main() -> std::io::Result<()> {
         "connecting to Leios testnet"
     );
 
-    node.network.execute(InitiatorCommand::IncludePeer(peer));
-    let intersect = Point::Specific(
-        INTERSECT_SLOT,
-        hex::decode(INTERSECT_HASH).expect("INTERSECT_HASH should be valid hex"),
-    );
-    node.network
-        .execute(InitiatorCommand::StartSync(vec![intersect]));
-
     let mut terminal = ratatui::init();
-    let result = node.run(&mut terminal).await;
+    let tip = relay_tip(relay.clone());
+    let result = node
+        .run(&mut terminal, EventStream::new(), relay, tip)
+        .await;
     ratatui::restore();
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crossterm::event::KeyCode;
+    use futures::stream;
+    use pallas_network2::protocol::chainsync::Tip;
+    use ratatui::backend::TestBackend;
+
+    #[test]
+    fn chain_sync_starts_at_the_tip_and_falls_back_to_origin() {
+        let tip = Point::Specific(1_000, vec![0xCD; 32]);
+        assert_eq!(sync_start(tip.clone()), vec![tip, Point::Origin]);
+    }
+
+    fn relay() -> PeerId {
+        PeerId {
+            host: "relay".to_string(),
+            port: 3001,
+        }
+    }
+
+    #[test]
+    fn the_tip_is_read_from_an_intersection_at_origin() {
+        let tip = Point::Specific(1_000, vec![0xCD; 32]);
+        let event = InitiatorEvent::IntersectionFound(relay(), Point::Origin, Tip(tip.clone(), 40));
+        assert_eq!(intersection_tip(event), Some(tip));
+    }
+
+    #[tokio::test]
+    async fn the_dashboard_draws_its_log_and_quits_while_the_tip_is_pending() {
+        let log = logbuf::new_log();
+        log.lock().unwrap().push_back("connection refused".into());
+        let mut node = LeiosNode::new(Dashboard::new("relay:3001".into(), 164, log));
+        let mut terminal = Terminal::new(TestBackend::new(80, 30)).unwrap();
+        let quit = stream::iter([Ok(Event::Key(KeyCode::Char('q').into()))]);
+
+        let run = node.run(&mut terminal, quit, relay(), std::future::pending());
+        tokio::time::timeout(Duration::from_secs(5), run)
+            .await
+            .expect("`q` quits before the tip is read")
+            .unwrap();
+
+        let screen = terminal.backend().to_string();
+        assert!(screen.contains("connection refused"), "{screen}");
+    }
 }

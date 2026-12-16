@@ -6,7 +6,7 @@ handshake, runs ordinary Praos chain-sync, and reacts to **Endorser Block (EB)**
 notifications by fetching their bodies and transactions over Pallas's
 [`pallas-network2`](../../pallas-network2) stack.
 
-It's a small, single-file program (`src/main.rs`, ~290 lines) meant to be read
+It's a small, single-file program (`src/main.rs`) meant to be read
 top-to-bottom. By the end of this tutorial you'll understand:
 
 - what the Leios overlay is and how it rides on top of Praos;
@@ -50,9 +50,8 @@ relay ──leios-fetch───▶  BlockTxs { txs }      the actual transactio
 - Network access to the public Leios relay.
 
 > **Heads up — this is a throwaway devnet.** The Musashi Dojo testnet is
-> continuously reset. If the connection is refused or sync stalls, the relay
-> address, network magic, or intersection point in `src/main.rs` may simply be
-> stale. Check the
+> continuously reset. If the connection is refused, the relay address or
+> network magic in `src/main.rs` may simply be stale. Check the
 > [Leios testnet getting-started guide](https://leios.cardano-scaling.org/docs/testnet/getting-started/)
 > for current values.
 
@@ -84,12 +83,13 @@ directly to an event handled in `src/main.rs`:
 
 ```
 INFO connecting to Leios testnet relay="leios-node.play.dev.cardano.org:3001" magic=164
+INFO relay tip read tip=2812236@9d8a...
 INFO peer initialized pid=... version=16 leios=true
 INFO intersection found pid=... point=Specific(2812236, ...) tip=...
 INFO header received pid=... variant=... tip_block=...
 INFO EB offered → fetching body  pid=... eb=2812240@9d8a... size=1234
 INFO EB body fetched             pid=... eb=2812240@9d8a... bytes=1234 txs=42
-INFO txs offered → fetching      pid=... eb=2812240@9d8a... want=42 total=42
+INFO fetching offered txs        pid=... eb=2812240@9d8a... want=42
 INFO EB transactions fetched     pid=... eb=2812240@9d8a... count=42 bytes=98765
 INFO votes received              pid=... count=7
 ```
@@ -108,7 +108,8 @@ What to look for:
 
 ## How it works
 
-Everything lives in the `LeiosNode` struct in `src/main.rs`.
+Everything lives in `src/main.rs`: the `LeiosNode` struct runs the event loop,
+and `handle_event` decides what to send.
 
 ### 1. Turning Leios on (the handshake)
 
@@ -136,7 +137,7 @@ let behavior = InitiatorBehavior {
 `tick()` uses `tokio::select!` to multiplex two sources: a 3-second housekeeping
 timer (which drives `InitiatorCommand::Housekeeping`, keeping the protocols
 pumping) and the network's event stream (`Manager::poll_next`). Every event is
-dispatched to `handle_event`:
+passed to `handle_event`, which returns the commands that answer it:
 
 ```rust
 select! {
@@ -144,7 +145,11 @@ select! {
         self.network.execute(InitiatorCommand::Housekeeping);
     }
     evt = self.network.poll_next() => {
-        if let Some(evt) = evt { self.handle_event(evt); }
+        if let Some(evt) = evt {
+            for command in handle_event(&mut self.tx_requests, evt) {
+                self.network.execute(command);
+            }
+        }
     }
 }
 ```
@@ -153,9 +158,12 @@ select! {
 
 `IntersectionFound`, `BlockHeaderReceived`, and `RollbackReceived` are ordinary
 Praos events. The example just logs them and asks for more with
-`InitiatorCommand::ContinueSync`. Note that chain-sync is started near the tip
-(via an intersection point) rather than from origin — the Leios overlay diffuses
-EBs over the same connection regardless of where you are in chain-sync.
+`InitiatorCommand::ContinueSync`. Before it connects, the example reads the
+relay's tip on a connection of its own (`relay_tip`), then starts chain-sync at
+that tip with origin as the fallback, so it follows new blocks at once and a
+reset of the testnet never leaves it without an intersection. The Leios overlay
+diffuses EBs over the same connection regardless of where you are in
+chain-sync.
 
 ### 4. Reacting to notifications (`handle_notification`)
 
@@ -166,23 +174,16 @@ appropriate `leios-fetch` pull:
   pull the body first, because the body tells us how many transactions the EB
   has — which we need to request them correctly later.
 - **`BlockTxsOffer(eb_id)`** → `InitiatorCommand::FetchEbTxs(pid, eb_id, bitmap)`,
-  but **only** if we already fetched that EB's body (so we know its tx count).
-  The transactions are selected with a bitmap, capped at `MAX_TXS_PER_FETCH`
-  (64) per request:
+  once we hold both the offer and that EB's body (so we know its tx count). An
+  offer that arrives before the body is kept until the body arrives. One
+  request selects every transaction of the EB with a bitmap:
 
   ```rust
-  let want = n.min(MAX_TXS_PER_FETCH);
-  self.network.execute(InitiatorCommand::FetchEbTxs(
-      pid, eb_id, leiosfetch::Bitmaps::all(want),
-  ));
+  InitiatorCommand::FetchEbTxs(pid, eb_id, leiosfetch::Bitmaps::all(n))
   ```
 
-  Two subtleties worth understanding:
-  - We only request transactions a peer has **offered**. Requesting txs a peer
-    hasn't offered makes the prototype relay reset the connection.
-  - Each request is bounded to one 64-tx bitmap window. Asking for a whole large
-    EB at once can exceed the relay's per-response limits; a real client would
-    page across windows.
+  We only request transactions a peer has **offered**. Requesting txs a peer
+  hasn't offered makes the prototype relay reset the connection.
 
 - **`BlockAnnouncement(raw)`** and **`Votes(votes)`** are simply logged.
 
@@ -191,8 +192,10 @@ appropriate `leios-fetch` pull:
 How do we know how many transactions an EB has? The EB body is a CBOR
 `{ tx_hash => size }` map, so the number of entries *is* the transaction count.
 `eb_tx_count` decodes the map header (handling both definite- and
-indefinite-length encodings) and the result is stashed in the `eb_tx_counts`
-map, keyed by `EbId`, so it's ready when the peer later offers the transactions.
+indefinite-length encodings), never counts more entries than the body's length
+can hold, and `TxRequests` keeps the result, keyed by `EbId`, beside the offers
+that arrived before their body. Whichever of the count and the offer arrives
+second sends the request.
 
 ## Configuration
 
@@ -203,8 +206,6 @@ periodically, expect to update these from time to time:
 | ---------------------- | -------------------------------------- | ----------------------------------------------------------- |
 | `LEIOS_RELAY`          | `leios-node.play.dev.cardano.org:3001` | Connection refused / relay moved — check the docs.          |
 | `LEIOS_TESTNET_MAGIC`  | `164`                                  | If the testnet's network magic changes.                     |
-| `INTERSECT_SLOT` / `INTERSECT_HASH` | slot `2812236`, hash `9d8a43aa…` | Sync stalls / intersection not found — use a current point. |
-| `MAX_TXS_PER_FETCH`    | `64`                                   | Tune how many txs to pull per `leios-fetch` request.        |
 
 ## Troubleshooting
 
@@ -212,8 +213,6 @@ periodically, expect to update these from time to time:
   reset). Get the current address from the
   [getting-started guide](https://leios.cardano-scaling.org/docs/testnet/getting-started/)
   and update `LEIOS_RELAY`.
-- **Sync stalls / "intersection not found"** — the chain was reset past your
-  `INTERSECT_SLOT`/`INTERSECT_HASH`. Replace them with a current point.
 - **`peer negotiated a pre-Leios version`** — you connected, but the peer only
   speaks pre-v16; no EBs will be diffused. Confirm you ran with
   `--features pallas-network2/unstable` and are hitting a Leios relay.
@@ -224,9 +223,8 @@ periodically, expect to update these from time to time:
   [`pallas_network2::protocol::{leiosnotify, leiosfetch}`](../../pallas-network2/src/protocol);
   the initiator event loop is in
   [`pallas_network2::behavior::initiator`](../../pallas-network2/src/behavior).
-- Ideas to extend this example: persist fetched EBs and transactions, page
-  across **all** transaction windows of a large EB (not just the first 64),
-  decode and follow the diffused votes, or connect to multiple relays at once.
+- Ideas to extend this example: persist fetched EBs and transactions, decode
+  and follow the diffused votes, or connect to multiple relays at once.
 - Background reading:
   [CIP-0164](https://cips.cardano.org/cip/CIP-0164) and the
   [Leios testnet docs](https://leios.cardano-scaling.org/docs/testnet/getting-started/).
