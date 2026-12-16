@@ -593,17 +593,20 @@ impl Clone for Constant {
 
 /// Structural `Type` equality cache memoizing `(left, right)` pointer pairs.
 ///
-/// Callers must discard the cache immediately if [`Self::eq`] returns `false`,
-/// because visited pairs are recorded optimistically before descendants finish.
+/// Only pairs verified structurally equal remain in `seen`; any pairs inserted
+/// during a failing [`Self::eq`] call are rolled back so callers can safely
+/// reuse the cache after a `false` result.
 #[derive(Default)]
 struct TypeEqCache<'a> {
     seen: HashSet<(*const Type, *const Type)>,
     pending: Vec<(&'a Type, &'a Type)>,
+    added: Vec<(*const Type, *const Type)>,
 }
 
 impl<'a> TypeEqCache<'a> {
     fn eq(&mut self, left: &'a Type, right: &'a Type) -> bool {
         debug_assert!(self.pending.is_empty());
+        debug_assert!(self.added.is_empty());
         self.pending.push((left, right));
         while let Some((l, r)) = self.pending.pop() {
             if std::ptr::eq(l, r) {
@@ -621,22 +624,30 @@ impl<'a> TypeEqCache<'a> {
                 | (Type::Bls12_381MlResult, Type::Bls12_381MlResult)
                 | (Type::Value, Type::Value) => {}
                 (Type::List(a), Type::List(b)) | (Type::Array(a), Type::Array(b)) => {
-                    if self.seen.insert((l as *const Type, r as *const Type)) {
+                    let pair = (l as *const Type, r as *const Type);
+                    if self.seen.insert(pair) {
+                        self.added.push(pair);
                         self.pending.push((a.as_ref(), b.as_ref()));
                     }
                 }
                 (Type::Pair(la, lb), Type::Pair(ra, rb)) => {
-                    if self.seen.insert((l as *const Type, r as *const Type)) {
+                    let pair = (l as *const Type, r as *const Type);
+                    if self.seen.insert(pair) {
+                        self.added.push(pair);
                         self.pending.push((lb.as_ref(), rb.as_ref()));
                         self.pending.push((la.as_ref(), ra.as_ref()));
                     }
                 }
                 _ => {
+                    for pair in self.added.drain(..) {
+                        self.seen.remove(&pair);
+                    }
                     self.pending.clear();
                     return false;
                 }
             }
         }
+        self.added.clear();
         true
     }
 }
@@ -721,8 +732,12 @@ impl PartialEq for Constant {
     }
 }
 
-impl fmt::Debug for Constant {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Constant {
+    fn fmt_with_expected<'a>(
+        &'a self,
+        f: &mut fmt::Formatter<'_>,
+        expected: Option<&'a Type>,
+    ) -> fmt::Result {
         enum Step<'a> {
             Constant(&'a Constant, Option<&'a Type>),
             Data(&'a PlutusData),
@@ -738,7 +753,8 @@ impl fmt::Debug for Constant {
             }
         }
 
-        let mut stack = vec![Step::Constant(self, None)];
+        let mut stack = vec![Step::Constant(self, expected)];
+        let mut type_eq_cache: Option<TypeEqCache<'a>> = None;
         while let Some(step) = stack.pop() {
             match step {
                 Step::Str(s) => f.write_str(s)?,
@@ -749,8 +765,14 @@ impl fmt::Debug for Constant {
                     Self::Unit => f.write_str("Unit")?,
                     Self::Bool(b) => write!(f, "Bool({b:?})")?,
                     Self::List(ty, items) => {
-                        let elide_ty =
-                            matches!(expected, Some(Type::List(exp)) if Arc::ptr_eq(ty, exp));
+                        let elide_ty = matches!(
+                            expected,
+                            Some(Type::List(exp))
+                                if Arc::ptr_eq(ty, exp)
+                                    || type_eq_cache
+                                        .get_or_insert_with(TypeEqCache::default)
+                                        .eq(ty, exp)
+                        );
                         if elide_ty {
                             f.write_str("List([")?;
                         } else {
@@ -779,8 +801,14 @@ impl fmt::Debug for Constant {
                         stack.push(Step::Constant(fst, exp_fst));
                     }
                     Self::Array(ty, items) => {
-                        let elide_ty =
-                            matches!(expected, Some(Type::Array(exp)) if Arc::ptr_eq(ty, exp));
+                        let elide_ty = matches!(
+                            expected,
+                            Some(Type::Array(exp))
+                                if Arc::ptr_eq(ty, exp)
+                                    || type_eq_cache
+                                        .get_or_insert_with(TypeEqCache::default)
+                                        .eq(ty, exp)
+                        );
                         if elide_ty {
                             f.write_str("Array([")?;
                         } else {
@@ -855,5 +883,169 @@ impl fmt::Debug for Constant {
             }
         }
         Ok(())
+    }
+}
+
+impl fmt::Debug for Constant {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.fmt_with_expected(f, None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn build_pair_dag(height: usize, leaf: Type) -> Arc<Type> {
+        let mut cur = Arc::new(leaf);
+        for _ in 0..height {
+            cur = Arc::new(Type::Pair(Arc::clone(&cur), Arc::clone(&cur)));
+        }
+        cur
+    }
+
+    #[test]
+    fn type_eq_cache_memoizes_list_array_and_pair_entries() {
+        let list_a = Type::List(Arc::new(Type::List(Arc::new(Type::Integer))));
+        let list_b = Type::List(Arc::new(Type::List(Arc::new(Type::Integer))));
+        let arr_a = Type::Array(Arc::new(Type::Array(Arc::new(Type::Bool))));
+        let arr_b = Type::Array(Arc::new(Type::Array(Arc::new(Type::Bool))));
+        let pair_a = Type::Pair(Arc::new(Type::Integer), Arc::new(Type::Bool));
+        let pair_b = Type::Pair(Arc::new(Type::Integer), Arc::new(Type::Bool));
+
+        let mut cache = TypeEqCache::default();
+
+        assert!(cache.eq(&list_a, &list_b));
+        assert_eq!(cache.seen.len(), 2);
+        assert!(
+            cache
+                .seen
+                .contains(&(&list_a as *const Type, &list_b as *const Type))
+        );
+        assert!(cache.eq(&list_a, &list_b));
+        assert_eq!(cache.seen.len(), 2);
+
+        assert!(cache.eq(&arr_a, &arr_b));
+        assert_eq!(cache.seen.len(), 4);
+        assert!(
+            cache
+                .seen
+                .contains(&(&arr_a as *const Type, &arr_b as *const Type))
+        );
+        assert!(cache.eq(&arr_a, &arr_b));
+        assert_eq!(cache.seen.len(), 4);
+
+        assert!(cache.eq(&pair_a, &pair_b));
+        assert_eq!(cache.seen.len(), 5);
+        assert!(
+            cache
+                .seen
+                .contains(&(&pair_a as *const Type, &pair_b as *const Type))
+        );
+        assert!(cache.eq(&pair_a, &pair_b));
+        assert_eq!(cache.seen.len(), 5);
+
+        assert!(cache.pending.is_empty());
+        assert!(cache.added.is_empty());
+    }
+
+    #[test]
+    fn type_eq_cache_rolls_back_on_mismatch_without_poisoning() {
+        let valid_a = Arc::new(Type::List(Arc::new(Type::Integer)));
+        let valid_b = Arc::new(Type::List(Arc::new(Type::Integer)));
+
+        let mut cache = TypeEqCache::default();
+        assert!(cache.eq(&valid_a, &valid_b));
+        assert_eq!(cache.seen.len(), 1);
+
+        // Compound mismatch whose first child matches (inserting intermediate pairs
+        // into `seen`) before the second child fails.
+        let mismatch_l = Type::Pair(
+            Arc::new(Type::Pair(
+                Arc::new(Type::List(Arc::new(Type::Integer))),
+                Arc::new(Type::Array(Arc::new(Type::Bool))),
+            )),
+            Arc::new(Type::Unit),
+        );
+        let mismatch_r = Type::Pair(
+            Arc::new(Type::Pair(
+                Arc::new(Type::List(Arc::new(Type::Integer))),
+                Arc::new(Type::Array(Arc::new(Type::Bool))),
+            )),
+            Arc::new(Type::Bool),
+        );
+
+        assert!(!cache.eq(&mismatch_l, &mismatch_r));
+        assert_eq!(cache.seen.len(), 1);
+        assert!(cache.seen.contains(&(
+            valid_a.as_ref() as *const Type,
+            valid_b.as_ref() as *const Type
+        )));
+        assert!(
+            !cache
+                .seen
+                .contains(&(&mismatch_l as *const Type, &mismatch_r as *const Type))
+        );
+        assert!(cache.pending.is_empty());
+        assert!(cache.added.is_empty());
+        assert!(!cache.eq(&mismatch_l, &mismatch_r));
+        assert_eq!(cache.seen.len(), 1);
+
+        // A failing comparison that traverses an already-cached equal pair preserves
+        // that pre-existing entry while rolling back only the newly added pairs.
+        let shared_mismatch_l = Type::Pair(Arc::clone(&valid_a), Arc::new(Type::Unit));
+        let shared_mismatch_r = Type::Pair(Arc::clone(&valid_b), Arc::new(Type::Bool));
+        assert!(!cache.eq(&shared_mismatch_l, &shared_mismatch_r));
+        assert_eq!(cache.seen.len(), 1);
+        assert!(cache.seen.contains(&(
+            valid_a.as_ref() as *const Type,
+            valid_b.as_ref() as *const Type
+        )));
+        assert!(!cache.eq(&shared_mismatch_l, &shared_mismatch_r));
+        assert_eq!(cache.seen.len(), 1);
+    }
+
+    #[test]
+    fn height_40_pair_dag_eq_and_debug_elision_use_type_eq_cache() {
+        struct DebugWithExpected<'a>(&'a Constant, Option<&'a Type>);
+
+        impl fmt::Debug for DebugWithExpected<'_> {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                self.0.fmt_with_expected(f, self.1)
+            }
+        }
+
+        let dag_a = build_pair_dag(40, Type::Integer);
+        let dag_b = build_pair_dag(40, Type::Integer);
+        let dag_diff = build_pair_dag(40, Type::Bool);
+
+        let mut cache = TypeEqCache::default();
+        assert!(cache.eq(&dag_a, &dag_b));
+        assert_eq!(cache.seen.len(), 40);
+        assert!(!cache.eq(&dag_a, &dag_diff));
+        assert_eq!(cache.seen.len(), 40);
+
+        let list_a = Constant::List(Arc::clone(&dag_a), Vec::new());
+        let list_b = Constant::List(Arc::clone(&dag_b), Vec::new());
+        let list_diff = Constant::List(Arc::clone(&dag_diff), Vec::new());
+        assert_eq!(list_a, list_b);
+        assert_ne!(list_a, list_diff);
+
+        let arr_a = Constant::Array(Arc::clone(&dag_a), Vec::new());
+        let arr_b = Constant::Array(Arc::clone(&dag_b), Vec::new());
+        let arr_diff = Constant::Array(Arc::clone(&dag_diff), Vec::new());
+        assert_eq!(arr_a, arr_b);
+        assert_ne!(arr_a, arr_diff);
+
+        let expected_list_ty = Type::List(Arc::clone(&dag_a));
+        assert_eq!(
+            format!("{:?}", DebugWithExpected(&list_b, Some(&expected_list_ty))),
+            "List([])"
+        );
+        let expected_arr_ty = Type::Array(Arc::clone(&dag_a));
+        assert_eq!(
+            format!("{:?}", DebugWithExpected(&arr_b, Some(&expected_arr_ty))),
+            "Array([])"
+        );
     }
 }
