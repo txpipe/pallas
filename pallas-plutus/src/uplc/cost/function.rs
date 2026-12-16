@@ -6,47 +6,433 @@
 //! Haskell reference.
 
 use super::ExBudget;
-use super::size::{ExMemoryUsage, SizeStream, StreamCmp, compare_streams, min_streams};
+use super::size::{ExMemoryUsage, SizeStream};
 
-/// Caches a lazily evaluated argument size across CPU and memory costing models.
-struct LazyArg<T> {
-    value: T,
-    cached: Option<i64>,
+enum LazyArgState<'a> {
+    Uninit,
+    Single(i64),
+    Streamed {
+        chunks: Vec<i64>,
+        sum: i64,
+        tail: Option<SizeStream<'a>>,
+    },
 }
 
-impl<T: ExMemoryUsage> LazyArg<T> {
+/// Lazily evaluates an argument's size stream, preserving chunk boundaries across CPU and memory
+/// models so streamed costing matches the reference's saturating arithmetic order.
+struct LazyArg<'a, T: ?Sized> {
+    value: &'a T,
+    cache_chunks: bool,
+    state: LazyArgState<'a>,
+}
+
+impl<'a, T: ExMemoryUsage + ?Sized> LazyArg<'a, T> {
     #[inline]
-    fn new(value: T) -> Self {
+    fn new(value: &'a T, cache_chunks: bool) -> Self {
         Self {
             value,
-            cached: None,
+            cache_chunks,
+            state: LazyArgState::Uninit,
+        }
+    }
+
+    #[inline]
+    fn stop_caching_new_chunks(&mut self) {
+        self.cache_chunks = false;
+    }
+
+    #[inline]
+    fn ensure_init(&mut self) {
+        if matches!(self.state, LazyArgState::Uninit) {
+            match self.value.memory_usage_stream().into_single() {
+                Ok(v) => self.state = LazyArgState::Single(v),
+                Err(stream) => {
+                    self.state = LazyArgState::Streamed {
+                        chunks: Vec::new(),
+                        sum: 0,
+                        tail: Some(stream),
+                    };
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn pull_next(&mut self) -> Option<i64> {
+        let LazyArgState::Streamed { chunks, sum, tail } = &mut self.state else {
+            return None;
+        };
+        let stream = tail.as_mut()?;
+        match stream.next() {
+            Some(chunk) => {
+                debug_assert!(chunk >= 0);
+                *sum = sum.saturating_add(chunk);
+                if self.cache_chunks {
+                    chunks.push(chunk);
+                }
+                Some(chunk)
+            }
+            None => {
+                *tail = None;
+                None
+            }
+        }
+    }
+
+    #[inline]
+    fn chunk_at(&mut self, index: usize) -> Option<i64> {
+        self.ensure_init();
+        match &self.state {
+            LazyArgState::Uninit => unreachable!(),
+            LazyArgState::Single(v) => (index == 0).then_some(*v),
+            LazyArgState::Streamed { chunks, .. } => {
+                if let Some(&chunk) = chunks.get(index) {
+                    return Some(chunk);
+                }
+                self.pull_next()
+            }
+        }
+    }
+
+    #[inline]
+    fn cursor(&mut self) -> ArgCursor<'_, 'a, T> {
+        ArgCursor {
+            arg: self,
+            index: 0,
+            peeked: None,
         }
     }
 
     #[inline]
     fn get(&mut self) -> i64 {
-        if let Some(size) = self.cached {
-            return size;
-        }
-        let size = self.value.memory_usage();
-        self.cached = Some(size);
-        size
-    }
-
-    #[inline]
-    fn stream(&self) -> SizeStream<'_> {
-        match self.cached {
-            Some(size) => SizeStream::single(size),
-            None => self.value.memory_usage_stream(),
+        self.ensure_init();
+        match &self.state {
+            LazyArgState::Uninit => unreachable!(),
+            LazyArgState::Single(v) => *v,
+            LazyArgState::Streamed { .. } => {
+                while self.pull_next().is_some() {}
+                match &self.state {
+                    LazyArgState::Streamed { sum, .. } => *sum,
+                    _ => unreachable!(),
+                }
+            }
         }
     }
 
     #[inline]
-    fn set_exact(&mut self, exact: Option<i64>) {
-        if let Some(size) = exact {
-            self.cached = Some(size);
+    fn total_state(&mut self) -> (i64, bool) {
+        self.ensure_init();
+        match &self.state {
+            LazyArgState::Uninit => unreachable!(),
+            LazyArgState::Single(v) => (*v, true),
+            LazyArgState::Streamed { sum, tail, .. } => (*sum, tail.is_none() || *sum == i64::MAX),
         }
     }
+
+    #[inline]
+    fn step_total(&mut self) {
+        let (_, done) = self.total_state();
+        if !done {
+            let _ = self.pull_next();
+        }
+    }
+
+    #[inline]
+    fn advance_total_to(&mut self, target: i64) {
+        loop {
+            let (total, done) = self.total_state();
+            if done || total >= target {
+                break;
+            }
+            let _ = self.pull_next();
+        }
+    }
+
+    #[inline]
+    fn advance_total_past(&mut self, target: i64) {
+        loop {
+            let (total, done) = self.total_state();
+            if done || total > target {
+                break;
+            }
+            let _ = self.pull_next();
+        }
+    }
+}
+
+struct ArgCursor<'b, 'a, T: ?Sized> {
+    arg: &'b mut LazyArg<'a, T>,
+    index: usize,
+    peeked: Option<Option<i64>>,
+}
+
+impl<T: ExMemoryUsage + ?Sized> ArgCursor<'_, '_, T> {
+    #[inline]
+    fn next(&mut self) -> Option<i64> {
+        if let Some(chunk) = self.peeked.take() {
+            return chunk;
+        }
+        let chunk = self.arg.chunk_at(self.index);
+        if chunk.is_some() {
+            self.index += 1;
+        }
+        chunk
+    }
+
+    #[inline]
+    fn has_more(&mut self) -> bool {
+        if self.peeked.is_none() {
+            let next = self.arg.chunk_at(self.index);
+            if next.is_some() {
+                self.index += 1;
+            }
+            self.peeked = Some(next);
+        }
+        matches!(self.peeked, Some(Some(_)))
+    }
+
+    #[inline]
+    fn uncons(&mut self) -> Option<(i64, bool)> {
+        let head = self.next()?;
+        let more = self.has_more();
+        Some((head, more))
+    }
+}
+
+enum LazyCmp {
+    Less,
+    Equal(i64),
+    Greater,
+}
+
+fn compare_lazy_args<X: ExMemoryUsage + ?Sized, Y: ExMemoryUsage + ?Sized>(
+    x: &mut LazyArg<'_, X>,
+    y: &mut LazyArg<'_, Y>,
+) -> LazyCmp {
+    loop {
+        let (tx, dx) = x.total_state();
+        let (ty, dy) = y.total_state();
+        if dx {
+            y.advance_total_past(tx);
+            let (ty, _) = y.total_state();
+            return match tx.cmp(&ty) {
+                std::cmp::Ordering::Less => LazyCmp::Less,
+                std::cmp::Ordering::Equal => LazyCmp::Equal(tx),
+                std::cmp::Ordering::Greater => LazyCmp::Greater,
+            };
+        }
+        if dy {
+            x.advance_total_past(ty);
+            let (tx, _) = x.total_state();
+            return match tx.cmp(&ty) {
+                std::cmp::Ordering::Less => LazyCmp::Less,
+                std::cmp::Ordering::Equal => LazyCmp::Equal(tx),
+                std::cmp::Ordering::Greater => LazyCmp::Greater,
+            };
+        }
+        if tx <= ty {
+            x.step_total();
+        } else {
+            y.step_total();
+        }
+    }
+}
+
+fn compare_lazy_arg_to_scalar<X: ExMemoryUsage + ?Sized>(
+    x: &mut LazyArg<'_, X>,
+    target: i64,
+) -> std::cmp::Ordering {
+    x.advance_total_past(target);
+    let (tx, _) = x.total_state();
+    tx.cmp(&target)
+}
+
+fn min_lazy_args_scalar<X: ExMemoryUsage + ?Sized, Y: ExMemoryUsage + ?Sized>(
+    x: &mut LazyArg<'_, X>,
+    y: &mut LazyArg<'_, Y>,
+) -> i64 {
+    loop {
+        let (tx, dx) = x.total_state();
+        let (ty, dy) = y.total_state();
+        if dx {
+            y.advance_total_to(tx);
+            let (ty, _) = y.total_state();
+            return tx.min(ty);
+        }
+        if dy {
+            x.advance_total_to(ty);
+            let (tx, _) = x.total_state();
+            return tx.min(ty);
+        }
+        if tx <= ty {
+            x.step_total();
+        } else {
+            y.step_total();
+        }
+    }
+}
+
+/// Evaluates `sumCostStream (scaleLinearly intercept slope costs)`.
+fn eval_linear_stream<X: ExMemoryUsage + ?Sized>(
+    f: OneVariableLinear,
+    x: &mut LazyArg<'_, X>,
+) -> i64 {
+    let mut acc = f.intercept;
+    let mut cur = x.cursor();
+    while let Some(chunk) = cur.next() {
+        acc = acc.saturating_add(f.slope.saturating_mul(chunk));
+    }
+    acc
+}
+
+/// Evaluates `sumCostStream (scaleQuadratically f costs)`.
+fn eval_quadratic_stream<X: ExMemoryUsage + ?Sized>(
+    f: OneVariableQuadratic,
+    x: &mut LazyArg<'_, X>,
+) -> i64 {
+    let mut acc = f.c0;
+    let mut running = 0i64;
+    let mut cur = x.cursor();
+    while let Some(chunk) = cur.next() {
+        let cross = 2i64
+            .saturating_mul(f.c2)
+            .saturating_mul(chunk)
+            .saturating_mul(running);
+        let quad = f.c2.saturating_mul(chunk).saturating_mul(chunk);
+        let lin = f.c1.saturating_mul(chunk);
+        let delta = cross.saturating_add(quad).saturating_add(lin);
+        acc = acc.saturating_add(delta);
+        running = running.saturating_add(chunk);
+    }
+    acc
+}
+
+/// Evaluates `sumCostStream (scaleLinearly intercept slope (addCostStream costs1 costs2))`.
+fn eval_added_sizes_stream<X: ExMemoryUsage + ?Sized, Y: ExMemoryUsage + ?Sized>(
+    f: OneVariableLinear,
+    x: &mut LazyArg<'_, X>,
+    y: &mut LazyArg<'_, Y>,
+) -> i64 {
+    let mut cx = x.cursor();
+    let mut cy = y.cursor();
+    let (mut lx, mut lx_more) = cx.uncons().unwrap_or((0, false));
+    let (mut ry, mut ry_more) = cy.uncons().unwrap_or((0, false));
+    if !lx_more && !ry_more {
+        return f.eval(lx.saturating_add(ry));
+    }
+    let mut acc = f.intercept;
+    let mut take_left = true;
+    loop {
+        if take_left {
+            acc = acc.saturating_add(f.slope.saturating_mul(lx));
+            if !lx_more {
+                acc = acc.saturating_add(f.slope.saturating_mul(ry));
+                while let Some(chunk) = cy.next() {
+                    acc = acc.saturating_add(f.slope.saturating_mul(chunk));
+                }
+                return acc;
+            }
+            (lx, lx_more) = cx.uncons().expect("has_more guaranteed next chunk");
+            take_left = false;
+        } else {
+            acc = acc.saturating_add(f.slope.saturating_mul(ry));
+            if !ry_more {
+                acc = acc.saturating_add(f.slope.saturating_mul(lx));
+                while let Some(chunk) = cx.next() {
+                    acc = acc.saturating_add(f.slope.saturating_mul(chunk));
+                }
+                return acc;
+            }
+            (ry, ry_more) = cy.uncons().expect("has_more guaranteed next chunk");
+            take_left = true;
+        }
+    }
+}
+
+/// Evaluates `sumCostStream (scaleLinearlyTwoVariables intercept slope1 costs1 slope2 costs2)`.
+fn eval_linear2_stream<X: ExMemoryUsage + ?Sized, Y: ExMemoryUsage + ?Sized>(
+    f: TwoVariableLinear,
+    x: &mut LazyArg<'_, X>,
+    y: &mut LazyArg<'_, Y>,
+) -> i64 {
+    let mut cx = x.cursor();
+    let mut cy = y.cursor();
+    let (mut lx, mut lx_more) = cx.uncons().unwrap_or((0, false));
+    let (mut ry, mut ry_more) = cy.uncons().unwrap_or((0, false));
+    if !lx_more && !ry_more {
+        return f.eval(lx, ry);
+    }
+    let mut acc = f.intercept;
+    let mut take_left = true;
+    loop {
+        if take_left {
+            acc = acc.saturating_add(f.slope1.saturating_mul(lx));
+            if !lx_more {
+                acc = acc.saturating_add(f.slope2.saturating_mul(ry));
+                while let Some(chunk) = cy.next() {
+                    acc = acc.saturating_add(f.slope2.saturating_mul(chunk));
+                }
+                return acc;
+            }
+            (lx, lx_more) = cx.uncons().expect("has_more guaranteed next chunk");
+            take_left = false;
+        } else {
+            acc = acc.saturating_add(f.slope2.saturating_mul(ry));
+            if !ry_more {
+                acc = acc.saturating_add(f.slope1.saturating_mul(lx));
+                while let Some(chunk) = cx.next() {
+                    acc = acc.saturating_add(f.slope1.saturating_mul(chunk));
+                }
+                return acc;
+            }
+            (ry, ry_more) = cy.uncons().expect("has_more guaranteed next chunk");
+            take_left = true;
+        }
+    }
+}
+
+/// Evaluates `sumCostStream (scaleLinearly intercept slope (minCostStream costs1 costs2))`.
+fn eval_min_size_stream<X: ExMemoryUsage + ?Sized, Y: ExMemoryUsage + ?Sized>(
+    f: OneVariableLinear,
+    x: &mut LazyArg<'_, X>,
+    y: &mut LazyArg<'_, Y>,
+) -> i64 {
+    let mut cx = x.cursor();
+    let mut cy = y.cursor();
+    let mut rem_l: Option<i64> = None;
+    let mut rem_r: Option<i64> = None;
+    let mut acc = f.intercept;
+
+    loop {
+        let cost_l = match rem_l.take() {
+            Some(v) => v,
+            None => match cx.next() {
+                Some(v) => v,
+                None => break,
+            },
+        };
+        let cost_r = match rem_r.take() {
+            Some(v) => v,
+            None => match cy.next() {
+                Some(v) => v,
+                None => break,
+            },
+        };
+        let emitted = match cost_l.cmp(&cost_r) {
+            std::cmp::Ordering::Less => {
+                rem_r = Some(cost_r.saturating_sub(cost_l));
+                cost_l
+            }
+            std::cmp::Ordering::Equal => cost_l,
+            std::cmp::Ordering::Greater => {
+                rem_l = Some(cost_l.saturating_sub(cost_r));
+                cost_r
+            }
+        };
+        acc = acc.saturating_add(f.slope.saturating_mul(emitted));
+    }
+
+    acc
 }
 
 /// Saturating floor division by an unsigned divisor (`Data.SatInt.dividedBy`).
@@ -344,18 +730,19 @@ impl ModelOneArgument {
         }
     }
 
-    fn eval_arg<X: ExMemoryUsage>(&self, x: &mut LazyArg<X>) -> i64 {
+    fn eval_arg<X: ExMemoryUsage>(&self, x: &mut LazyArg<'_, X>) -> i64 {
         match *self {
             Self::ConstantCost(c) => c,
-            Self::LinearInX(f) => f.eval(x.get()),
-            Self::QuadraticInX(f) => f.eval(x.get()),
+            Self::LinearInX(f) => eval_linear_stream(f, x),
+            Self::QuadraticInX(f) => eval_quadratic_stream(f, x),
         }
     }
 
-    /// Evaluates this one-argument costing model, measuring `x` only if the shape depends on it.
+    /// Evaluates this one-argument costing model lazily, measuring `x` only if the shape depends
+    /// on it and preserving reference chunkwise stream arithmetic.
     #[inline]
     pub fn eval_lazy(&self, x: impl ExMemoryUsage) -> i64 {
-        let mut x = LazyArg::new(x);
+        let mut x = LazyArg::new(&x, false);
         self.eval_arg(&mut x)
     }
 }
@@ -370,12 +757,16 @@ impl CostingFun<ModelOneArgument> {
         ExBudget::new(self.cpu.eval(x), self.memory.eval(x))
     }
 
-    /// Evaluates CPU and memory costs, measuring `x` at most once and skipping it if both shapes
-    /// are constant.
+    /// Evaluates CPU and memory costs lazily, measuring `x` at most once, skipping it if both
+    /// shapes are constant, and preserving reference chunkwise stream arithmetic.
     #[inline]
     pub fn eval_lazy(&self, x: impl ExMemoryUsage) -> ExBudget {
-        let mut x = LazyArg::new(x);
-        ExBudget::new(self.cpu.eval_arg(&mut x), self.memory.eval_arg(&mut x))
+        let cache = !matches!(self.memory, ModelOneArgument::ConstantCost(_));
+        let mut x = LazyArg::new(&x, cache);
+        let cpu = self.cpu.eval_arg(&mut x);
+        x.stop_caching_new_chunks();
+        let memory = self.memory.eval_arg(&mut x);
+        ExBudget::new(cpu, memory)
     }
 }
 
@@ -493,106 +884,101 @@ impl ModelTwoArguments {
 
     fn eval_args<X: ExMemoryUsage, Y: ExMemoryUsage>(
         &self,
-        x: &mut LazyArg<X>,
-        y: &mut LazyArg<Y>,
+        x: &mut LazyArg<'_, X>,
+        y: &mut LazyArg<'_, Y>,
+        mut collapsed: bool,
     ) -> i64 {
         let mut current = self;
         loop {
             match current {
                 Self::ConstantCost(c) => return *c,
-                Self::LinearInX(f) => return f.eval(x.get()),
-                Self::LinearInY(f) => return f.eval(y.get()),
+                Self::LinearInX(f) => {
+                    return if collapsed {
+                        f.eval(x.get())
+                    } else {
+                        eval_linear_stream(*f, x)
+                    };
+                }
+                Self::LinearInY(f) => {
+                    return if collapsed {
+                        f.eval(y.get())
+                    } else {
+                        eval_linear_stream(*f, y)
+                    };
+                }
                 Self::LinearInY2(s) => {
-                    return OneVariableLinear {
+                    let f = OneVariableLinear {
                         intercept: s.intercept,
                         slope: s.slope,
-                    }
-                    .eval(y.get());
+                    };
+                    return if collapsed {
+                        f.eval(y.get())
+                    } else {
+                        eval_linear_stream(f, y)
+                    };
                 }
-                Self::LinearInXAndY(f) => return f.eval(x.get(), y.get()),
-                Self::AddedSizes(f) => return f.eval(x.get().saturating_add(y.get())),
+                Self::LinearInXAndY(f) => {
+                    return if collapsed {
+                        f.eval(x.get(), y.get())
+                    } else {
+                        eval_linear2_stream(*f, x, y)
+                    };
+                }
+                Self::AddedSizes(f) => {
+                    return if collapsed {
+                        f.eval(x.get().saturating_add(y.get()))
+                    } else {
+                        eval_added_sizes_stream(*f, x, y)
+                    };
+                }
                 Self::SubtractedSizes(s) => return s.eval(x.get(), y.get()),
                 Self::MultipliedSizes(f) => return f.eval(x.get().saturating_mul(y.get())),
                 Self::MinSize(f) => {
-                    let (min_val, exact_x, exact_y) = min_streams(x.stream(), y.stream());
-                    x.set_exact(exact_x);
-                    y.set_exact(exact_y);
-                    return f.eval(min_val);
+                    return if collapsed {
+                        f.eval(min_lazy_args_scalar(x, y))
+                    } else {
+                        eval_min_size_stream(*f, x, y)
+                    };
                 }
                 Self::MaxSize(f) => return f.eval(x.get().max(y.get())),
-                Self::LinearOnDiagonal(c) => match compare_streams(x.stream(), y.stream()) {
-                    StreamCmp::Equal(v) => {
-                        x.set_exact(Some(v));
-                        y.set_exact(Some(v));
+                Self::LinearOnDiagonal(c) => match compare_lazy_args(x, y) {
+                    LazyCmp::Equal(v) => {
                         return OneVariableLinear {
                             intercept: c.intercept,
                             slope: c.slope,
                         }
                         .eval(v);
                     }
-                    StreamCmp::Less { a, b } => {
-                        x.set_exact(Some(a));
-                        y.set_exact(b);
-                        return c.constant;
-                    }
-                    StreamCmp::Greater { a, b } => {
-                        x.set_exact(a);
-                        y.set_exact(Some(b));
-                        return c.constant;
-                    }
+                    LazyCmp::Less | LazyCmp::Greater => return c.constant,
                 },
-                Self::ConstOffDiagonal(c) => match compare_streams(x.stream(), y.stream()) {
-                    StreamCmp::Equal(v) => {
-                        x.set_exact(Some(v));
-                        y.set_exact(Some(v));
-                        return c.model.eval(v);
-                    }
-                    StreamCmp::Less { a, b } => {
-                        x.set_exact(Some(a));
-                        y.set_exact(b);
-                        return c.constant;
-                    }
-                    StreamCmp::Greater { a, b } => {
-                        x.set_exact(a);
-                        y.set_exact(Some(b));
-                        return c.constant;
-                    }
+                Self::ConstOffDiagonal(c) => match compare_lazy_args(x, y) {
+                    LazyCmp::Equal(v) => return c.model.eval(v),
+                    LazyCmp::Less | LazyCmp::Greater => return c.constant,
                 },
-                Self::ConstAboveDiagonal(c) => match compare_streams(x.stream(), y.stream()) {
-                    StreamCmp::Less { a, b } => {
-                        x.set_exact(Some(a));
-                        y.set_exact(b);
-                        return c.constant;
-                    }
-                    StreamCmp::Equal(v) => {
-                        x.set_exact(Some(v));
-                        y.set_exact(Some(v));
-                        return c.model.eval(v, v);
-                    }
-                    StreamCmp::Greater { a, b } => {
-                        x.set_exact(a);
-                        y.set_exact(Some(b));
+                Self::ConstAboveDiagonal(c) => match compare_lazy_args(x, y) {
+                    LazyCmp::Less => return c.constant,
+                    LazyCmp::Equal(v) => return c.model.eval(v, v),
+                    LazyCmp::Greater => {
+                        // Reference passes `(CostLast size1) (CostLast size2)` into the nested model.
+                        collapsed = true;
                         current = &c.model;
                     }
                 },
-                Self::ConstBelowDiagonal(c) => match compare_streams(x.stream(), y.stream()) {
-                    StreamCmp::Greater { a, b } => {
-                        x.set_exact(a);
-                        y.set_exact(Some(b));
-                        return c.constant;
-                    }
-                    StreamCmp::Equal(v) => {
-                        x.set_exact(Some(v));
-                        y.set_exact(Some(v));
-                        return c.model.eval(v, v);
-                    }
-                    StreamCmp::Less { a, b } => {
-                        x.set_exact(Some(a));
-                        y.set_exact(b);
+                Self::ConstBelowDiagonal(c) => match compare_lazy_args(x, y) {
+                    LazyCmp::Greater => return c.constant,
+                    LazyCmp::Equal(v) => return c.model.eval(v, v),
+                    LazyCmp::Less => {
+                        collapsed = true;
                         current = &c.model;
                     }
                 },
-                Self::QuadraticInY(f) => return f.eval(y.get()),
+                Self::QuadraticInY(f) => {
+                    return if collapsed {
+                        f.eval(y.get())
+                    } else {
+                        eval_quadratic_stream(*f, y)
+                    };
+                }
                 Self::QuadraticInXAndY(f) => return f.eval(x.get(), y.get()),
                 Self::WithInteractionInXAndY(f) => return f.eval(x.get(), y.get()),
                 Self::AboveAndBelowDiagonal(c) => {
@@ -606,12 +992,13 @@ impl ModelTwoArguments {
     }
 
     /// Evaluates this two-argument costing model lazily, measuring only the arguments used by
-    /// the shape and bounding `MinSize` and diagonal comparisons to the smaller argument.
+    /// the shape, bounding `MinSize` and diagonal comparisons to the smaller argument, and
+    /// preserving reference chunkwise stream arithmetic.
     #[inline]
     pub fn eval_lazy(&self, x: impl ExMemoryUsage, y: impl ExMemoryUsage) -> i64 {
-        let mut x = LazyArg::new(x);
-        let mut y = LazyArg::new(y);
-        self.eval_args(&mut x, &mut y)
+        let mut x = LazyArg::new(&x, false);
+        let mut y = LazyArg::new(&y, false);
+        self.eval_args(&mut x, &mut y, false)
     }
 }
 
@@ -625,16 +1012,19 @@ impl CostingFun<ModelTwoArguments> {
         ExBudget::new(self.cpu.eval(x, y), self.memory.eval(x, y))
     }
 
-    /// Evaluates CPU and memory costs lazily, measuring each argument only when needed and
-    /// bounding `MinSize` and diagonal comparisons to the smaller argument.
+    /// Evaluates CPU and memory costs lazily, measuring each argument only when needed, bounding
+    /// `MinSize` and diagonal comparisons to the smaller argument, and preserving reference
+    /// chunkwise stream arithmetic.
     #[inline]
     pub fn eval_lazy(&self, x: impl ExMemoryUsage, y: impl ExMemoryUsage) -> ExBudget {
-        let mut x = LazyArg::new(x);
-        let mut y = LazyArg::new(y);
-        ExBudget::new(
-            self.cpu.eval_args(&mut x, &mut y),
-            self.memory.eval_args(&mut x, &mut y),
-        )
+        let cache = !matches!(self.memory, ModelTwoArguments::ConstantCost(_));
+        let mut x = LazyArg::new(&x, cache);
+        let mut y = LazyArg::new(&y, cache);
+        let cpu = self.cpu.eval_args(&mut x, &mut y, false);
+        x.stop_caching_new_chunks();
+        y.stop_caching_new_chunks();
+        let memory = self.memory.eval_args(&mut x, &mut y, false);
+        ExBudget::new(cpu, memory)
     }
 }
 
@@ -698,47 +1088,39 @@ impl ModelThreeArguments {
 
     fn eval_args<X: ExMemoryUsage, Y: ExMemoryUsage, Z: ExMemoryUsage>(
         &self,
-        x: &mut LazyArg<X>,
-        y: &mut LazyArg<Y>,
-        z: &mut LazyArg<Z>,
+        x: &mut LazyArg<'_, X>,
+        y: &mut LazyArg<'_, Y>,
+        z: &mut LazyArg<'_, Z>,
     ) -> i64 {
         match *self {
             Self::ConstantCost(c) => c,
-            Self::LinearInX(f) => f.eval(x.get()),
-            Self::LinearInY(f) => f.eval(y.get()),
-            Self::LinearInZ(f) => f.eval(z.get()),
-            Self::QuadraticInZ(f) => f.eval(z.get()),
+            Self::LinearInX(f) => eval_linear_stream(f, x),
+            Self::LinearInY(f) => eval_linear_stream(f, y),
+            Self::LinearInZ(f) => eval_linear_stream(f, z),
+            Self::QuadraticInZ(f) => eval_quadratic_stream(f, z),
             Self::LiteralInYOrLinearInZ(f) => {
                 let yv = y.get();
-                if yv == 0 { f.eval(z.get()) } else { yv }
+                if yv == 0 {
+                    eval_linear_stream(f, z)
+                } else {
+                    yv
+                }
             }
             Self::LinearInMaxYZ(f) => f.eval(y.get().max(z.get())),
-            Self::LinearInYAndZ(f) => f.eval(y.get(), z.get()),
+            Self::LinearInYAndZ(f) => eval_linear2_stream(f, y, z),
             Self::QuadraticInYAndZ(f) => f.eval(y.get(), z.get()),
             Self::ExpModCost(f) => {
                 let ee = y.get();
                 let mm = z.get();
-                let apply_penalty = match compare_streams(x.stream(), SizeStream::single(mm)) {
-                    StreamCmp::Less { a, .. } => {
-                        x.set_exact(Some(a));
-                        false
-                    }
-                    StreamCmp::Equal(v) => {
-                        x.set_exact(Some(v));
-                        false
-                    }
-                    StreamCmp::Greater { a, .. } => {
-                        x.set_exact(a);
-                        true
-                    }
-                };
+                let apply_penalty =
+                    compare_lazy_arg_to_scalar(x, mm) == std::cmp::Ordering::Greater;
                 f.eval_with_penalty(ee, mm, apply_penalty)
             }
         }
     }
 
     /// Evaluates this three-argument costing model lazily, measuring only the arguments used by
-    /// the shape.
+    /// the shape and preserving reference chunkwise stream arithmetic.
     #[inline]
     pub fn eval_lazy(
         &self,
@@ -746,9 +1128,9 @@ impl ModelThreeArguments {
         y: impl ExMemoryUsage,
         z: impl ExMemoryUsage,
     ) -> i64 {
-        let mut x = LazyArg::new(x);
-        let mut y = LazyArg::new(y);
-        let mut z = LazyArg::new(z);
+        let mut x = LazyArg::new(&x, false);
+        let mut y = LazyArg::new(&y, false);
+        let mut z = LazyArg::new(&z, false);
         self.eval_args(&mut x, &mut y, &mut z)
     }
 }
@@ -763,7 +1145,8 @@ impl CostingFun<ModelThreeArguments> {
         ExBudget::new(self.cpu.eval(x, y, z), self.memory.eval(x, y, z))
     }
 
-    /// Evaluates CPU and memory costs lazily, measuring only the arguments used by either shape.
+    /// Evaluates CPU and memory costs lazily, measuring only the arguments used by either shape
+    /// and preserving reference chunkwise stream arithmetic.
     #[inline]
     pub fn eval_lazy(
         &self,
@@ -771,13 +1154,16 @@ impl CostingFun<ModelThreeArguments> {
         y: impl ExMemoryUsage,
         z: impl ExMemoryUsage,
     ) -> ExBudget {
-        let mut x = LazyArg::new(x);
-        let mut y = LazyArg::new(y);
-        let mut z = LazyArg::new(z);
-        ExBudget::new(
-            self.cpu.eval_args(&mut x, &mut y, &mut z),
-            self.memory.eval_args(&mut x, &mut y, &mut z),
-        )
+        let cache = !matches!(self.memory, ModelThreeArguments::ConstantCost(_));
+        let mut x = LazyArg::new(&x, cache);
+        let mut y = LazyArg::new(&y, cache);
+        let mut z = LazyArg::new(&z, cache);
+        let cpu = self.cpu.eval_args(&mut x, &mut y, &mut z);
+        x.stop_caching_new_chunks();
+        y.stop_caching_new_chunks();
+        z.stop_caching_new_chunks();
+        let memory = self.memory.eval_args(&mut x, &mut y, &mut z);
+        ExBudget::new(cpu, memory)
     }
 }
 
@@ -809,14 +1195,15 @@ impl ModelFourArguments {
         }
     }
 
-    fn eval_args<U: ExMemoryUsage>(&self, u: &mut LazyArg<U>) -> i64 {
+    fn eval_args<U: ExMemoryUsage>(&self, u: &mut LazyArg<'_, U>) -> i64 {
         match *self {
             Self::ConstantCost(c) => c,
-            Self::LinearInU(f) => f.eval(u.get()),
+            Self::LinearInU(f) => eval_linear_stream(f, u),
         }
     }
 
-    /// Evaluates this four-argument costing model lazily, measuring only `u` when linear.
+    /// Evaluates this four-argument costing model lazily, measuring only `u` when linear and
+    /// preserving reference chunkwise stream arithmetic.
     #[inline]
     pub fn eval_lazy(
         &self,
@@ -825,7 +1212,7 @@ impl ModelFourArguments {
         _z: impl ExMemoryUsage,
         u: impl ExMemoryUsage,
     ) -> i64 {
-        let mut u = LazyArg::new(u);
+        let mut u = LazyArg::new(&u, false);
         self.eval_args(&mut u)
     }
 }
@@ -840,7 +1227,8 @@ impl CostingFun<ModelFourArguments> {
         ExBudget::new(self.cpu.eval(x, y, z, u), self.memory.eval(x, y, z, u))
     }
 
-    /// Evaluates CPU and memory costs lazily, measuring only `u` if either shape depends on it.
+    /// Evaluates CPU and memory costs lazily, measuring only `u` if either shape depends on it
+    /// and preserving reference chunkwise stream arithmetic.
     #[inline]
     pub fn eval_lazy(
         &self,
@@ -849,8 +1237,12 @@ impl CostingFun<ModelFourArguments> {
         _z: impl ExMemoryUsage,
         u: impl ExMemoryUsage,
     ) -> ExBudget {
-        let mut u = LazyArg::new(u);
-        ExBudget::new(self.cpu.eval_args(&mut u), self.memory.eval_args(&mut u))
+        let cache = !matches!(self.memory, ModelFourArguments::ConstantCost(_));
+        let mut u = LazyArg::new(&u, cache);
+        let cpu = self.cpu.eval_args(&mut u);
+        u.stop_caching_new_chunks();
+        let memory = self.memory.eval_args(&mut u);
+        ExBudget::new(cpu, memory)
     }
 }
 
@@ -1873,5 +2265,533 @@ mod tests {
                 }
             }
         }
+    }
+
+    // Independent reference stream helpers mirroring CostStream.hs and CostingFun/Core.hs.
+    fn ref_sum(xs: &[i64]) -> i64 {
+        xs.iter().copied().fold(0i64, i64::saturating_add)
+    }
+
+    fn ref_add_stream(xs: &[i64], ys: &[i64]) -> Vec<i64> {
+        if xs.len() == 1 && ys.len() == 1 {
+            return vec![xs[0].saturating_add(ys[0])];
+        }
+        let mut out = Vec::with_capacity(xs.len() + ys.len());
+        let (mut i, mut j) = (0usize, 0usize);
+        let mut take_left = true;
+        loop {
+            if take_left {
+                out.push(xs[i]);
+                if i + 1 == xs.len() {
+                    out.extend_from_slice(&ys[j..]);
+                    return out;
+                }
+                i += 1;
+                take_left = false;
+            } else {
+                out.push(ys[j]);
+                if j + 1 == ys.len() {
+                    out.extend_from_slice(&xs[i..]);
+                    return out;
+                }
+                j += 1;
+                take_left = true;
+            }
+        }
+    }
+
+    fn ref_min_stream(xs: &[i64], ys: &[i64]) -> Vec<i64> {
+        if xs.len() == 1 && ys.len() == 1 {
+            return vec![xs[0].min(ys[0])];
+        }
+        let mut out = Vec::new();
+        let (mut i, mut j) = (0usize, 0usize);
+        let (mut rem_l, mut rem_r) = (None, None);
+        loop {
+            let l = match rem_l.take() {
+                Some(v) => v,
+                None if i < xs.len() => {
+                    let v = xs[i];
+                    i += 1;
+                    v
+                }
+                None => break,
+            };
+            let r = match rem_r.take() {
+                Some(v) => v,
+                None if j < ys.len() => {
+                    let v = ys[j];
+                    j += 1;
+                    v
+                }
+                None => break,
+            };
+            match l.cmp(&r) {
+                std::cmp::Ordering::Less => {
+                    out.push(l);
+                    rem_r = Some(r.saturating_sub(l));
+                }
+                std::cmp::Ordering::Equal => out.push(l),
+                std::cmp::Ordering::Greater => {
+                    out.push(r);
+                    rem_l = Some(l.saturating_sub(r));
+                }
+            }
+        }
+        out
+    }
+
+    fn ref_scale_linear(intercept: i64, slope: i64, xs: &[i64]) -> i64 {
+        let mapped: Vec<i64> = xs.iter().map(|&c| slope.saturating_mul(c)).collect();
+        ref_sum(&ref_add_stream(&[intercept], &mapped))
+    }
+
+    fn ref_scale_linear2(intercept: i64, slope1: i64, xs: &[i64], slope2: i64, ys: &[i64]) -> i64 {
+        let mx: Vec<i64> = xs.iter().map(|&c| slope1.saturating_mul(c)).collect();
+        let my: Vec<i64> = ys.iter().map(|&c| slope2.saturating_mul(c)).collect();
+        let added = ref_add_stream(&mx, &my);
+        ref_sum(&ref_add_stream(&[intercept], &added))
+    }
+
+    fn ref_scale_quadratic(c0: i64, c1: i64, c2: i64, xs: &[i64]) -> i64 {
+        let mut deltas = Vec::with_capacity(xs.len());
+        let mut r = 0i64;
+        for &x in xs {
+            let delta = 2i64
+                .saturating_mul(c2)
+                .saturating_mul(x)
+                .saturating_mul(r)
+                .saturating_add(c2.saturating_mul(x).saturating_mul(x))
+                .saturating_add(c1.saturating_mul(x));
+            deltas.push(delta);
+            r = r.saturating_add(x);
+        }
+        ref_sum(&ref_add_stream(&[c0], &deltas))
+    }
+
+    #[test]
+    fn lazy_stream_scaling_matches_reference_saturation_across_all_streamed_shapes() {
+        use std::collections::BTreeMap;
+        use std::sync::Arc;
+
+        use pallas_codec::utils::MaybeIndefArray;
+        use pallas_primitives::{BigInt, Int, PlutusData};
+
+        use super::super::size::{DataNodeCount, ValueTotalSize};
+        use crate::uplc::{Constant, Type, Value};
+
+        let s101 = "a".repeat(101); // reference Text chunks: [100, 1]
+        let s100 = "a".repeat(100); // reference Text chunks: [100] (single chunk)
+        let s5 = "hello"; // reference Text chunks: [5] (single chunk)
+        let i0 = PlutusData::BigInt(BigInt::Int(Int::from(0))); // [5]
+        let data2 = PlutusData::Array(MaybeIndefArray::Def(vec![i0.clone()])); // [4, 5], nodes [1, 1]
+        let list101 = Constant::List(Arc::new(Type::Unit), vec![Constant::Unit; 101]); // [100, 1]
+        let mut outer = BTreeMap::new();
+        outer.insert(
+            b"p1".to_vec(),
+            BTreeMap::from([(b"a".to_vec(), 1), (b"b".to_vec(), 2)]),
+        );
+        outer.insert(b"p2".to_vec(), BTreeMap::from([(b"c".to_vec(), 3)]));
+        let multi_policy_val = Value(outer); // reference ValueTotalSize: single chunk [3]
+
+        let lin_sat = OneVariableLinear {
+            intercept: -1,
+            slope: i64::MAX,
+        };
+        let quad_sat = OneVariableQuadratic {
+            c0: 0,
+            c1: -1,
+            c2: i64::MAX,
+        };
+
+        // ModelOneArgument: linear and quadratic chunkwise saturation vs single-chunk scalar.
+        assert_eq!(ref_scale_linear(-1, i64::MAX, &[100, 1]), i64::MAX);
+        assert_eq!(ref_scale_linear(-1, i64::MAX, &[100]), i64::MAX - 1);
+        assert_eq!(ref_scale_quadratic(0, -1, i64::MAX, &[100, 1]), i64::MAX);
+        assert_eq!(ref_scale_quadratic(0, -1, i64::MAX, &[100]), i64::MAX - 100);
+
+        let m1_lin = ModelOneArgument::LinearInX(lin_sat);
+        let m1_quad = ModelOneArgument::QuadraticInX(quad_sat);
+        // Eager scalar eval stays unchanged.
+        assert_eq!(m1_lin.eval(101), i64::MAX - 1);
+        assert_eq!(m1_quad.eval(101), i64::MAX - 101);
+        // Multi-chunk lazy inputs scale chunkwise.
+        assert_eq!(m1_lin.eval_lazy(s101.as_str()), i64::MAX);
+        assert_eq!(m1_quad.eval_lazy(s101.as_str()), i64::MAX);
+        assert_eq!(
+            m1_lin.eval_lazy(&data2),
+            ref_scale_linear(-1, i64::MAX, &[4, 5])
+        );
+        assert_eq!(
+            m1_quad.eval_lazy(&data2),
+            ref_scale_quadratic(0, -1, i64::MAX, &[4, 5])
+        );
+        assert_eq!(
+            m1_lin.eval_lazy(DataNodeCount(&data2)),
+            ref_scale_linear(-1, i64::MAX, &[1, 1])
+        );
+        assert_eq!(
+            m1_quad.eval_lazy(DataNodeCount(&data2)),
+            ref_scale_quadratic(0, -1, i64::MAX, &[1, 1])
+        );
+        assert_eq!(m1_lin.eval_lazy(&list101), i64::MAX);
+        assert_eq!(m1_quad.eval_lazy(&list101), i64::MAX);
+        // Single-chunk lazy inputs keep single-chunk semantics (including multi-policy Value).
+        assert_eq!(m1_lin.eval_lazy(s100.as_str()), i64::MAX - 1);
+        assert_eq!(m1_quad.eval_lazy(s100.as_str()), i64::MAX - 100);
+        assert_eq!(m1_lin.eval_lazy(&multi_policy_val), i64::MAX - 1);
+        assert_eq!(m1_quad.eval_lazy(&multi_policy_val), i64::MAX - 3);
+        assert_eq!(
+            m1_lin.eval_lazy(ValueTotalSize(&multi_policy_val)),
+            i64::MAX - 1
+        );
+
+        // ModelTwoArguments: all streamed shapes.
+        assert_eq!(
+            ModelTwoArguments::LinearInX(lin_sat).eval_lazy(s101.as_str(), s5),
+            i64::MAX
+        );
+        assert_eq!(
+            ModelTwoArguments::LinearInY(lin_sat).eval_lazy(s5, s101.as_str()),
+            i64::MAX
+        );
+        assert_eq!(
+            ModelTwoArguments::LinearInY2(SubtractedSizes {
+                intercept: -1,
+                slope: i64::MAX,
+                minimum: 99,
+            })
+            .eval_lazy(s5, s101.as_str()),
+            i64::MAX
+        );
+        assert_eq!(
+            ModelTwoArguments::QuadraticInY(quad_sat).eval_lazy(s5, s101.as_str()),
+            i64::MAX
+        );
+
+        // AddedSizes: single+single collapses via CostLast, whereas multi+single interleaves.
+        let added = ModelTwoArguments::AddedSizes(lin_sat);
+        assert_eq!(
+            added.eval_lazy(s5, s5),
+            ref_scale_linear(-1, i64::MAX, &ref_add_stream(&[5], &[5]))
+        );
+        assert_eq!(added.eval_lazy(s5, s5), i64::MAX - 1);
+        assert_eq!(
+            added.eval_lazy(s101.as_str(), s5),
+            ref_scale_linear(-1, i64::MAX, &ref_add_stream(&[100, 1], &[5]))
+        );
+        assert_eq!(added.eval_lazy(s101.as_str(), s5), i64::MAX);
+        assert_eq!(
+            added.eval_lazy(s5, s101.as_str()),
+            ref_scale_linear(-1, i64::MAX, &ref_add_stream(&[5], &[100, 1]))
+        );
+        assert_eq!(added.eval_lazy(s5, s101.as_str()), i64::MAX);
+        assert_eq!(
+            added.eval_lazy(s101.as_str(), s101.as_str()),
+            ref_scale_linear(-1, i64::MAX, &ref_add_stream(&[100, 1], &[100, 1]))
+        );
+
+        // LinearInXAndY: single+single vs multi-chunk interleaving order with mixed-sign slopes.
+        let lin2_sat = TwoVariableLinear {
+            intercept: -10,
+            slope1: i64::MAX,
+            slope2: i64::MAX,
+        };
+        let m2_lin2 = ModelTwoArguments::LinearInXAndY(lin2_sat);
+        assert_eq!(
+            m2_lin2.eval_lazy(s5, s5),
+            ref_scale_linear2(-10, i64::MAX, &[5], i64::MAX, &[5])
+        );
+        assert_eq!(m2_lin2.eval_lazy(s5, s5), i64::MAX - 10);
+        assert_eq!(
+            m2_lin2.eval_lazy(s101.as_str(), s5),
+            ref_scale_linear2(-10, i64::MAX, &[100, 1], i64::MAX, &[5])
+        );
+        assert_eq!(m2_lin2.eval_lazy(s101.as_str(), s5), i64::MAX);
+        assert_eq!(
+            m2_lin2.eval_lazy(s5, s101.as_str()),
+            ref_scale_linear2(-10, i64::MAX, &[5], i64::MAX, &[100, 1])
+        );
+        assert_eq!(m2_lin2.eval_lazy(s5, s101.as_str()), i64::MAX);
+
+        // Interleaving order check: positive slope1 vs negative slope2 distinguishes chunk order.
+        let lin2_order = TwoVariableLinear {
+            intercept: i64::MAX - 5,
+            slope1: 1,
+            slope2: -1,
+        };
+        assert_eq!(
+            ModelTwoArguments::LinearInXAndY(lin2_order).eval_lazy(s101.as_str(), s101.as_str()),
+            ref_scale_linear2(i64::MAX - 5, 1, &[100, 1], -1, &[100, 1])
+        );
+        assert_eq!(
+            ModelTwoArguments::LinearInXAndY(lin2_order).eval_lazy(s101.as_str(), s5),
+            ref_scale_linear2(i64::MAX - 5, 1, &[100, 1], -1, &[5])
+        );
+        assert_eq!(
+            ModelTwoArguments::LinearInXAndY(lin2_order).eval_lazy(s5, s101.as_str()),
+            ref_scale_linear2(i64::MAX - 5, 1, &[5], -1, &[100, 1])
+        );
+
+        // MinSize: minCostStream scales emitted chunks, not collapsed scalar.
+        let m2_min = ModelTwoArguments::MinSize(lin_sat);
+        assert_eq!(m2_min.eval(101, 101), i64::MAX - 1);
+        assert_eq!(
+            m2_min.eval_lazy(s101.as_str(), s101.as_str()),
+            ref_scale_linear(-1, i64::MAX, &ref_min_stream(&[100, 1], &[100, 1]))
+        );
+        assert_eq!(m2_min.eval_lazy(s101.as_str(), s101.as_str()), i64::MAX);
+        assert_eq!(
+            m2_min.eval_lazy(&data2, &i0),
+            ref_scale_linear(-1, i64::MAX, &ref_min_stream(&[4, 5], &[5]))
+        );
+        assert_eq!(m2_min.eval_lazy(&data2, &i0), i64::MAX);
+        assert_eq!(
+            m2_min.eval_lazy(&i0, &data2),
+            ref_scale_linear(-1, i64::MAX, &ref_min_stream(&[5], &[4, 5]))
+        );
+        assert_eq!(m2_min.eval_lazy(&i0, &data2), i64::MAX);
+        // Single-chunk + single-chunk still gives scalar CostLast result.
+        assert_eq!(m2_min.eval_lazy(s100.as_str(), s100.as_str()), i64::MAX - 1);
+
+        // Diagonal/collapsed shapes pass CostLast scalar into nested models per Core.hs.
+        assert_eq!(
+            ModelTwoArguments::LinearOnDiagonal(ConstantOrLinear {
+                constant: 0,
+                intercept: -1,
+                slope: i64::MAX,
+            })
+            .eval_lazy(s101.as_str(), s101.as_str()),
+            i64::MAX - 1
+        );
+        assert_eq!(
+            ModelTwoArguments::ConstOffDiagonal(ConstantOrOneArgument {
+                constant: 0,
+                model: ModelOneArgument::QuadraticInX(quad_sat),
+            })
+            .eval_lazy(s101.as_str(), s101.as_str()),
+            i64::MAX - 101
+        );
+        assert_eq!(
+            ModelTwoArguments::ConstAboveDiagonal(ConstantOrTwoArguments {
+                constant: 0,
+                model: Box::new(ModelTwoArguments::LinearInX(lin_sat)),
+            })
+            .eval_lazy(s101.as_str(), s5),
+            i64::MAX - 1
+        );
+        assert_eq!(
+            ModelTwoArguments::ConstBelowDiagonal(ConstantOrTwoArguments {
+                constant: 0,
+                model: Box::new(ModelTwoArguments::LinearInY(lin_sat)),
+            })
+            .eval_lazy(s5, s101.as_str()),
+            i64::MAX - 1
+        );
+        assert_eq!(
+            ModelTwoArguments::ConstBelowDiagonal(ConstantOrTwoArguments {
+                constant: 0,
+                model: Box::new(ModelTwoArguments::QuadraticInY(quad_sat)),
+            })
+            .eval_lazy(s5, s101.as_str()),
+            i64::MAX - 101
+        );
+        assert_eq!(
+            ModelTwoArguments::ConstAboveDiagonal(ConstantOrTwoArguments {
+                constant: 0,
+                model: Box::new(ModelTwoArguments::MinSize(lin_sat)),
+            })
+            .eval_lazy(&data2, &i0),
+            i64::MAX - 1
+        );
+
+        // ModelThreeArguments: all streamed shapes.
+        assert_eq!(
+            ModelThreeArguments::LinearInX(lin_sat).eval_lazy(s101.as_str(), s5, s5),
+            i64::MAX
+        );
+        assert_eq!(
+            ModelThreeArguments::LinearInY(lin_sat).eval_lazy(s5, s101.as_str(), s5),
+            i64::MAX
+        );
+        assert_eq!(
+            ModelThreeArguments::LinearInZ(lin_sat).eval_lazy(s5, s5, s101.as_str()),
+            i64::MAX
+        );
+        assert_eq!(
+            ModelThreeArguments::QuadraticInZ(quad_sat).eval_lazy(s5, s5, s101.as_str()),
+            i64::MAX
+        );
+        assert_eq!(
+            ModelThreeArguments::LiteralInYOrLinearInZ(lin_sat).eval_lazy(s5, "", s101.as_str()),
+            i64::MAX
+        );
+        assert_eq!(
+            ModelThreeArguments::LiteralInYOrLinearInZ(lin_sat).eval_lazy(s5, s5, s101.as_str()),
+            5
+        );
+        assert_eq!(
+            ModelThreeArguments::LinearInYAndZ(lin2_sat).eval_lazy(s5, s101.as_str(), s5),
+            i64::MAX
+        );
+        assert_eq!(
+            ModelThreeArguments::LinearInYAndZ(lin2_order).eval_lazy(
+                s5,
+                s101.as_str(),
+                s101.as_str()
+            ),
+            ref_scale_linear2(i64::MAX - 5, 1, &[100, 1], -1, &[100, 1])
+        );
+
+        // ModelFourArguments: LinearInU.
+        assert_eq!(
+            ModelFourArguments::LinearInU(lin_sat).eval_lazy(s5, s5, s5, s101.as_str()),
+            i64::MAX
+        );
+    }
+
+    #[test]
+    fn mixed_cpu_memory_costing_funs_preserve_chunks_without_retraversal() {
+        use pallas_codec::utils::MaybeIndefArray;
+        use pallas_primitives::{BigInt, Int, PlutusData};
+
+        use super::super::size::{data_nodes_visited, reset_visit_counters, str_chunks_visited};
+
+        let s101 = "a".repeat(101); // 2 chunks: [100, 1]
+        let s5 = "hello"; // 1 chunk: [5]
+        let lin_sat = OneVariableLinear {
+            intercept: -1,
+            slope: i64::MAX,
+        };
+        let quad_sat = OneVariableQuadratic {
+            c0: 0,
+            c1: -1,
+            c2: i64::MAX,
+        };
+
+        // 1-arg: CPU linear + memory quadratic (and reverse) preserve chunks and scan once.
+        let cf1 = CostingFun::new(
+            ModelOneArgument::LinearInX(lin_sat),
+            ModelOneArgument::QuadraticInX(quad_sat),
+        );
+        reset_visit_counters();
+        assert_eq!(cf1.eval_lazy(s101.as_str()), ExBudget::MAX);
+        assert_eq!(str_chunks_visited(), 2);
+
+        // 2-arg: CPU collapses via MaxSize/SubtractedSizes/LinearOnDiagonal, then memory streams!
+        let cf2_max_lin = CostingFun::new(
+            ModelTwoArguments::MaxSize(OneVariableLinear {
+                intercept: 0,
+                slope: 1,
+            }),
+            ModelTwoArguments::LinearInX(lin_sat),
+        );
+        reset_visit_counters();
+        assert_eq!(
+            cf2_max_lin.eval_lazy(s101.as_str(), s5),
+            ExBudget::new(101, i64::MAX)
+        );
+        assert_eq!(str_chunks_visited(), 3);
+
+        let cf2_quad_xy_quad_y = CostingFun::new(
+            ModelTwoArguments::QuadraticInXAndY(TwoVariableQuadratic {
+                minimum: 0,
+                c00: 0,
+                c10: 1,
+                c01: 1,
+                c20: 0,
+                c11: 0,
+                c02: 0,
+            }),
+            ModelTwoArguments::QuadraticInY(quad_sat),
+        );
+        reset_visit_counters();
+        assert_eq!(
+            cf2_quad_xy_quad_y.eval_lazy(s5, s101.as_str()),
+            ExBudget::new(106, i64::MAX)
+        );
+        assert_eq!(str_chunks_visited(), 3);
+
+        let cf2_diag_added = CostingFun::new(
+            ModelTwoArguments::LinearOnDiagonal(ConstantOrLinear {
+                constant: 7,
+                intercept: -1,
+                slope: i64::MAX,
+            }),
+            ModelTwoArguments::AddedSizes(lin_sat),
+        );
+        reset_visit_counters();
+        assert_eq!(
+            cf2_diag_added.eval_lazy(s101.as_str(), s101.as_str()),
+            ExBudget::new(i64::MAX - 1, i64::MAX)
+        );
+        assert_eq!(str_chunks_visited(), 4);
+
+        // Partial consumption in CPU (ConstAboveDiagonal / MinSize) followed by full chunked memory.
+        let small = PlutusData::BigInt(BigInt::Int(Int::from(0))); // [5], 1 node
+        let data3 = PlutusData::Array(MaybeIndefArray::Def(vec![small.clone(); 3])); // [4, 5, 5, 5], 4 nodes
+        let cf2_partial_then_stream = CostingFun::new(
+            ModelTwoArguments::ConstAboveDiagonal(ConstantOrTwoArguments {
+                constant: 10,
+                model: Box::new(ModelTwoArguments::ConstantCost(20)),
+            }),
+            ModelTwoArguments::LinearInX(lin_sat),
+        );
+        reset_visit_counters();
+        assert_eq!(
+            cf2_partial_then_stream.eval_lazy(&data3, &small),
+            ExBudget::new(20, i64::MAX)
+        );
+        assert_eq!(data_nodes_visited(), 5); // 4 in data3 + 1 in small, no re-traversal
+
+        // Both CPU and memory MinSize on (big, small) remain bounded and visit big only once.
+        let big = PlutusData::Array(MaybeIndefArray::Def(vec![small.clone(); 50_000]));
+        let cf2_both_min = CostingFun::new(
+            ModelTwoArguments::MinSize(lin_sat),
+            ModelTwoArguments::MinSize(OneVariableLinear {
+                intercept: 10,
+                slope: 2,
+            }),
+        );
+        reset_visit_counters();
+        assert_eq!(
+            cf2_both_min.eval_lazy(&big, &small),
+            ExBudget::new(i64::MAX, 20)
+        );
+        assert!(data_nodes_visited() <= 4);
+
+        // 3-arg: CPU collapses via LinearInMaxYZ / ExpModCost, memory still streams chunks.
+        let cf3 = CostingFun::new(
+            ModelThreeArguments::LinearInMaxYZ(OneVariableLinear {
+                intercept: 0,
+                slope: 1,
+            }),
+            ModelThreeArguments::LinearInYAndZ(TwoVariableLinear {
+                intercept: -10,
+                slope1: i64::MAX,
+                slope2: i64::MAX,
+            }),
+        );
+        reset_visit_counters();
+        assert_eq!(
+            cf3.eval_lazy(s5, s101.as_str(), s5),
+            ExBudget::new(101, i64::MAX)
+        );
+        assert_eq!(str_chunks_visited(), 3);
+
+        // 4-arg: both CPU and memory linear in u preserve chunks and scan once.
+        let cf4 = CostingFun::new(
+            ModelFourArguments::LinearInU(lin_sat),
+            ModelFourArguments::LinearInU(OneVariableLinear {
+                intercept: 1,
+                slope: 2,
+            }),
+        );
+        reset_visit_counters();
+        assert_eq!(
+            cf4.eval_lazy(s5, s5, s5, s101.as_str()),
+            ExBudget::new(i64::MAX, 203)
+        );
+        assert_eq!(str_chunks_visited(), 2);
     }
 }

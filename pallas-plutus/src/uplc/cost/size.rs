@@ -4,8 +4,6 @@
 //! Recursive traversals over `PlutusData` are iterative so deeply nested inputs
 //! never overflow the native call stack.
 
-use std::collections::BTreeMap;
-use std::collections::btree_map::Values;
 use std::fmt;
 use std::iter::FusedIterator;
 use std::slice;
@@ -318,8 +316,8 @@ enum SizeStreamInner<'a> {
     Single(Option<i64>),
     Data(DataCursor<'a>),
     DataNodes(DataCursor<'a>),
-    Str(&'a str),
-    ValueTotal(Values<'a, Vec<u8>, BTreeMap<Vec<u8>, i128>>),
+    Str { rest: &'a str, emitted_any: bool },
+    List { remaining: usize, done: bool },
 }
 
 impl fmt::Debug for SizeStream<'_> {
@@ -328,8 +326,8 @@ impl fmt::Debug for SizeStream<'_> {
             SizeStreamInner::Single(v) => f.debug_tuple("SizeStream::Single").field(v).finish(),
             SizeStreamInner::Data(_) => f.write_str("SizeStream::Data(..)"),
             SizeStreamInner::DataNodes(_) => f.write_str("SizeStream::DataNodes(..)"),
-            SizeStreamInner::Str(_) => f.write_str("SizeStream::Str(..)"),
-            SizeStreamInner::ValueTotal(_) => f.write_str("SizeStream::ValueTotal(..)"),
+            SizeStreamInner::Str { .. } => f.write_str("SizeStream::Str(..)"),
+            SizeStreamInner::List { .. } => f.write_str("SizeStream::List(..)"),
         }
     }
 }
@@ -359,19 +357,47 @@ impl<'a> SizeStream<'a> {
         }
     }
 
-    /// Creates an incremental stream for [`string_size`], yielding chunks of up to 100 scalars.
+    /// Creates an incremental stream for [`string_size`], yielding chunks of up to 100 scalars
+    /// (and a single `0` chunk for the empty string), matching `ExMemoryUsage Text`.
     #[inline]
     pub fn str(s: &'a str) -> Self {
         Self {
-            inner: SizeStreamInner::Str(s),
+            inner: SizeStreamInner::Str {
+                rest: s,
+                emitted_any: false,
+            },
         }
     }
 
-    /// Creates an incremental stream for [`value_total_size`], yielding one chunk per policy.
+    /// Creates an incremental stream for [`list_size`], yielding chunks of 100 elements plus a
+    /// final remainder chunk, matching `ExMemoryUsage [a]`.
+    #[inline]
+    pub fn list<T>(items: &[T]) -> Self {
+        if items.len() < 100 {
+            Self::single(usize_to_sat_i64(items.len()))
+        } else {
+            Self {
+                inner: SizeStreamInner::List {
+                    remaining: items.len(),
+                    done: false,
+                },
+            }
+        }
+    }
+
+    /// Creates a single-element stream for [`value_total_size`], matching
+    /// `ExMemoryUsage ValueTotalSize`.
     #[inline]
     pub fn value_total(value: &'a Value) -> Self {
-        Self {
-            inner: SizeStreamInner::ValueTotal(value.as_map().values()),
+        Self::single(value_total_size(value))
+    }
+
+    #[inline]
+    pub(crate) fn into_single(self) -> Result<i64, Self> {
+        match self.inner {
+            SizeStreamInner::Single(Some(size)) => Ok(size),
+            SizeStreamInner::Single(None) => Ok(0),
+            _ => Err(self),
         }
     }
 }
@@ -388,22 +414,36 @@ impl Iterator for SizeStream<'_> {
                 _ => 4,
             }),
             SizeStreamInner::DataNodes(cursor) => cursor.next_node().map(|_| 1),
-            SizeStreamInner::Str(s) => {
-                if s.is_empty() {
-                    return None;
+            SizeStreamInner::Str { rest, emitted_any } => {
+                if rest.is_empty() {
+                    if *emitted_any {
+                        return None;
+                    }
+                    *emitted_any = true;
+                    return Some(0);
                 }
+                *emitted_any = true;
                 #[cfg(test)]
                 STR_CHUNKS_VISITED.with(|c| c.set(c.get() + 1));
                 let mut count = 0i64;
-                let mut chars = s.chars();
+                let mut chars = rest.chars();
                 while count < 100 && chars.next().is_some() {
                     count += 1;
                 }
-                *s = chars.as_str();
+                *rest = chars.as_str();
                 Some(count)
             }
-            SizeStreamInner::ValueTotal(iter) => {
-                iter.next().map(|inner| usize_to_sat_i64(inner.len()))
+            SizeStreamInner::List { remaining, done } => {
+                if *done {
+                    return None;
+                }
+                if *remaining >= 100 {
+                    *remaining -= 100;
+                    Some(100)
+                } else {
+                    *done = true;
+                    Some(usize_to_sat_i64(*remaining))
+                }
             }
         }
     }
@@ -411,12 +451,14 @@ impl Iterator for SizeStream<'_> {
 
 impl FusedIterator for SizeStream<'_> {}
 
+#[cfg(test)]
 struct RunningStream<'a> {
     stream: SizeStream<'a>,
     total: i64,
     done: bool,
 }
 
+#[cfg(test)]
 impl<'a> RunningStream<'a> {
     #[inline]
     fn new(mut stream: SizeStream<'a>) -> Self {
@@ -471,6 +513,7 @@ impl<'a> RunningStream<'a> {
 
 /// Computes `min(sum(a), sum(b))`, stopping as soon as the smaller stream is exhausted and the
 /// larger stream has reached at least that total. Returns `(min, exact_a, exact_b)`.
+#[cfg(test)]
 pub(crate) fn min_streams(a: SizeStream<'_>, b: SizeStream<'_>) -> (i64, Option<i64>, Option<i64>) {
     let mut sa = RunningStream::new(a);
     let mut sb = RunningStream::new(b);
@@ -500,6 +543,7 @@ pub(crate) fn min_streams(a: SizeStream<'_>, b: SizeStream<'_>) -> (i64, Option<
     }
 }
 
+#[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum StreamCmp {
     Less { a: i64, b: Option<i64> },
@@ -509,6 +553,7 @@ pub(crate) enum StreamCmp {
 
 /// Compares `sum(a)` against `sum(b)`, stopping once the smaller stream finishes and the larger
 /// strictly exceeds it.
+#[cfg(test)]
 pub(crate) fn compare_streams(a: SizeStream<'_>, b: SizeStream<'_>) -> StreamCmp {
     let mut sa = RunningStream::new(a);
     let mut sb = RunningStream::new(b);
@@ -799,6 +844,7 @@ impl ExMemoryUsage for Constant {
         match self {
             Constant::Data(d) => SizeStream::data(d),
             Constant::String(s) => SizeStream::str(s),
+            Constant::List(_, items) => SizeStream::list(items),
             Constant::Value(v) => SizeStream::value_total(v),
             other => SizeStream::single(constant_size(other)),
         }
@@ -1569,5 +1615,87 @@ mod tests {
             );
             assert!(str_chunks_visited() <= 2);
         }
+    }
+
+    #[test]
+    fn size_stream_chunk_boundaries_match_reference() {
+        // ExMemoryUsage Text: empty -> [0], 1..=100 -> [len], >100 -> chunks of 100.
+        assert_eq!(SizeStream::str("").collect::<Vec<_>>(), vec![0]);
+        assert_eq!(SizeStream::str("abc").collect::<Vec<_>>(), vec![3]);
+        assert_eq!(
+            SizeStream::str(&"a".repeat(100)).collect::<Vec<_>>(),
+            vec![100]
+        );
+        assert_eq!(
+            SizeStream::str(&"a".repeat(101)).collect::<Vec<_>>(),
+            vec![100, 1]
+        );
+        assert_eq!(
+            SizeStream::str(&"a".repeat(200)).collect::<Vec<_>>(),
+            vec![100, 100]
+        );
+        assert_eq!(
+            SizeStream::str(&"a".repeat(201)).collect::<Vec<_>>(),
+            vec![100, 100, 1]
+        );
+
+        // ExMemoryUsage [a]: dropN @100 yields [len] for <100, [100, ..., rem] (trailing 0 on multiples of 100).
+        let mk_list = |n: usize| Constant::List(Arc::new(Type::Unit), vec![Constant::Unit; n]);
+        assert_eq!(
+            mk_list(0).memory_usage_stream().collect::<Vec<_>>(),
+            vec![0]
+        );
+        assert_eq!(
+            mk_list(99).memory_usage_stream().collect::<Vec<_>>(),
+            vec![99]
+        );
+        assert_eq!(
+            mk_list(100).memory_usage_stream().collect::<Vec<_>>(),
+            vec![100, 0]
+        );
+        assert_eq!(
+            mk_list(101).memory_usage_stream().collect::<Vec<_>>(),
+            vec![100, 1]
+        );
+        assert_eq!(
+            mk_list(200).memory_usage_stream().collect::<Vec<_>>(),
+            vec![100, 100, 0]
+        );
+
+        // ExMemoryUsage Value / ValueTotalSize: singletonRose (one chunk regardless of policy count).
+        let empty = Value::empty();
+        let multi = make_value(&[(b"p1", &[(b"a", 1), (b"b", 2)]), (b"p2", &[(b"c", 3)])]);
+        assert_eq!(empty.memory_usage_stream().collect::<Vec<_>>(), vec![0]);
+        assert_eq!(multi.memory_usage_stream().collect::<Vec<_>>(), vec![3]);
+        assert_eq!(
+            ValueTotalSize(&multi)
+                .memory_usage_stream()
+                .collect::<Vec<_>>(),
+            vec![3]
+        );
+        assert_eq!(
+            Constant::Value(multi)
+                .memory_usage_stream()
+                .collect::<Vec<_>>(),
+            vec![3]
+        );
+
+        // ExMemoryUsage Data / DataNodeCount: exact pre-order chunks.
+        let i0 = PlutusData::BigInt(BigInt::Int(Int::from(0))); // 5
+        let b9 = PlutusData::BoundedBytes(BoundedBytes::from(vec![0u8; 9])); // 6
+        let tree = PlutusData::Map(KeyValuePairs::Def(vec![(
+            PlutusData::Array(MaybeIndefArray::Def(vec![i0.clone()])),
+            b9,
+        )]));
+        assert_eq!(
+            tree.memory_usage_stream().collect::<Vec<_>>(),
+            vec![4, 4, 5, 6]
+        );
+        assert_eq!(
+            DataNodeCount(&tree)
+                .memory_usage_stream()
+                .collect::<Vec<_>>(),
+            vec![1, 1, 1, 1]
+        );
     }
 }
