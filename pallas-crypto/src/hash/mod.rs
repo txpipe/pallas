@@ -26,6 +26,7 @@
 //! # );
 //! ```
 
+pub mod digest;
 #[allow(clippy::module_inception)]
 mod hash;
 mod hasher;
