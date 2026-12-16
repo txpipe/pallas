@@ -10,7 +10,8 @@
 //! # Overview
 //!
 //! - [`uplc`] — Untyped Plutus Core syntax (`Program`, `Term`, `Constant`, `Type`,
-//!   `DefaultFunction`), ledger [`uplc::Language`], and [`uplc::ProtocolVersion`].
+//!   `DefaultFunction`), ledger [`uplc::Language`], [`uplc::ProtocolVersion`], and
+//!   [`uplc::cost`] (costing functions, value size measures, `BuiltinCosts`, and `CostModel`).
 
 /// Untyped Plutus Core syntax, constant universe, and built-in functions.
 pub mod uplc;
