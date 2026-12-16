@@ -614,19 +614,9 @@ fn constant_type_availability_bls_and_header_size() {
         );
     }
 
-    // Type header size limit (`MAX_TYPE_HEADER_SIZE = 32`):
-    // 10 nested `pair` headers = 30 tags `[7, 7, 6, ...]`? Better:
-    // 14 nested `list` (`28` tags) + `pair unit unit` (5 tags) = 33 tags;
-    // 15 nested `list` (`30` tags) + `unit` (`1` tag) = 31 tags;
-    // 14 nested `list` (`28` tags) + `list` (`2`) -> 31; or 10 pairs (`30`?)
-    // Exact 32 tags: [7, 7, 6, 3] * 10 = 40 -> Instead: `pair` adds 4 tags per nesting
-    // (`[7, 7, 6, unit]` = 4 tags). 7 `pair` wrappers (28) + 1 `list` (2) + `unit` (1) = 31.
-    // Let's build exact 32 tags: `[7, 7, 6]` (3) + `unit` (1) + 14 * `[7, 5]` (28) -> wait:
-    // `pair (list^14 unit) unit`: [7, 7, 6] (3) + 14*[7, 5] (28) + 3 (1) + 3 (1) = 33 tags!
-    // `pair (list^13 unit) unit`: 3 + 26 + 1 + 1 = 31 tags!
-    // Exact 32 tags: `list (pair (list^13 unit) unit)` = 2 + 31 = 33; wait: every valid
-    // type has odd number of tags! Proof: atom=1, Apply(f,a)=len(f)+len(a)+1 => 1+1+1=3 (odd),
-    // odd+odd+1=odd! So max valid <= 32 is 31 tags, and smallest invalid > 32 is 33 tags!
+    // Type header size limit (`MAX_TYPE_HEADER_SIZE = 32`). A well-formed header has
+    // an odd number of tags (1 for an atom, `len(f) + len(a) + 1` for an application),
+    // so 31 is the longest accepted and 33 the shortest rejected.
     let mut tags_31 = Vec::new();
     for _ in 0..15 {
         tags_31.extend_from_slice(&[7, 5]);
