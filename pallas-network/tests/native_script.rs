@@ -6,7 +6,9 @@ use pallas_network::miniprotocols::{
     localtxsubmission::primitives::{NativeScript, ScriptRef},
 };
 
-use NativeScript::{InvalidBefore, InvalidHereafter, ScriptAll, ScriptAny, ScriptNOfK};
+use NativeScript::{
+    InvalidBefore, InvalidHereafter, ScriptAll, ScriptAny, ScriptNOfK, ScriptPubkey,
+};
 
 /// Decodes a whole script, checking that the decoder stops at its last byte.
 fn decode_all(wire: &str) -> NativeScript {
@@ -118,6 +120,16 @@ fn nodes_of_either_length_form_decode_to_the_same_script() {
                 ScriptNOfK(0, vec![]),
             ]),
         ),
+        (
+            "indefinite key and child list",
+            "82019f9f00581c07070707070707070707070707070707070707070707070707070707ff820500ff",
+            ScriptAll(vec![ScriptPubkey([7; 28].into()), InvalidHereafter(0)]),
+        ),
+        (
+            "indefinite key in a definite list",
+            "8201829f00581c07070707070707070707070707070707070707070707070707070707ff820500",
+            ScriptAll(vec![ScriptPubkey([7; 28].into()), InvalidHereafter(0)]),
+        ),
     ];
 
     for (name, wire, expected) in cases {
@@ -162,4 +174,9 @@ fn an_indefinite_node_short_of_its_fields_or_break_is_refused() {
 #[test]
 fn a_definite_length_shorter_than_the_fields_is_accepted() {
     assert_eq!(decode_all("810400"), InvalidBefore(0));
+}
+
+#[test]
+fn a_definite_length_past_the_end_of_input_is_refused() {
+    assert!(minicbor::decode::<NativeScript>(&[0x83, 0x04, 0x00]).is_err());
 }
