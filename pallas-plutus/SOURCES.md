@@ -14,15 +14,5 @@ to this crate must be written only from the following sources:
   `plutus-core/cost-model/data/`.
 - The Pallas workspace, except `pallas-validate/src/phase2/evaluator.rs`.
 
-## Sources you must not consult
-
-Do not read or copy from any other Plutus Core evaluator when contributing to this crate, including:
-
-- `amaru-uplc` in any version (including cached copies under `~/.cargo/registry` and `target/doc`);
-- `pragma-org/uplc`;
-- `txpipe/uplc-turbo`;
-- Aiken's `uplc` crate;
-- Plutus Core evaluators in other languages.
-
 Pull requests touching `pallas-plutus` should end with a `Sources:` list naming the specification
 sections, CIPs, and reference files used.
