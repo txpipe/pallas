@@ -22,6 +22,7 @@ members = [
   "pallas-utxorpc",
   "pallas-hardano",
   "pallas-math",
+  "pallas-plutus",
   "pallas-validate",
   "pallas",
   "examples/block-download",
@@ -49,6 +50,7 @@ socket2 = "0.6.3"
 byteorder = "1.5.0"
 rand = "0.10.1"
 proptest = "1.7.0"
+dashu-int = "0.4.1"
 
 pallas = { version = "=1.5.0", path = "pallas" }
 pallas-codec = { version = "=1.5.0", path = "pallas-codec" }
@@ -63,6 +65,7 @@ pallas-txbuilder = { version = "=1.5.0", path = "pallas-txbuilder" }
 pallas-utxorpc = { version = "=1.5.0", path = "pallas-utxorpc" }
 pallas-hardano = { version = "=1.5.0", path = "pallas-hardano" }
 pallas-math = { version = "=1.5.0", path = "pallas-math" }
+pallas-plutus = { version = "=1.5.0", path = "pallas-plutus" }
 pallas-validate = { version = "=1.5.0", path = "pallas-validate" }
 
 [workspace.metadata.release]

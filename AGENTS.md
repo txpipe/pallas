@@ -17,6 +17,7 @@ Library crates:
 | `pallas-primitives` | ledger types and their CBOR codec, one module per era |
 | `pallas-traverse` | read blocks and transactions of any era through `MultiEra*` types |
 | `pallas-validate` | phase-1 transaction validation, and phase-2 (Plutus) behind the `phase2` feature |
+| `pallas-plutus` | experimental Untyped Plutus Core evaluator for Cardano |
 | `pallas-txbuilder` | build and sign transactions, Conway only |
 | `pallas-network` | original networking stack: multiplexer, mini-protocols and per-role facades |
 | `pallas-network2` | experimental P2P-first rewrite of the networking stack, intended to replace `pallas-network` once mature |
@@ -90,11 +91,12 @@ A workspace-wide `--no-default-features` build unifies features across members, 
 cargo check -p pallas-primitives --no-default-features
 ```
 
-MSRV check. CI selects the 1.88 toolchain and runs `cargo check --workspace --all-targets`, which
-locally is:
+MSRV check. CI selects the 1.88 toolchain and runs `cargo check --workspace --all-targets` and
+`cargo check -p pallas-plutus --all-features`, which locally is:
 
 ```sh
 cargo +1.88 check --workspace --all-targets
+cargo +1.88 check -p pallas-plutus --all-features
 ```
 
 ## Conventions
@@ -122,6 +124,8 @@ What this doesn't cover:
 - Anything behind the `unstable` feature, including the Dijkstra era.
 - `pallas-network2`, which is experimental: its public API may change in any release until it
   replaces `pallas-network`. CI leaves it out of both compatibility checks.
+- `pallas-plutus`, which is experimental: its public API may change in any release. CI leaves it
+  out of both compatibility checks.
 - PRs that target `vnext`, the branch for breaking changes.
 - MSRV bumps, which follow the policy in `README.md`.
 
@@ -148,7 +152,7 @@ CI checks PRs to `main` with `cargo-semver-checks` and `cargo-public-api`. Neith
 green jobs don't prove a change is compatible. To run them locally:
 
 ```sh
-cargo semver-checks --workspace --exclude pallas-network2 --baseline-rev origin/main --release-type minor
+cargo semver-checks --workspace --exclude pallas-network2 --exclude pallas-plutus --baseline-rev origin/main --release-type minor
 cargo +nightly public-api -p <crate> diff --deny=changed --deny=removed origin/main..HEAD
 ```
 
