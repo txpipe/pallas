@@ -101,6 +101,7 @@ Cardano's on-chain data model: how transactions, blocks, addresses, and ledger s
 | [pallas-traverse](/pallas-traverse)     | Utilities to traverse over multi-era block data                      |
 | [pallas-addresses](/pallas-addresses)   | Encode / decode Cardano addresses of any type                        |
 | [pallas-validate](/pallas-validate)     | Phase-1 and optional phase-2 (Plutus) transaction validation         |
+| [pallas-plutus](/pallas-plutus)         | Untyped Plutus Core evaluator for Cardano (experimental)             |
 
 ### Interop
 

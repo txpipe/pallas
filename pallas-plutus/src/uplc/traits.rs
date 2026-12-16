@@ -1,0 +1,1071 @@
+//! Stack-safe trait implementations for recursive UPLC AST types.
+//!
+//! `Term`, `Type`, and `Constant` (including embedded `PlutusData`) can nest
+//! thousands of levels deep inside valid flat-encoded scripts. Every recursive
+//! traversal (`Drop`, `Clone`, `PartialEq`, `Hash`, `Debug`) runs on an
+//! explicit heap stack so deep trees never overflow a 2 MiB thread stack.
+
+use std::collections::HashSet;
+use std::fmt;
+use std::hash::{Hash, Hasher};
+use std::sync::{Arc, LazyLock};
+
+use pallas_codec::utils::{KeyValuePairs, MaybeIndefArray};
+use pallas_primitives::PlutusData;
+
+use super::{Constant, Term, Type};
+
+fn detach_term_children(term: &mut Term, pending: &mut Vec<Arc<Term>>) {
+    static DUMMY: LazyLock<Arc<Term>> = LazyLock::new(|| Arc::new(Term::Error));
+    let dummy = &*DUMMY;
+    match term {
+        Term::Delay(inner) | Term::Lambda(inner) | Term::Force(inner) => {
+            if !Arc::ptr_eq(inner, dummy) {
+                pending.push(std::mem::replace(inner, Arc::clone(dummy)));
+            }
+        }
+        Term::Apply { function, argument } => {
+            if !Arc::ptr_eq(function, dummy) {
+                pending.push(std::mem::replace(function, Arc::clone(dummy)));
+            }
+            if !Arc::ptr_eq(argument, dummy) {
+                pending.push(std::mem::replace(argument, Arc::clone(dummy)));
+            }
+        }
+        Term::Constr { fields, .. } => {
+            if !fields.is_empty() {
+                pending.extend(std::mem::take(fields));
+            }
+        }
+        Term::Case {
+            scrutinee,
+            branches,
+        } => {
+            if !Arc::ptr_eq(scrutinee, dummy) {
+                pending.push(std::mem::replace(scrutinee, Arc::clone(dummy)));
+            }
+            if !branches.is_empty() {
+                pending.extend(std::mem::take(branches));
+            }
+        }
+        Term::Var(_) | Term::Constant(_) | Term::Error | Term::Builtin(_) => {}
+    }
+}
+
+impl Drop for Term {
+    fn drop(&mut self) {
+        if matches!(
+            self,
+            Self::Var(_) | Self::Constant(_) | Self::Error | Self::Builtin(_)
+        ) {
+            return;
+        }
+        let mut pending = Vec::new();
+        detach_term_children(self, &mut pending);
+        while let Some(arc) = pending.pop() {
+            if let Ok(mut inner) = Arc::try_unwrap(arc) {
+                detach_term_children(&mut inner, &mut pending);
+            }
+        }
+    }
+}
+
+impl PartialEq for Term {
+    fn eq(&self, other: &Self) -> bool {
+        let mut pending = vec![(self, other)];
+        while let Some((left, right)) = pending.pop() {
+            if std::ptr::eq(left, right) {
+                continue;
+            }
+            match (left, right) {
+                (Self::Var(a), Self::Var(b)) => {
+                    if a != b {
+                        return false;
+                    }
+                }
+                (Self::Delay(a), Self::Delay(b))
+                | (Self::Lambda(a), Self::Lambda(b))
+                | (Self::Force(a), Self::Force(b)) => {
+                    pending.push((a, b));
+                }
+                (
+                    Self::Apply {
+                        function: lf,
+                        argument: la,
+                    },
+                    Self::Apply {
+                        function: rf,
+                        argument: ra,
+                    },
+                ) => {
+                    pending.push((la, ra));
+                    pending.push((lf, rf));
+                }
+                (Self::Constant(a), Self::Constant(b)) => {
+                    if !Arc::ptr_eq(a, b) && a != b {
+                        return false;
+                    }
+                }
+                (Self::Error, Self::Error) => {}
+                (Self::Builtin(a), Self::Builtin(b)) => {
+                    if a != b {
+                        return false;
+                    }
+                }
+                (
+                    Self::Constr {
+                        tag: lt,
+                        fields: lf,
+                    },
+                    Self::Constr {
+                        tag: rt,
+                        fields: rf,
+                    },
+                ) => {
+                    if lt != rt || lf.len() != rf.len() {
+                        return false;
+                    }
+                    pending.extend(
+                        lf.iter()
+                            .rev()
+                            .zip(rf.iter().rev())
+                            .map(|(a, b)| (&**a, &**b)),
+                    );
+                }
+                (
+                    Self::Case {
+                        scrutinee: ls,
+                        branches: lb,
+                    },
+                    Self::Case {
+                        scrutinee: rs,
+                        branches: rb,
+                    },
+                ) => {
+                    if lb.len() != rb.len() {
+                        return false;
+                    }
+                    pending.extend(
+                        lb.iter()
+                            .rev()
+                            .zip(rb.iter().rev())
+                            .map(|(a, b)| (&**a, &**b)),
+                    );
+                    pending.push((ls, rs));
+                }
+                _ => return false,
+            }
+        }
+        true
+    }
+}
+
+impl fmt::Debug for Term {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        enum Step<'a> {
+            Term(&'a Term),
+            Str(&'static str),
+        }
+
+        let mut stack = vec![Step::Term(self)];
+        while let Some(step) = stack.pop() {
+            match step {
+                Step::Str(s) => f.write_str(s)?,
+                Step::Term(term) => match term {
+                    Self::Var(i) => write!(f, "Var({i})")?,
+                    Self::Delay(inner) => {
+                        f.write_str("Delay(")?;
+                        stack.push(Step::Str(")"));
+                        stack.push(Step::Term(inner));
+                    }
+                    Self::Lambda(inner) => {
+                        f.write_str("Lambda(")?;
+                        stack.push(Step::Str(")"));
+                        stack.push(Step::Term(inner));
+                    }
+                    Self::Apply { function, argument } => {
+                        f.write_str("Apply { function: ")?;
+                        stack.push(Step::Str(" }"));
+                        stack.push(Step::Term(argument));
+                        stack.push(Step::Str(", argument: "));
+                        stack.push(Step::Term(function));
+                    }
+                    Self::Constant(constant) => {
+                        f.write_str("Constant(")?;
+                        fmt::Debug::fmt(constant.as_ref(), f)?;
+                        f.write_str(")")?;
+                    }
+                    Self::Force(inner) => {
+                        f.write_str("Force(")?;
+                        stack.push(Step::Str(")"));
+                        stack.push(Step::Term(inner));
+                    }
+                    Self::Error => f.write_str("Error")?,
+                    Self::Builtin(fun) => write!(f, "Builtin({fun:?})")?,
+                    Self::Constr { tag, fields } => {
+                        write!(f, "Constr {{ tag: {tag}, fields: [")?;
+                        stack.push(Step::Str("] }"));
+                        for (idx, field) in fields.iter().enumerate().rev() {
+                            stack.push(Step::Term(field));
+                            if idx > 0 {
+                                stack.push(Step::Str(", "));
+                            }
+                        }
+                    }
+                    Self::Case {
+                        scrutinee,
+                        branches,
+                    } => {
+                        f.write_str("Case { scrutinee: ")?;
+                        stack.push(Step::Str("] }"));
+                        for (idx, branch) in branches.iter().enumerate().rev() {
+                            stack.push(Step::Term(branch));
+                            if idx > 0 {
+                                stack.push(Step::Str(", "));
+                            }
+                        }
+                        stack.push(Step::Str(", branches: ["));
+                        stack.push(Step::Term(scrutinee));
+                    }
+                },
+            }
+        }
+        Ok(())
+    }
+}
+
+fn detach_type_children(ty: &mut Type, pending: &mut Vec<Arc<Type>>) {
+    static DUMMY: LazyLock<Arc<Type>> = LazyLock::new(|| Arc::new(Type::Unit));
+    let dummy = &*DUMMY;
+    match ty {
+        Type::List(elem) | Type::Array(elem) => {
+            if !Arc::ptr_eq(elem, dummy) {
+                pending.push(std::mem::replace(elem, Arc::clone(dummy)));
+            }
+        }
+        Type::Pair(fst, snd) => {
+            if !Arc::ptr_eq(fst, dummy) {
+                pending.push(std::mem::replace(fst, Arc::clone(dummy)));
+            }
+            if !Arc::ptr_eq(snd, dummy) {
+                pending.push(std::mem::replace(snd, Arc::clone(dummy)));
+            }
+        }
+        Type::Integer
+        | Type::ByteString
+        | Type::String
+        | Type::Unit
+        | Type::Bool
+        | Type::Data
+        | Type::Bls12_381G1Element
+        | Type::Bls12_381G2Element
+        | Type::Bls12_381MlResult
+        | Type::Value => {}
+    }
+}
+
+impl Drop for Type {
+    fn drop(&mut self) {
+        if !matches!(self, Self::List(_) | Self::Pair(_, _) | Self::Array(_)) {
+            return;
+        }
+        let mut pending = Vec::new();
+        detach_type_children(self, &mut pending);
+        while let Some(arc) = pending.pop() {
+            if let Ok(mut inner) = Arc::try_unwrap(arc) {
+                detach_type_children(&mut inner, &mut pending);
+            }
+        }
+    }
+}
+
+impl PartialEq for Type {
+    fn eq(&self, other: &Self) -> bool {
+        let mut pending = vec![(self, other)];
+        while let Some((left, right)) = pending.pop() {
+            if std::ptr::eq(left, right) {
+                continue;
+            }
+            match (left, right) {
+                (Self::Integer, Self::Integer)
+                | (Self::ByteString, Self::ByteString)
+                | (Self::String, Self::String)
+                | (Self::Unit, Self::Unit)
+                | (Self::Bool, Self::Bool)
+                | (Self::Data, Self::Data)
+                | (Self::Bls12_381G1Element, Self::Bls12_381G1Element)
+                | (Self::Bls12_381G2Element, Self::Bls12_381G2Element)
+                | (Self::Bls12_381MlResult, Self::Bls12_381MlResult)
+                | (Self::Value, Self::Value) => {}
+                (Self::List(a), Self::List(b)) | (Self::Array(a), Self::Array(b)) => {
+                    pending.push((a, b));
+                }
+                (Self::Pair(la, lb), Self::Pair(ra, rb)) => {
+                    pending.push((lb, rb));
+                    pending.push((la, ra));
+                }
+                _ => return false,
+            }
+        }
+        true
+    }
+}
+
+impl Hash for Type {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        let mut pending = vec![self];
+        while let Some(ty) = pending.pop() {
+            match ty {
+                Self::Integer => 0u8.hash(state),
+                Self::ByteString => 1u8.hash(state),
+                Self::String => 2u8.hash(state),
+                Self::Unit => 3u8.hash(state),
+                Self::Bool => 4u8.hash(state),
+                Self::List(elem) => {
+                    5u8.hash(state);
+                    pending.push(elem);
+                }
+                Self::Pair(fst, snd) => {
+                    6u8.hash(state);
+                    pending.push(snd);
+                    pending.push(fst);
+                }
+                Self::Data => 7u8.hash(state),
+                Self::Bls12_381G1Element => 8u8.hash(state),
+                Self::Bls12_381G2Element => 9u8.hash(state),
+                Self::Bls12_381MlResult => 10u8.hash(state),
+                Self::Array(elem) => {
+                    11u8.hash(state);
+                    pending.push(elem);
+                }
+                Self::Value => 12u8.hash(state),
+            }
+        }
+    }
+}
+
+impl fmt::Debug for Type {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        enum Step<'a> {
+            Type(&'a Type),
+            Str(&'static str),
+        }
+
+        let mut stack = vec![Step::Type(self)];
+        while let Some(step) = stack.pop() {
+            match step {
+                Step::Str(s) => f.write_str(s)?,
+                Step::Type(ty) => match ty {
+                    Self::Integer => f.write_str("Integer")?,
+                    Self::ByteString => f.write_str("ByteString")?,
+                    Self::String => f.write_str("String")?,
+                    Self::Unit => f.write_str("Unit")?,
+                    Self::Bool => f.write_str("Bool")?,
+                    Self::List(elem) => {
+                        f.write_str("List(")?;
+                        stack.push(Step::Str(")"));
+                        stack.push(Step::Type(elem));
+                    }
+                    Self::Pair(fst, snd) => {
+                        f.write_str("Pair(")?;
+                        stack.push(Step::Str(")"));
+                        stack.push(Step::Type(snd));
+                        stack.push(Step::Str(", "));
+                        stack.push(Step::Type(fst));
+                    }
+                    Self::Data => f.write_str("Data")?,
+                    Self::Bls12_381G1Element => f.write_str("Bls12_381G1Element")?,
+                    Self::Bls12_381G2Element => f.write_str("Bls12_381G2Element")?,
+                    Self::Bls12_381MlResult => f.write_str("Bls12_381MlResult")?,
+                    Self::Array(elem) => {
+                        f.write_str("Array(")?;
+                        stack.push(Step::Str(")"));
+                        stack.push(Step::Type(elem));
+                    }
+                    Self::Value => f.write_str("Value")?,
+                },
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Drains `PlutusData` children iteratively so dropping `Constant::Data` never
+/// relies on `PlutusData`'s recursive drop.
+fn drain_plutus_data(root: &mut PlutusData) {
+    let mut pending = Vec::new();
+    match root {
+        PlutusData::Array(MaybeIndefArray::Def(xs) | MaybeIndefArray::Indef(xs)) => {
+            pending.append(xs);
+        }
+        PlutusData::Map(KeyValuePairs::Def(kvs) | KeyValuePairs::Indef(kvs)) => {
+            for (k, v) in std::mem::take(kvs) {
+                pending.push(k);
+                pending.push(v);
+            }
+        }
+        PlutusData::Constr(c) => match &mut c.fields {
+            MaybeIndefArray::Def(xs) | MaybeIndefArray::Indef(xs) => pending.append(xs),
+        },
+        PlutusData::BigInt(_) | PlutusData::BoundedBytes(_) => return,
+    }
+    while let Some(data) = pending.pop() {
+        match data {
+            PlutusData::Array(MaybeIndefArray::Def(xs) | MaybeIndefArray::Indef(xs)) => {
+                pending.extend(xs);
+            }
+            PlutusData::Map(KeyValuePairs::Def(kvs) | KeyValuePairs::Indef(kvs)) => {
+                for (k, v) in kvs {
+                    pending.push(k);
+                    pending.push(v);
+                }
+            }
+            PlutusData::Constr(c) => match c.fields {
+                MaybeIndefArray::Def(xs) | MaybeIndefArray::Indef(xs) => pending.extend(xs),
+            },
+            PlutusData::BigInt(_) | PlutusData::BoundedBytes(_) => {}
+        }
+    }
+}
+
+fn detach_constant_children(constant: &mut Constant, pending: &mut Vec<Constant>) {
+    match constant {
+        Constant::List(_, items) | Constant::Array(_, items) => {
+            if !items.is_empty() {
+                pending.extend(std::mem::take(items));
+            }
+        }
+        Constant::Pair(fst, snd) => {
+            if !matches!(**fst, Constant::Unit) {
+                pending.push(std::mem::replace(fst.as_mut(), Constant::Unit));
+            }
+            if !matches!(**snd, Constant::Unit) {
+                pending.push(std::mem::replace(snd.as_mut(), Constant::Unit));
+            }
+        }
+        Constant::Data(data) => drain_plutus_data(data),
+        Constant::Integer(_)
+        | Constant::ByteString(_)
+        | Constant::String(_)
+        | Constant::Unit
+        | Constant::Bool(_)
+        | Constant::Bls12_381G1Element(_)
+        | Constant::Bls12_381G2Element(_)
+        | Constant::Bls12_381MlResult(_)
+        | Constant::Value(_) => {}
+    }
+}
+
+impl Drop for Constant {
+    fn drop(&mut self) {
+        if !matches!(
+            self,
+            Self::List(_, _) | Self::Array(_, _) | Self::Pair(_, _) | Self::Data(_)
+        ) {
+            return;
+        }
+        let mut pending = Vec::new();
+        detach_constant_children(self, &mut pending);
+        while let Some(mut child) = pending.pop() {
+            detach_constant_children(&mut child, &mut pending);
+        }
+    }
+}
+
+impl Clone for Constant {
+    fn clone(&self) -> Self {
+        enum Frame<'a> {
+            Seq {
+                is_array: bool,
+                ty: Arc<Type>,
+                src: &'a [Constant],
+                next: usize,
+                out: Vec<Constant>,
+            },
+            Pair {
+                snd: &'a Constant,
+                fst_done: Option<Constant>,
+            },
+        }
+
+        fn clone_leaf_or_open(c: &Constant) -> Result<Constant, (&Constant, Frame<'_>)> {
+            match c {
+                Constant::Integer(i) => Ok(Constant::Integer(i.clone())),
+                Constant::ByteString(b) => Ok(Constant::ByteString(b.clone())),
+                Constant::String(s) => Ok(Constant::String(s.clone())),
+                Constant::Unit => Ok(Constant::Unit),
+                Constant::Bool(b) => Ok(Constant::Bool(*b)),
+                Constant::Data(d) => Ok(Constant::Data(d.clone())),
+                Constant::Bls12_381G1Element(g) => Ok(Constant::Bls12_381G1Element(g.clone())),
+                Constant::Bls12_381G2Element(g) => Ok(Constant::Bls12_381G2Element(g.clone())),
+                Constant::Bls12_381MlResult(m) => Ok(Constant::Bls12_381MlResult(m.clone())),
+                Constant::Value(v) => Ok(Constant::Value(v.clone())),
+                Constant::List(ty, items) if items.is_empty() => {
+                    Ok(Constant::List(Arc::clone(ty), Vec::new()))
+                }
+                Constant::List(ty, items) => Err((
+                    &items[0],
+                    Frame::Seq {
+                        is_array: false,
+                        ty: Arc::clone(ty),
+                        src: items,
+                        next: 1,
+                        out: Vec::with_capacity(items.len()),
+                    },
+                )),
+                Constant::Array(ty, items) if items.is_empty() => {
+                    Ok(Constant::Array(Arc::clone(ty), Vec::new()))
+                }
+                Constant::Array(ty, items) => Err((
+                    &items[0],
+                    Frame::Seq {
+                        is_array: true,
+                        ty: Arc::clone(ty),
+                        src: items,
+                        next: 1,
+                        out: Vec::with_capacity(items.len()),
+                    },
+                )),
+                Constant::Pair(fst, snd) => Err((
+                    fst.as_ref(),
+                    Frame::Pair {
+                        snd: snd.as_ref(),
+                        fst_done: None,
+                    },
+                )),
+            }
+        }
+
+        let mut stack: Vec<Frame<'_>> = Vec::new();
+        let mut cursor = self;
+        loop {
+            let mut value = match clone_leaf_or_open(cursor) {
+                Ok(val) => val,
+                Err((first_child, frame)) => {
+                    stack.push(frame);
+                    cursor = first_child;
+                    continue;
+                }
+            };
+
+            loop {
+                match stack.last_mut() {
+                    None => return value,
+                    Some(Frame::Seq { src, next, out, .. }) => {
+                        out.push(value);
+                        if *next < src.len() {
+                            cursor = &src[*next];
+                            *next += 1;
+                            break;
+                        }
+                        let Some(Frame::Seq {
+                            is_array, ty, out, ..
+                        }) = stack.pop()
+                        else {
+                            unreachable!()
+                        };
+                        value = if is_array {
+                            Constant::Array(ty, out)
+                        } else {
+                            Constant::List(ty, out)
+                        };
+                    }
+                    Some(Frame::Pair { snd, fst_done }) => {
+                        if fst_done.is_none() {
+                            *fst_done = Some(value);
+                            cursor = snd;
+                            break;
+                        }
+                        let Some(Frame::Pair {
+                            fst_done: Some(fst),
+                            ..
+                        }) = stack.pop()
+                        else {
+                            unreachable!()
+                        };
+                        value = Constant::Pair(Box::new(fst), Box::new(value));
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Structural `Type` equality cache memoizing `(left, right)` pointer pairs.
+///
+/// Only pairs verified structurally equal remain in `seen`; any pairs inserted
+/// during a failing [`Self::eq`] call are rolled back so callers can safely
+/// reuse the cache after a `false` result.
+#[derive(Default)]
+struct TypeEqCache<'a> {
+    seen: HashSet<(*const Type, *const Type)>,
+    pending: Vec<(&'a Type, &'a Type)>,
+    added: Vec<(*const Type, *const Type)>,
+}
+
+impl<'a> TypeEqCache<'a> {
+    fn eq(&mut self, left: &'a Type, right: &'a Type) -> bool {
+        debug_assert!(self.pending.is_empty());
+        debug_assert!(self.added.is_empty());
+        self.pending.push((left, right));
+        while let Some((l, r)) = self.pending.pop() {
+            if std::ptr::eq(l, r) {
+                continue;
+            }
+            match (l, r) {
+                (Type::Integer, Type::Integer)
+                | (Type::ByteString, Type::ByteString)
+                | (Type::String, Type::String)
+                | (Type::Unit, Type::Unit)
+                | (Type::Bool, Type::Bool)
+                | (Type::Data, Type::Data)
+                | (Type::Bls12_381G1Element, Type::Bls12_381G1Element)
+                | (Type::Bls12_381G2Element, Type::Bls12_381G2Element)
+                | (Type::Bls12_381MlResult, Type::Bls12_381MlResult)
+                | (Type::Value, Type::Value) => {}
+                (Type::List(a), Type::List(b)) | (Type::Array(a), Type::Array(b)) => {
+                    let pair = (l as *const Type, r as *const Type);
+                    if self.seen.insert(pair) {
+                        self.added.push(pair);
+                        self.pending.push((a.as_ref(), b.as_ref()));
+                    }
+                }
+                (Type::Pair(la, lb), Type::Pair(ra, rb)) => {
+                    let pair = (l as *const Type, r as *const Type);
+                    if self.seen.insert(pair) {
+                        self.added.push(pair);
+                        self.pending.push((lb.as_ref(), rb.as_ref()));
+                        self.pending.push((la.as_ref(), ra.as_ref()));
+                    }
+                }
+                _ => {
+                    for pair in self.added.drain(..) {
+                        self.seen.remove(&pair);
+                    }
+                    self.pending.clear();
+                    return false;
+                }
+            }
+        }
+        self.added.clear();
+        true
+    }
+}
+
+impl PartialEq for Constant {
+    fn eq(&self, other: &Self) -> bool {
+        let mut pending = vec![(self, other)];
+        let mut type_eq_cache: Option<TypeEqCache<'_>> = None;
+        while let Some((left, right)) = pending.pop() {
+            if std::ptr::eq(left, right) {
+                continue;
+            }
+            match (left, right) {
+                (Self::Integer(a), Self::Integer(b)) => {
+                    if a != b {
+                        return false;
+                    }
+                }
+                (Self::ByteString(a), Self::ByteString(b)) => {
+                    if a != b {
+                        return false;
+                    }
+                }
+                (Self::String(a), Self::String(b)) => {
+                    if a != b {
+                        return false;
+                    }
+                }
+                (Self::Unit, Self::Unit) => {}
+                (Self::Bool(a), Self::Bool(b)) => {
+                    if a != b {
+                        return false;
+                    }
+                }
+                (Self::List(lt, lx), Self::List(rt, rx))
+                | (Self::Array(lt, lx), Self::Array(rt, rx)) => {
+                    if lx.len() != rx.len() {
+                        return false;
+                    }
+                    if !Arc::ptr_eq(lt, rt)
+                        && !type_eq_cache
+                            .get_or_insert_with(TypeEqCache::default)
+                            .eq(lt, rt)
+                    {
+                        return false;
+                    }
+                    pending.extend(lx.iter().rev().zip(rx.iter().rev()));
+                }
+                (Self::Pair(la, lb), Self::Pair(ra, rb)) => {
+                    pending.push((lb, rb));
+                    pending.push((la, ra));
+                }
+                (Self::Data(a), Self::Data(b)) => {
+                    if a != b {
+                        return false;
+                    }
+                }
+                (Self::Bls12_381G1Element(a), Self::Bls12_381G1Element(b)) => {
+                    if a != b {
+                        return false;
+                    }
+                }
+                (Self::Bls12_381G2Element(a), Self::Bls12_381G2Element(b)) => {
+                    if a != b {
+                        return false;
+                    }
+                }
+                (Self::Bls12_381MlResult(a), Self::Bls12_381MlResult(b)) => {
+                    if a != b {
+                        return false;
+                    }
+                }
+                (Self::Value(a), Self::Value(b)) => {
+                    if a != b {
+                        return false;
+                    }
+                }
+                _ => return false,
+            }
+        }
+        true
+    }
+}
+
+impl Constant {
+    fn fmt_with_expected<'a>(
+        &'a self,
+        f: &mut fmt::Formatter<'_>,
+        expected: Option<&'a Type>,
+    ) -> fmt::Result {
+        enum Step<'a> {
+            Constant(&'a Constant, Option<&'a Type>),
+            Data(&'a PlutusData),
+            Str(&'static str),
+        }
+
+        fn push_data_slice<'a>(stack: &mut Vec<Step<'a>>, items: &'a [PlutusData]) {
+            for (idx, item) in items.iter().enumerate().rev() {
+                stack.push(Step::Data(item));
+                if idx > 0 {
+                    stack.push(Step::Str(", "));
+                }
+            }
+        }
+
+        let mut stack = vec![Step::Constant(self, expected)];
+        let mut type_eq_cache: Option<TypeEqCache<'a>> = None;
+        while let Some(step) = stack.pop() {
+            match step {
+                Step::Str(s) => f.write_str(s)?,
+                Step::Constant(constant, expected) => match constant {
+                    Self::Integer(i) => write!(f, "Integer({i:?})")?,
+                    Self::ByteString(b) => write!(f, "ByteString({b:?})")?,
+                    Self::String(s) => write!(f, "String({s:?})")?,
+                    Self::Unit => f.write_str("Unit")?,
+                    Self::Bool(b) => write!(f, "Bool({b:?})")?,
+                    Self::List(ty, items) => {
+                        let elide_ty = matches!(
+                            expected,
+                            Some(Type::List(exp))
+                                if Arc::ptr_eq(ty, exp)
+                                    || type_eq_cache
+                                        .get_or_insert_with(TypeEqCache::default)
+                                        .eq(ty, exp)
+                        );
+                        if elide_ty {
+                            f.write_str("List([")?;
+                        } else {
+                            f.write_str("List(")?;
+                            fmt::Debug::fmt(ty.as_ref(), f)?;
+                            f.write_str(", [")?;
+                        }
+                        stack.push(Step::Str("])"));
+                        let item_expected = Some(ty.as_ref());
+                        for (idx, item) in items.iter().enumerate().rev() {
+                            stack.push(Step::Constant(item, item_expected));
+                            if idx > 0 {
+                                stack.push(Step::Str(", "));
+                            }
+                        }
+                    }
+                    Self::Pair(fst, snd) => {
+                        let (exp_fst, exp_snd) = match expected {
+                            Some(Type::Pair(ef, es)) => (Some(ef.as_ref()), Some(es.as_ref())),
+                            _ => (None, None),
+                        };
+                        f.write_str("Pair(")?;
+                        stack.push(Step::Str(")"));
+                        stack.push(Step::Constant(snd, exp_snd));
+                        stack.push(Step::Str(", "));
+                        stack.push(Step::Constant(fst, exp_fst));
+                    }
+                    Self::Array(ty, items) => {
+                        let elide_ty = matches!(
+                            expected,
+                            Some(Type::Array(exp))
+                                if Arc::ptr_eq(ty, exp)
+                                    || type_eq_cache
+                                        .get_or_insert_with(TypeEqCache::default)
+                                        .eq(ty, exp)
+                        );
+                        if elide_ty {
+                            f.write_str("Array([")?;
+                        } else {
+                            f.write_str("Array(")?;
+                            fmt::Debug::fmt(ty.as_ref(), f)?;
+                            f.write_str(", [")?;
+                        }
+                        stack.push(Step::Str("])"));
+                        let item_expected = Some(ty.as_ref());
+                        for (idx, item) in items.iter().enumerate().rev() {
+                            stack.push(Step::Constant(item, item_expected));
+                            if idx > 0 {
+                                stack.push(Step::Str(", "));
+                            }
+                        }
+                    }
+                    Self::Data(data) => {
+                        f.write_str("Data(")?;
+                        stack.push(Step::Str(")"));
+                        stack.push(Step::Data(data));
+                    }
+                    Self::Bls12_381G1Element(g) => write!(f, "Bls12_381G1Element({g:?})")?,
+                    Self::Bls12_381G2Element(g) => write!(f, "Bls12_381G2Element({g:?})")?,
+                    Self::Bls12_381MlResult(m) => write!(f, "Bls12_381MlResult({m:?})")?,
+                    Self::Value(v) => write!(f, "Value({v:?})")?,
+                },
+                Step::Data(data) => match data {
+                    PlutusData::BigInt(bi) => write!(f, "BigInt({bi:?})")?,
+                    PlutusData::BoundedBytes(bs) => write!(f, "BoundedBytes({bs:?})")?,
+                    PlutusData::Array(arr) => {
+                        let (prefix, xs) = match arr {
+                            MaybeIndefArray::Def(xs) => ("Array(Def([", xs.as_slice()),
+                            MaybeIndefArray::Indef(xs) => ("Array(Indef([", xs.as_slice()),
+                        };
+                        f.write_str(prefix)?;
+                        stack.push(Step::Str("]))"));
+                        push_data_slice(&mut stack, xs);
+                    }
+                    PlutusData::Map(kvs) => {
+                        let (prefix, pairs) = match kvs {
+                            KeyValuePairs::Def(pairs) => ("Map(Def([", pairs.as_slice()),
+                            KeyValuePairs::Indef(pairs) => ("Map(Indef([", pairs.as_slice()),
+                        };
+                        f.write_str(prefix)?;
+                        stack.push(Step::Str("]))"));
+                        for (idx, (k, v)) in pairs.iter().enumerate().rev() {
+                            stack.push(Step::Str(")"));
+                            stack.push(Step::Data(v));
+                            stack.push(Step::Str(", "));
+                            stack.push(Step::Data(k));
+                            stack.push(Step::Str("("));
+                            if idx > 0 {
+                                stack.push(Step::Str(", "));
+                            }
+                        }
+                    }
+                    PlutusData::Constr(c) => {
+                        write!(
+                            f,
+                            "Constr(Constr {{ tag: {}, any_constructor: {:?}, fields: ",
+                            c.tag, c.any_constructor
+                        )?;
+                        let (prefix, xs) = match &c.fields {
+                            MaybeIndefArray::Def(xs) => ("Def([", xs.as_slice()),
+                            MaybeIndefArray::Indef(xs) => ("Indef([", xs.as_slice()),
+                        };
+                        f.write_str(prefix)?;
+                        stack.push(Step::Str("]) })"));
+                        push_data_slice(&mut stack, xs);
+                    }
+                },
+            }
+        }
+        Ok(())
+    }
+}
+
+impl fmt::Debug for Constant {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.fmt_with_expected(f, None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn build_pair_dag(height: usize, leaf: Type) -> Arc<Type> {
+        let mut cur = Arc::new(leaf);
+        for _ in 0..height {
+            cur = Arc::new(Type::Pair(Arc::clone(&cur), Arc::clone(&cur)));
+        }
+        cur
+    }
+
+    #[test]
+    fn type_eq_cache_memoizes_list_array_and_pair_entries() {
+        let list_a = Type::List(Arc::new(Type::List(Arc::new(Type::Integer))));
+        let list_b = Type::List(Arc::new(Type::List(Arc::new(Type::Integer))));
+        let arr_a = Type::Array(Arc::new(Type::Array(Arc::new(Type::Bool))));
+        let arr_b = Type::Array(Arc::new(Type::Array(Arc::new(Type::Bool))));
+        let pair_a = Type::Pair(Arc::new(Type::Integer), Arc::new(Type::Bool));
+        let pair_b = Type::Pair(Arc::new(Type::Integer), Arc::new(Type::Bool));
+
+        let mut cache = TypeEqCache::default();
+
+        assert!(cache.eq(&list_a, &list_b));
+        assert_eq!(cache.seen.len(), 2);
+        assert!(
+            cache
+                .seen
+                .contains(&(&list_a as *const Type, &list_b as *const Type))
+        );
+        assert!(cache.eq(&list_a, &list_b));
+        assert_eq!(cache.seen.len(), 2);
+
+        assert!(cache.eq(&arr_a, &arr_b));
+        assert_eq!(cache.seen.len(), 4);
+        assert!(
+            cache
+                .seen
+                .contains(&(&arr_a as *const Type, &arr_b as *const Type))
+        );
+        assert!(cache.eq(&arr_a, &arr_b));
+        assert_eq!(cache.seen.len(), 4);
+
+        assert!(cache.eq(&pair_a, &pair_b));
+        assert_eq!(cache.seen.len(), 5);
+        assert!(
+            cache
+                .seen
+                .contains(&(&pair_a as *const Type, &pair_b as *const Type))
+        );
+        assert!(cache.eq(&pair_a, &pair_b));
+        assert_eq!(cache.seen.len(), 5);
+
+        assert!(cache.pending.is_empty());
+        assert!(cache.added.is_empty());
+    }
+
+    #[test]
+    fn type_eq_cache_rolls_back_on_mismatch_without_poisoning() {
+        let valid_a = Arc::new(Type::List(Arc::new(Type::Integer)));
+        let valid_b = Arc::new(Type::List(Arc::new(Type::Integer)));
+
+        let mut cache = TypeEqCache::default();
+        assert!(cache.eq(&valid_a, &valid_b));
+        assert_eq!(cache.seen.len(), 1);
+
+        // Compound mismatch whose first child matches (inserting intermediate pairs
+        // into `seen`) before the second child fails.
+        let mismatch_l = Type::Pair(
+            Arc::new(Type::Pair(
+                Arc::new(Type::List(Arc::new(Type::Integer))),
+                Arc::new(Type::Array(Arc::new(Type::Bool))),
+            )),
+            Arc::new(Type::Unit),
+        );
+        let mismatch_r = Type::Pair(
+            Arc::new(Type::Pair(
+                Arc::new(Type::List(Arc::new(Type::Integer))),
+                Arc::new(Type::Array(Arc::new(Type::Bool))),
+            )),
+            Arc::new(Type::Bool),
+        );
+
+        assert!(!cache.eq(&mismatch_l, &mismatch_r));
+        assert_eq!(cache.seen.len(), 1);
+        assert!(cache.seen.contains(&(
+            valid_a.as_ref() as *const Type,
+            valid_b.as_ref() as *const Type
+        )));
+        assert!(
+            !cache
+                .seen
+                .contains(&(&mismatch_l as *const Type, &mismatch_r as *const Type))
+        );
+        assert!(cache.pending.is_empty());
+        assert!(cache.added.is_empty());
+        assert!(!cache.eq(&mismatch_l, &mismatch_r));
+        assert_eq!(cache.seen.len(), 1);
+
+        // A failing comparison that traverses an already-cached equal pair preserves
+        // that pre-existing entry while rolling back only the newly added pairs.
+        let shared_mismatch_l = Type::Pair(Arc::clone(&valid_a), Arc::new(Type::Unit));
+        let shared_mismatch_r = Type::Pair(Arc::clone(&valid_b), Arc::new(Type::Bool));
+        assert!(!cache.eq(&shared_mismatch_l, &shared_mismatch_r));
+        assert_eq!(cache.seen.len(), 1);
+        assert!(cache.seen.contains(&(
+            valid_a.as_ref() as *const Type,
+            valid_b.as_ref() as *const Type
+        )));
+        assert!(!cache.eq(&shared_mismatch_l, &shared_mismatch_r));
+        assert_eq!(cache.seen.len(), 1);
+
+        // First-child Pair mismatch leaves the second child queued in `pending`;
+        // rollback must clear `pending` so subsequent cache reuse succeeds.
+        let fst_mismatch_l = Type::Pair(Arc::new(Type::Unit), Arc::new(Type::String));
+        let fst_mismatch_r = Type::Pair(Arc::new(Type::Integer), Arc::new(Type::Bool));
+        assert!(!cache.eq(&fst_mismatch_l, &fst_mismatch_r));
+        assert!(cache.pending.is_empty());
+        assert!(cache.added.is_empty());
+        assert_eq!(cache.seen.len(), 1);
+        assert!(cache.eq(&valid_a, &valid_b));
+        let fresh_match_l = Type::Pair(Arc::new(Type::Integer), Arc::new(Type::Bool));
+        let fresh_match_r = Type::Pair(Arc::new(Type::Integer), Arc::new(Type::Bool));
+        assert!(cache.eq(&fresh_match_l, &fresh_match_r));
+        assert!(cache.pending.is_empty());
+        assert!(cache.added.is_empty());
+        assert_eq!(cache.seen.len(), 2);
+    }
+
+    #[test]
+    fn height_40_pair_dag_eq_and_debug_elision_use_type_eq_cache() {
+        struct DebugWithExpected<'a>(&'a Constant, Option<&'a Type>);
+
+        impl fmt::Debug for DebugWithExpected<'_> {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                self.0.fmt_with_expected(f, self.1)
+            }
+        }
+
+        let dag_a = build_pair_dag(40, Type::Integer);
+        let dag_b = build_pair_dag(40, Type::Integer);
+        let dag_diff = build_pair_dag(40, Type::Bool);
+
+        let mut cache = TypeEqCache::default();
+        assert!(cache.eq(&dag_a, &dag_b));
+        assert_eq!(cache.seen.len(), 40);
+        assert!(!cache.eq(&dag_a, &dag_diff));
+        assert!(cache.pending.is_empty());
+        assert!(cache.added.is_empty());
+        assert_eq!(cache.seen.len(), 40);
+        assert!(cache.eq(&dag_a, &dag_b));
+        assert_eq!(cache.seen.len(), 40);
+
+        let list_a = Constant::List(Arc::clone(&dag_a), Vec::new());
+        let list_b = Constant::List(Arc::clone(&dag_b), Vec::new());
+        let list_diff = Constant::List(Arc::clone(&dag_diff), Vec::new());
+        assert_eq!(list_a, list_b);
+        assert_ne!(list_a, list_diff);
+
+        let arr_a = Constant::Array(Arc::clone(&dag_a), Vec::new());
+        let arr_b = Constant::Array(Arc::clone(&dag_b), Vec::new());
+        let arr_diff = Constant::Array(Arc::clone(&dag_diff), Vec::new());
+        assert_eq!(arr_a, arr_b);
+        assert_ne!(arr_a, arr_diff);
+
+        let expected_list_ty = Type::List(Arc::clone(&dag_a));
+        assert_eq!(
+            format!("{:?}", DebugWithExpected(&list_b, Some(&expected_list_ty))),
+            "List([])"
+        );
+        let expected_arr_ty = Type::Array(Arc::clone(&dag_a));
+        assert_eq!(
+            format!("{:?}", DebugWithExpected(&arr_b, Some(&expected_arr_ty))),
+            "Array([])"
+        );
+    }
+}
