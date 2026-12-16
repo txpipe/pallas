@@ -428,19 +428,25 @@ fn drain_plutus_data(root: &mut PlutusData) {
     }
 }
 
-fn detach_constant_children(constant: &mut Constant, pending: &mut Vec<Constant>) {
+fn detach_constant_children(
+    constant: &mut Constant,
+    pending_owned: &mut Vec<Constant>,
+    pending_arcs: &mut Vec<Arc<Constant>>,
+) {
+    static DUMMY: LazyLock<Arc<Constant>> = LazyLock::new(|| Arc::new(Constant::Unit));
+    let dummy = &*DUMMY;
     match constant {
         Constant::List(_, items) | Constant::Array(_, items) => {
             if !items.is_empty() {
-                pending.extend(std::mem::take(items));
+                pending_owned.extend(std::mem::take(items));
             }
         }
         Constant::Pair(fst, snd) => {
-            if !matches!(**fst, Constant::Unit) {
-                pending.push(std::mem::replace(fst.as_mut(), Constant::Unit));
+            if !Arc::ptr_eq(fst, dummy) {
+                pending_arcs.push(std::mem::replace(fst, Arc::clone(dummy)));
             }
-            if !matches!(**snd, Constant::Unit) {
-                pending.push(std::mem::replace(snd.as_mut(), Constant::Unit));
+            if !Arc::ptr_eq(snd, dummy) {
+                pending_arcs.push(std::mem::replace(snd, Arc::clone(dummy)));
             }
         }
         Constant::Data(data) => drain_plutus_data(data),
@@ -464,31 +470,34 @@ impl Drop for Constant {
         ) {
             return;
         }
-        let mut pending = Vec::new();
-        detach_constant_children(self, &mut pending);
-        while let Some(mut child) = pending.pop() {
-            detach_constant_children(&mut child, &mut pending);
+        let mut pending_owned = Vec::new();
+        let mut pending_arcs = Vec::new();
+        detach_constant_children(self, &mut pending_owned, &mut pending_arcs);
+        loop {
+            if let Some(mut child) = pending_owned.pop() {
+                detach_constant_children(&mut child, &mut pending_owned, &mut pending_arcs);
+            } else if let Some(arc) = pending_arcs.pop() {
+                if let Ok(mut inner) = Arc::try_unwrap(arc) {
+                    detach_constant_children(&mut inner, &mut pending_owned, &mut pending_arcs);
+                }
+            } else {
+                break;
+            }
         }
     }
 }
 
 impl Clone for Constant {
     fn clone(&self) -> Self {
-        enum Frame<'a> {
-            Seq {
-                is_array: bool,
-                ty: Arc<Type>,
-                src: &'a [Constant],
-                next: usize,
-                out: Vec<Constant>,
-            },
-            Pair {
-                snd: &'a Constant,
-                fst_done: Option<Constant>,
-            },
+        struct SeqFrame<'a> {
+            is_array: bool,
+            ty: Arc<Type>,
+            src: &'a [Constant],
+            next: usize,
+            out: Vec<Constant>,
         }
 
-        fn clone_leaf_or_open(c: &Constant) -> Result<Constant, (&Constant, Frame<'_>)> {
+        fn clone_leaf_or_open(c: &Constant) -> Result<Constant, (&Constant, SeqFrame<'_>)> {
             match c {
                 Constant::Integer(i) => Ok(Constant::Integer(i.clone())),
                 Constant::ByteString(b) => Ok(Constant::ByteString(b.clone())),
@@ -500,12 +509,13 @@ impl Clone for Constant {
                 Constant::Bls12_381G2Element(g) => Ok(Constant::Bls12_381G2Element(g.clone())),
                 Constant::Bls12_381MlResult(m) => Ok(Constant::Bls12_381MlResult(m.clone())),
                 Constant::Value(v) => Ok(Constant::Value(v.clone())),
+                Constant::Pair(fst, snd) => Ok(Constant::Pair(Arc::clone(fst), Arc::clone(snd))),
                 Constant::List(ty, items) if items.is_empty() => {
                     Ok(Constant::List(Arc::clone(ty), Vec::new()))
                 }
                 Constant::List(ty, items) => Err((
                     &items[0],
-                    Frame::Seq {
+                    SeqFrame {
                         is_array: false,
                         ty: Arc::clone(ty),
                         src: items,
@@ -518,7 +528,7 @@ impl Clone for Constant {
                 }
                 Constant::Array(ty, items) => Err((
                     &items[0],
-                    Frame::Seq {
+                    SeqFrame {
                         is_array: true,
                         ty: Arc::clone(ty),
                         src: items,
@@ -526,17 +536,10 @@ impl Clone for Constant {
                         out: Vec::with_capacity(items.len()),
                     },
                 )),
-                Constant::Pair(fst, snd) => Err((
-                    fst.as_ref(),
-                    Frame::Pair {
-                        snd: snd.as_ref(),
-                        fst_done: None,
-                    },
-                )),
             }
         }
 
-        let mut stack: Vec<Frame<'_>> = Vec::new();
+        let mut stack: Vec<SeqFrame<'_>> = Vec::new();
         let mut cursor = self;
         loop {
             let mut value = match clone_leaf_or_open(cursor) {
@@ -551,14 +554,14 @@ impl Clone for Constant {
             loop {
                 match stack.last_mut() {
                     None => return value,
-                    Some(Frame::Seq { src, next, out, .. }) => {
+                    Some(SeqFrame { src, next, out, .. }) => {
                         out.push(value);
                         if *next < src.len() {
                             cursor = &src[*next];
                             *next += 1;
                             break;
                         }
-                        let Some(Frame::Seq {
+                        let Some(SeqFrame {
                             is_array, ty, out, ..
                         }) = stack.pop()
                         else {
@@ -569,21 +572,6 @@ impl Clone for Constant {
                         } else {
                             Constant::List(ty, out)
                         };
-                    }
-                    Some(Frame::Pair { snd, fst_done }) => {
-                        if fst_done.is_none() {
-                            *fst_done = Some(value);
-                            cursor = snd;
-                            break;
-                        }
-                        let Some(Frame::Pair {
-                            fst_done: Some(fst),
-                            ..
-                        }) = stack.pop()
-                        else {
-                            unreachable!()
-                        };
-                        value = Constant::Pair(Box::new(fst), Box::new(value));
                     }
                 }
             }
@@ -656,6 +644,7 @@ impl PartialEq for Constant {
     fn eq(&self, other: &Self) -> bool {
         let mut pending = vec![(self, other)];
         let mut type_eq_cache: Option<TypeEqCache<'_>> = None;
+        let mut seen_pairs: Option<HashSet<(*const Constant, *const Constant)>> = None;
         while let Some((left, right)) = pending.pop() {
             if std::ptr::eq(left, right) {
                 continue;
@@ -697,8 +686,19 @@ impl PartialEq for Constant {
                     pending.extend(lx.iter().rev().zip(rx.iter().rev()));
                 }
                 (Self::Pair(la, lb), Self::Pair(ra, rb)) => {
-                    pending.push((lb, rb));
-                    pending.push((la, ra));
+                    for (l, r) in [(lb, rb), (la, ra)] {
+                        if Arc::ptr_eq(l, r) {
+                            continue;
+                        }
+                        if (Arc::strong_count(l) > 1 || Arc::strong_count(r) > 1)
+                            && !seen_pairs
+                                .get_or_insert_with(HashSet::new)
+                                .insert((Arc::as_ptr(l), Arc::as_ptr(r)))
+                        {
+                            continue;
+                        }
+                        pending.push((l, r));
+                    }
                 }
                 (Self::Data(a), Self::Data(b)) => {
                     if a != b {
@@ -1067,5 +1067,42 @@ mod tests {
             format!("{:?}", DebugWithExpected(&arr_b, Some(&expected_arr_ty))),
             "Array([])"
         );
+    }
+
+    #[test]
+    fn shared_constant_pair_dag_clones_compares_and_drops_safely() {
+        fn build_const_dag(height: usize, leaf: Constant) -> Arc<Constant> {
+            let mut cur = Arc::new(leaf);
+            for _ in 0..height {
+                cur = Arc::new(Constant::Pair(Arc::clone(&cur), Arc::clone(&cur)));
+            }
+            cur
+        }
+
+        let dag_a = build_const_dag(40, Constant::Unit);
+        let dag_b = build_const_dag(40, Constant::Unit);
+        let dag_diff = build_const_dag(40, Constant::Bool(false));
+
+        let root_a = Constant::Pair(Arc::clone(&dag_a), Arc::clone(&dag_a));
+        let root_a_clone = root_a.clone();
+        match (&root_a, &root_a_clone) {
+            (Constant::Pair(fa, sa), Constant::Pair(fb, sb)) => {
+                assert!(Arc::ptr_eq(fa, fb));
+                assert!(Arc::ptr_eq(sa, sb));
+            }
+            _ => unreachable!(),
+        }
+
+        assert_eq!(root_a, root_a_clone);
+        assert_eq!(dag_a, dag_b);
+        assert_ne!(dag_a, dag_diff);
+
+        // Dropping one copy keeps shared halves alive; dropping the last copy
+        // unwraps and frees the DAG without exponential traversal or recursion.
+        let strong_before = Arc::strong_count(&dag_a);
+        drop(root_a_clone);
+        assert_eq!(Arc::strong_count(&dag_a), strong_before - 2);
+        drop(root_a);
+        assert_eq!(Arc::strong_count(&dag_a), 1);
     }
 }

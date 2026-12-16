@@ -6,6 +6,7 @@ use dashu_int::{IBig, UBig};
 use pallas_codec::MAX_DECODE_DEPTH;
 use pallas_codec::flat::en::Encoder;
 use pallas_codec::minicbor;
+use pallas_codec::utils::MaybeIndefArray;
 use pallas_plutus::uplc::flat::{
     DecodeError, MAX_CONSTR_FIELDS, MAX_TYPE_HEADER_SIZE, ScopeCheckMode, check_scope,
     decode_program, decode_program_unrestricted, decode_script,
@@ -13,6 +14,7 @@ use pallas_plutus::uplc::flat::{
 use pallas_plutus::uplc::{
     Constant, DefaultFunction, Language, Program, ProtocolVersion, Term, Type,
 };
+use pallas_primitives::{BigInt, BoundedBytes, Constr, Int, PlutusData};
 
 use common::{ExpectedResult, load_conformance_cases};
 
@@ -304,6 +306,41 @@ fn cbor_envelope_rejects_indefinite_bytes_and_handles_trailing_bytes() {
             Err(DecodeError::TrailingFlatData)
         );
     }
+
+    // `decode_script` enforces language and protocol availability rules.
+    let v1_unavail_builtin = wrap_cbor_bytes(&builtin_program(DefaultFunction::SerialiseData));
+    assert_eq!(
+        decode_script(&v1_unavail_builtin, Language::V1, PV10),
+        Err(DecodeError::UnavailableBuiltin {
+            builtin: DefaultFunction::SerialiseData,
+            language: Language::V1,
+            protocol: PV10,
+        })
+    );
+    assert_eq!(
+        decode_script(&v1_unavail_builtin, Language::V1, PV11),
+        Ok(Program {
+            version: (1, 0, 0),
+            term: Term::Builtin(DefaultFunction::SerialiseData),
+        })
+    );
+
+    let v110_script = wrap_cbor_bytes(&simple_error_program((1, 1, 0)));
+    assert_eq!(
+        decode_script(&v110_script, Language::V2, PV10),
+        Err(DecodeError::UnsupportedProgramVersion {
+            version: (1, 1, 0),
+            language: Language::V2,
+            protocol: PV10,
+        })
+    );
+    assert_eq!(
+        decode_script(&v110_script, Language::V2, PV11),
+        Ok(Program {
+            version: (1, 1, 0),
+            term: Term::Error,
+        })
+    );
 }
 
 #[test]
@@ -427,16 +464,13 @@ fn program_version_and_term_form_availability() {
         w.bit(false);
         w.finish()
     };
-    assert!(decode_program(&build_constr_fields(MAX_CONSTR_FIELDS), Language::V3, PV11).is_ok());
+    assert_eq!(MAX_CONSTR_FIELDS, 1024);
+    assert!(decode_program(&build_constr_fields(1024), Language::V3, PV11).is_ok());
     assert_eq!(
-        decode_program(
-            &build_constr_fields(MAX_CONSTR_FIELDS + 1),
-            Language::V3,
-            PV11
-        ),
+        decode_program(&build_constr_fields(1025), Language::V3, PV11),
         Err(DecodeError::TooManyConstrFields {
-            count: MAX_CONSTR_FIELDS + 1,
-            max: MAX_CONSTR_FIELDS,
+            count: 1025,
+            max: 1024,
         })
     );
 
@@ -549,6 +583,37 @@ fn constant_type_availability_bls_and_header_size() {
         }
         assert!(decode_program(&empty_array, lang, PV11).is_ok());
         assert!(decode_program(&empty_value, lang, PV11).is_ok());
+    }
+
+    // Type availability inside both halves of `pair`: `pair integer value` and `pair value integer`.
+    let mut pair_int_val = FlatWriter::new();
+    pair_int_val
+        .version(1, 0, 0)
+        .bits(4, 4)
+        .type_tags(&[7, 7, 6, 0, 13])
+        .integer(&IBig::from(0))
+        .bit(false);
+    let pair_int_val = pair_int_val.finish();
+
+    let mut pair_val_int = FlatWriter::new();
+    pair_val_int
+        .version(1, 0, 0)
+        .bits(4, 4)
+        .type_tags(&[7, 7, 6, 13, 0])
+        .bit(false)
+        .integer(&IBig::from(0));
+    let pair_val_int = pair_val_int.finish();
+
+    for flat in [&pair_int_val, &pair_val_int] {
+        assert_eq!(
+            decode_program(flat, Language::V3, PV10),
+            Err(DecodeError::UnavailableConstantType {
+                ty: Type::Value,
+                language: Language::V3,
+                protocol: PV10,
+            })
+        );
+        assert!(decode_program(flat, Language::V3, PV11).is_ok());
     }
 
     // Empty list of BLS12-381 G1/G2/MlResult:
@@ -744,7 +809,12 @@ fn value_constant_validates_cip153_invariants() {
         Err(DecodeError::InvalidValue(_))
     ));
 
-    // Non-ascending tokens.
+    // Non-ascending tokens (duplicate and descending).
+    let dup_token = encode_value_prog(&[(b"a", &[(b"t", IBig::from(1)), (b"t", IBig::from(2))])]);
+    assert!(matches!(
+        decode_program(&dup_token, Language::V3, PV11),
+        Err(DecodeError::InvalidValue(_))
+    ));
     let desc_token = encode_value_prog(&[(b"a", &[(b"z", IBig::from(1)), (b"a", IBig::from(2))])]);
     assert!(matches!(
         decode_program(&desc_token, Language::V3, PV11),
@@ -821,6 +891,126 @@ fn data_constant_respects_plutus_data_depth_cap_on_2mib_stack() {
             decode_program(&bad_cbor, Language::V3, PV11),
             Err(DecodeError::InvalidPlutusData(_))
         ));
+
+        // 65-byte definite byte string, indefinite chunk, and bignum payloads are rejected.
+        let mut def_65 = vec![0x58, 0x41];
+        def_65.extend_from_slice(&[0xaa; 65]);
+        assert!(matches!(
+            decode_program(&encode_data_prog(&def_65), Language::V3, PV11),
+            Err(DecodeError::InvalidPlutusData(_))
+        ));
+
+        let mut indef_65 = vec![0x5f, 0x58, 0x41];
+        indef_65.extend_from_slice(&[0xaa; 65]);
+        indef_65.push(0xff);
+        assert!(matches!(
+            decode_program(&encode_data_prog(&indef_65), Language::V3, PV11),
+            Err(DecodeError::InvalidPlutusData(_))
+        ));
+
+        let mut pos_bignum_65 = vec![0xc2, 0x58, 0x41];
+        pos_bignum_65.extend_from_slice(&[0x01; 65]);
+        assert!(matches!(
+            decode_program(&encode_data_prog(&pos_bignum_65), Language::V3, PV11),
+            Err(DecodeError::InvalidPlutusData(_))
+        ));
+
+        let mut neg_bignum_65 = vec![0xc3, 0x58, 0x41];
+        neg_bignum_65.extend_from_slice(&[0x01; 65]);
+        assert!(matches!(
+            decode_program(&encode_data_prog(&neg_bignum_65), Language::V3, PV11),
+            Err(DecodeError::InvalidPlutusData(_))
+        ));
+
+        // Deeply nested invalid leaf drops safely on a 2 MiB stack.
+        let mut deep_65 = vec![0x81; MAX_DECODE_DEPTH - 1];
+        deep_65.extend_from_slice(&def_65);
+        assert!(matches!(
+            decode_program(&encode_data_prog(&deep_65), Language::V3, PV11),
+            Err(DecodeError::InvalidPlutusData(_))
+        ));
+
+        // 64-byte definite string and indefinite string with <= 64-byte chunks are accepted.
+        let mut def_64 = vec![0x58, 0x40];
+        def_64.extend_from_slice(&[0xbb; 64]);
+        let prog_64 = decode_program(&encode_data_prog(&def_64), Language::V3, PV11)
+            .expect("64-byte definite PlutusData byte string");
+        assert_eq!(
+            prog_64.term,
+            Term::Constant(Arc::new(Constant::Data(PlutusData::BoundedBytes(
+                BoundedBytes::from(vec![0xbb; 64])
+            ))))
+        );
+
+        let mut indef_64_plus_1 = vec![0x5f, 0x58, 0x40];
+        indef_64_plus_1.extend_from_slice(&[0xcc; 64]);
+        indef_64_plus_1.extend_from_slice(&[0x41, 0x00, 0xff]);
+        let prog_indef = decode_program(&encode_data_prog(&indef_64_plus_1), Language::V3, PV11)
+            .expect("65-byte indefinite PlutusData byte string in <=64-byte chunks");
+        let mut expected_bytes = vec![0xcc; 64];
+        expected_bytes.push(0x00);
+        assert_eq!(
+            prog_indef.term,
+            Term::Constant(Arc::new(Constant::Data(PlutusData::BoundedBytes(
+                BoundedBytes::from(expected_bytes)
+            ))))
+        );
+
+        // Trailing bytes after the CBOR item inside the data payload are tolerated.
+        let mut with_trailing_invalid = def_64;
+        with_trailing_invalid.extend_from_slice(&def_65);
+        assert!(
+            decode_program(
+                &encode_data_prog(&with_trailing_invalid),
+                Language::V3,
+                PV11
+            )
+            .is_ok()
+        );
+
+        // Non-minimal bignum tags (2 and 3) are rejected; minimal 0xc2/0xc3 and
+        // non-minimal constr tags, integers, and lengths remain accepted.
+        assert!(matches!(
+            decode_program(
+                &encode_data_prog(&[0xd8, 0x02, 0x41, 0x01]),
+                Language::V3,
+                PV11
+            ),
+            Err(DecodeError::InvalidPlutusData(_))
+        ));
+        assert!(matches!(
+            decode_program(
+                &encode_data_prog(&[0xd8, 0x03, 0x41, 0x01]),
+                Language::V3,
+                PV11
+            ),
+            Err(DecodeError::InvalidPlutusData(_))
+        ));
+        assert_eq!(
+            decode_program(&encode_data_prog(&[0xc2, 0x41, 0x01]), Language::V3, PV11)
+                .expect("minimal pos bignum tag")
+                .term,
+            Term::Constant(Arc::new(Constant::Data(PlutusData::BigInt(
+                BigInt::BigUInt(BoundedBytes::from(vec![0x01]))
+            ))))
+        );
+        assert_eq!(
+            decode_program(&encode_data_prog(&[0xc3, 0x41, 0x01]), Language::V3, PV11)
+                .expect("minimal neg bignum tag")
+                .term,
+            Term::Constant(Arc::new(Constant::Data(PlutusData::BigInt(
+                BigInt::BigNInt(BoundedBytes::from(vec![0x01]))
+            ))))
+        );
+        // Non-minimal constr tag 121 (d9 00 79), integer 1 (18 01), and 1-byte string (59 00 01 2a).
+        assert!(
+            decode_program(
+                &encode_data_prog(&[0xd9, 0x00, 0x79, 0x82, 0x18, 0x01, 0x59, 0x00, 0x01, 0x2a]),
+                Language::V3,
+                PV11
+            )
+            .is_ok()
+        );
     });
 }
 
@@ -934,4 +1124,244 @@ fn scope_check_modes_handle_constr_and_case() {
         check_scope(&case_free, ScopeCheckMode::NoCaseConstr),
         Ok(())
     );
+
+    let apply_arg_free = Term::Apply {
+        function: Arc::new(Term::Error),
+        argument: Arc::new(Term::Var(1)),
+    };
+    assert_eq!(
+        check_scope(&apply_arg_free, ScopeCheckMode::Full),
+        Err(DecodeError::FreeVariable { index: 1, depth: 0 })
+    );
+    assert_eq!(
+        check_scope(&apply_arg_free, ScopeCheckMode::NoCaseConstr),
+        Err(DecodeError::FreeVariable { index: 1, depth: 0 })
+    );
+
+    let apply_fn_free = Term::Apply {
+        function: Arc::new(Term::Var(1)),
+        argument: Arc::new(Term::Error),
+    };
+    assert_eq!(
+        check_scope(&apply_fn_free, ScopeCheckMode::Full),
+        Err(DecodeError::FreeVariable { index: 1, depth: 0 })
+    );
+
+    let case_branch_free = Term::Case {
+        scrutinee: Arc::new(Term::Error),
+        branches: vec![Arc::new(Term::Var(1))],
+    };
+    assert_eq!(
+        check_scope(&case_branch_free, ScopeCheckMode::Full),
+        Err(DecodeError::FreeVariable { index: 1, depth: 0 })
+    );
+
+    let lam_case_branch_bound = Term::Lambda(Arc::new(case_branch_free));
+    assert_eq!(
+        check_scope(&lam_case_branch_bound, ScopeCheckMode::Full),
+        Ok(())
+    );
+}
+
+#[test]
+fn decodes_terms_and_constants_faithfully() {
+    let data_value = PlutusData::Constr(Constr {
+        tag: 121,
+        any_constructor: None,
+        fields: MaybeIndefArray::Def(vec![
+            PlutusData::BigInt(BigInt::Int(Int::from(7))),
+            PlutusData::BoundedBytes(BoundedBytes::from(vec![0xde, 0xad])),
+        ]),
+    });
+    let data_cbor = minicbor::to_vec(&data_value).expect("encode PlutusData");
+
+    // Program 1.1.0 with distinguishable Delay/Force, Constr(tag=7, 2 fields),
+    // Case(2 branches), list integer [1, 2], array integer [10, 20],
+    // pair bool string (true, "hello"), string "plutus", bool false, and data.
+    let mut w = FlatWriter::new();
+    w.version(1, 1, 0)
+        // Delay(Force(Lambda(Case { scrutinee, branches })))
+        .bits(4, 1) // Delay
+        .bits(4, 5) // Force
+        .bits(4, 2) // Lambda
+        .bits(4, 9) // Case
+        // scrutinee: Constr { tag: 7, fields: [Var(1), con list integer [1, 2]] }
+        .bits(4, 8)
+        .nat_u64(7)
+        .bit(true)
+        .bits(4, 0)
+        .nat_u64(1)
+        .bit(true)
+        .bits(4, 4)
+        .type_tags(&[7, 5, 0])
+        .bit(true)
+        .integer(&IBig::from(1))
+        .bit(true)
+        .integer(&IBig::from(2))
+        .bit(false)
+        .bit(false) // end constr fields
+        // branch 0: con pair bool string (true, "hello")
+        .bit(true)
+        .bits(4, 4)
+        .type_tags(&[7, 7, 6, 4, 2])
+        .bit(true)
+        .bytes(b"hello")
+        // branch 1: Constr { tag: 3, fields: [array integer [10, 20], string "plutus", bool false, data] }
+        .bit(true)
+        .bits(4, 8)
+        .nat_u64(3)
+        // field 0: array integer [10, 20]
+        .bit(true)
+        .bits(4, 4)
+        .type_tags(&[7, 12, 0])
+        .bit(true)
+        .integer(&IBig::from(10))
+        .bit(true)
+        .integer(&IBig::from(20))
+        .bit(false)
+        // field 1: string "plutus"
+        .bit(true)
+        .bits(4, 4)
+        .type_tags(&[2])
+        .bytes(b"plutus")
+        // field 2: bool false
+        .bit(true)
+        .bits(4, 4)
+        .type_tags(&[4])
+        .bit(false)
+        // field 3: data
+        .bit(true)
+        .bits(4, 4)
+        .type_tags(&[8])
+        .bytes(&data_cbor)
+        .bit(false) // end branch 1 constr fields
+        .bit(false); // end case branches
+
+    let decoded = decode_program(&w.finish(), Language::V3, PV11).expect("decode program");
+    assert_eq!(
+        decoded,
+        Program {
+            version: (1, 1, 0),
+            term: Term::Delay(Arc::new(Term::Force(Arc::new(Term::Lambda(Arc::new(
+                Term::Case {
+                    scrutinee: Arc::new(Term::Constr {
+                        tag: 7,
+                        fields: vec![
+                            Arc::new(Term::Var(1)),
+                            Arc::new(Term::Constant(Arc::new(Constant::List(
+                                Arc::new(Type::Integer),
+                                vec![
+                                    Constant::Integer(IBig::from(1)),
+                                    Constant::Integer(IBig::from(2)),
+                                ],
+                            )))),
+                        ],
+                    }),
+                    branches: vec![
+                        Arc::new(Term::Constant(Arc::new(Constant::Pair(
+                            Arc::new(Constant::Bool(true)),
+                            Arc::new(Constant::String("hello".into())),
+                        )))),
+                        Arc::new(Term::Constr {
+                            tag: 3,
+                            fields: vec![
+                                Arc::new(Term::Constant(Arc::new(Constant::Array(
+                                    Arc::new(Type::Integer),
+                                    vec![
+                                        Constant::Integer(IBig::from(10)),
+                                        Constant::Integer(IBig::from(20)),
+                                    ],
+                                )))),
+                                Arc::new(Term::Constant(Arc::new(Constant::String(
+                                    "plutus".into()
+                                )))),
+                                Arc::new(Term::Constant(Arc::new(Constant::Bool(false)))),
+                                Arc::new(Term::Constant(Arc::new(Constant::Data(data_value)))),
+                            ],
+                        }),
+                    ],
+                }
+            )))))),
+        }
+    );
+}
+
+#[test]
+fn all_unit_pair_subtrees_are_shared_across_sequence_elements() {
+    // `list` of a balanced 8-unit pair tree (31 type tags: 7 pair applications + 8 units).
+    // A 16,383-byte input encodes ~130,000 zero-bit elements; sharing avoids
+    // rebuilding the pair tree per element.
+    fn push_unit_pair_tree(tags: &mut Vec<u8>, depth: usize) {
+        if depth == 0 {
+            tags.push(3); // unit
+        } else {
+            tags.extend_from_slice(&[7, 7, 6]);
+            push_unit_pair_tree(tags, depth - 1);
+            push_unit_pair_tree(tags, depth - 1);
+        }
+    }
+
+    let mut list_tags = vec![7, 5]; // list (...)
+    push_unit_pair_tree(&mut list_tags, 3); // 7*3 + 8 = 29 tags -> total 31 tags
+    assert_eq!(list_tags.len(), 31);
+
+    const COUNT: usize = 130_000;
+    let mut w = FlatWriter::new();
+    w.version(1, 0, 0).bits(4, 4).type_tags(&list_tags);
+    for _ in 0..COUNT {
+        w.bit(true);
+    }
+    w.bit(false);
+    let flat = w.finish();
+    assert!(flat.len() <= 16_384);
+
+    let prog = decode_program(&flat, Language::V3, PV10).expect("decode large unit-pair list");
+    match &prog.term {
+        Term::Constant(c) => match c.as_ref() {
+            Constant::List(_, items) => {
+                assert_eq!(items.len(), COUNT);
+                let (Constant::Pair(f0, s0), Constant::Pair(f1, s1), Constant::Pair(fl, sl)) =
+                    (&items[0], &items[1], &items[COUNT - 1])
+                else {
+                    panic!("expected Constant::Pair items");
+                };
+                assert!(Arc::ptr_eq(f0, f1));
+                assert!(Arc::ptr_eq(s0, s1));
+                assert!(Arc::ptr_eq(f0, fl));
+                assert!(Arc::ptr_eq(s0, sl));
+            }
+            other => panic!("expected Constant::List, got {other:?}"),
+        },
+        other => panic!("expected Term::Constant, got {other:?}"),
+    }
+
+    // Mixed element type `pair (pair unit unit) bool`: the all-unit first half is shared.
+    let mut mixed_w = FlatWriter::new();
+    mixed_w
+        .version(1, 0, 0)
+        .bits(4, 4)
+        .type_tags(&[7, 5, 7, 7, 6, 7, 7, 6, 3, 3, 4])
+        .bit(true)
+        .bit(true)
+        .bit(true)
+        .bit(false)
+        .bit(false);
+    let mixed_prog =
+        decode_program(&mixed_w.finish(), Language::V3, PV10).expect("decode mixed pair list");
+    match &mixed_prog.term {
+        Term::Constant(c) => match c.as_ref() {
+            Constant::List(_, items) => {
+                assert_eq!(items.len(), 2);
+                let (Constant::Pair(f0, s0), Constant::Pair(f1, s1)) = (&items[0], &items[1])
+                else {
+                    panic!("expected Constant::Pair items");
+                };
+                assert!(Arc::ptr_eq(f0, f1));
+                assert_eq!(s0.as_ref(), &Constant::Bool(true));
+                assert_eq!(s1.as_ref(), &Constant::Bool(false));
+            }
+            other => panic!("expected Constant::List, got {other:?}"),
+        },
+        other => panic!("expected Term::Constant, got {other:?}"),
+    }
 }

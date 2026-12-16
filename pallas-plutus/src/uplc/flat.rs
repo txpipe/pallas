@@ -6,8 +6,8 @@
 //! and the Conway-era availability tables from
 //! `PlutusLedgerApi.Common.Versions` (Plutus tag `1.73.0.0`).
 
-use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, LazyLock};
 
 use dashu_int::ops::BitTest;
 use dashu_int::{IBig, UBig};
@@ -733,6 +733,99 @@ fn parse_type_tags(tags: &[u8]) -> Result<Arc<Type>, DecodeError> {
     }
 }
 
+/// Maximum byte length of a definite byte string, indefinite byte string chunk,
+/// or bignum payload inside a `data` constant (`data-cbor.tex` `dBlock`).
+const MAX_PLUTUS_DATA_BYTES_LEN: u64 = 64;
+
+fn unit_constant() -> Arc<Constant> {
+    static UNIT: LazyLock<Arc<Constant>> = LazyLock::new(|| Arc::new(Constant::Unit));
+    Arc::clone(&UNIT)
+}
+
+/// Precomputes shared `Constant` values for every all-`unit` subtree of `root`
+/// (`unit` and `pair` trees whose leaves are all `unit`), which consume zero
+/// flat input bits.
+fn collect_all_unit_subtrees(root: &Type) -> HashMap<*const Type, Arc<Constant>> {
+    let mut results: HashMap<*const Type, Option<Arc<Constant>>> = HashMap::new();
+    let mut stack: Vec<(&Type, bool)> = vec![(root, false)];
+
+    while let Some((ty, expanded)) = stack.pop() {
+        let key = ty as *const Type;
+        if results.contains_key(&key) {
+            continue;
+        }
+        if !expanded {
+            match ty {
+                Type::Unit => {
+                    results.insert(key, Some(unit_constant()));
+                }
+                Type::Pair(fst, snd) => {
+                    stack.push((ty, true));
+                    stack.push((snd, false));
+                    stack.push((fst, false));
+                }
+                Type::List(elem) | Type::Array(elem) => {
+                    results.insert(key, None);
+                    stack.push((elem, false));
+                }
+                Type::Integer
+                | Type::ByteString
+                | Type::String
+                | Type::Bool
+                | Type::Data
+                | Type::Bls12_381G1Element
+                | Type::Bls12_381G2Element
+                | Type::Bls12_381MlResult
+                | Type::Value => {
+                    results.insert(key, None);
+                }
+            }
+        } else if let Type::Pair(fst, snd) = ty {
+            let fst_key = fst.as_ref() as *const Type;
+            let snd_key = snd.as_ref() as *const Type;
+            let pair = match (
+                results.get(&fst_key).and_then(Option::as_ref),
+                results.get(&snd_key).and_then(Option::as_ref),
+            ) {
+                (Some(f), Some(s)) => Some(Arc::new(Constant::Pair(Arc::clone(f), Arc::clone(s)))),
+                _ => None,
+            };
+            results.insert(key, pair);
+        }
+    }
+
+    results
+        .into_iter()
+        .filter_map(|(k, v)| v.map(|arc| (k, arc)))
+        .collect()
+}
+
+enum DecodedConst {
+    Owned(Constant),
+    Shared(Arc<Constant>),
+}
+
+impl DecodedConst {
+    fn into_constant(self) -> Constant {
+        match self {
+            Self::Owned(c) => c,
+            Self::Shared(arc) => match arc.as_ref() {
+                Constant::Unit => Constant::Unit,
+                Constant::Pair(f, s) => Constant::Pair(Arc::clone(f), Arc::clone(s)),
+                other => other.clone(),
+            },
+        }
+    }
+
+    fn into_arc(self) -> Arc<Constant> {
+        match self {
+            Self::Owned(Constant::Unit) => unit_constant(),
+            Self::Owned(c) => Arc::new(c),
+            Self::Shared(arc) => arc,
+        }
+    }
+}
+
 enum ConstFrame<'a> {
     Seq {
         is_array: bool,
@@ -743,27 +836,28 @@ enum ConstFrame<'a> {
         snd_ty: &'a Arc<Type>,
     },
     PairSnd {
-        fst: Constant,
+        fst: Arc<Constant>,
     },
 }
 
 fn decode_constant(d: &mut Decoder<'_>, root_ty: &Arc<Type>) -> Result<Constant, DecodeError> {
     let mut frames: Vec<ConstFrame<'_>> = Vec::new();
+    let mut unit_cache: Option<HashMap<*const Type, Arc<Constant>>> = None;
     let mut cur_ty = root_ty;
 
     loop {
         let mut value = match cur_ty.as_ref() {
-            Type::Integer => Constant::Integer(decode_integer(d)?),
-            Type::ByteString => Constant::ByteString(d.bytes()?),
+            Type::Integer => DecodedConst::Owned(Constant::Integer(decode_integer(d)?)),
+            Type::ByteString => DecodedConst::Owned(Constant::ByteString(d.bytes()?)),
             Type::String => {
                 let text = String::from_utf8(d.bytes()?)
                     .map_err(|err| DecodeError::InvalidUtf8(err.to_string()))?;
-                Constant::String(text)
+                DecodedConst::Owned(Constant::String(text))
             }
-            Type::Unit => Constant::Unit,
-            Type::Bool => Constant::Bool(d.bit()?),
-            Type::Data => Constant::Data(decode_plutus_data(&d.bytes()?)?),
-            Type::Value => Constant::Value(decode_value(d)?),
+            Type::Unit => DecodedConst::Shared(unit_constant()),
+            Type::Bool => DecodedConst::Owned(Constant::Bool(d.bit()?)),
+            Type::Data => DecodedConst::Owned(decode_plutus_data(&d.bytes()?)?),
+            Type::Value => DecodedConst::Owned(Constant::Value(decode_value(d)?)),
             Type::Bls12_381G1Element | Type::Bls12_381G2Element | Type::Bls12_381MlResult => {
                 return Err(DecodeError::UnserialisableConstantType(
                     cur_ty.as_ref().clone(),
@@ -772,6 +866,9 @@ fn decode_constant(d: &mut Decoder<'_>, root_ty: &Arc<Type>) -> Result<Constant,
             Type::List(elem_ty) | Type::Array(elem_ty) => {
                 let is_array = matches!(cur_ty.as_ref(), Type::Array(_));
                 if d.bit()? {
+                    if unit_cache.is_none() {
+                        unit_cache = Some(collect_all_unit_subtrees(root_ty));
+                    }
                     frames.push(ConstFrame::Seq {
                         is_array,
                         elem_ty,
@@ -780,28 +877,35 @@ fn decode_constant(d: &mut Decoder<'_>, root_ty: &Arc<Type>) -> Result<Constant,
                     cur_ty = elem_ty;
                     continue;
                 }
-                if is_array {
+                DecodedConst::Owned(if is_array {
                     Constant::Array(Arc::clone(elem_ty), Vec::new())
                 } else {
                     Constant::List(Arc::clone(elem_ty), Vec::new())
-                }
+                })
             }
             Type::Pair(fst_ty, snd_ty) => {
-                frames.push(ConstFrame::PairFst { snd_ty });
-                cur_ty = fst_ty;
-                continue;
+                if let Some(shared) = unit_cache
+                    .as_ref()
+                    .and_then(|cache| cache.get(&(cur_ty.as_ref() as *const Type)))
+                {
+                    DecodedConst::Shared(Arc::clone(shared))
+                } else {
+                    frames.push(ConstFrame::PairFst { snd_ty });
+                    cur_ty = fst_ty;
+                    continue;
+                }
             }
         };
 
         loop {
             match frames.pop() {
-                None => return Ok(value),
+                None => return Ok(value.into_constant()),
                 Some(ConstFrame::Seq {
                     is_array,
                     elem_ty,
                     mut items,
                 }) => {
-                    items.push(value);
+                    items.push(value.into_constant());
                     if d.bit()? {
                         frames.push(ConstFrame::Seq {
                             is_array,
@@ -811,34 +915,163 @@ fn decode_constant(d: &mut Decoder<'_>, root_ty: &Arc<Type>) -> Result<Constant,
                         cur_ty = elem_ty;
                         break;
                     }
-                    value = if is_array {
+                    value = DecodedConst::Owned(if is_array {
                         Constant::Array(Arc::clone(elem_ty), items)
                     } else {
                         Constant::List(Arc::clone(elem_ty), items)
-                    };
+                    });
                 }
                 Some(ConstFrame::PairFst { snd_ty }) => {
-                    frames.push(ConstFrame::PairSnd { fst: value });
+                    frames.push(ConstFrame::PairSnd {
+                        fst: value.into_arc(),
+                    });
                     cur_ty = snd_ty;
                     break;
                 }
                 Some(ConstFrame::PairSnd { fst }) => {
-                    value = Constant::Pair(Box::new(fst), Box::new(value));
+                    value = DecodedConst::Owned(Constant::Pair(fst, value.into_arc()));
                 }
             }
         }
     }
 }
 
-fn decode_plutus_data(bytes: &[u8]) -> Result<PlutusData, DecodeError> {
-    minicbor::decode::<PlutusData>(bytes).map_err(|err| {
+fn decode_plutus_data(bytes: &[u8]) -> Result<Constant, DecodeError> {
+    let mut decoder = minicbor::Decoder::new(bytes);
+    let data = decoder.decode::<PlutusData>().map_err(|err| {
         let message = err.to_string();
         if message.contains("decode depth limit") {
             DecodeError::TooDeep
         } else {
             DecodeError::InvalidPlutusData(message)
         }
-    })
+    })?;
+    // Wrap in `Constant::Data` before validation so any error path drops deep
+    // `PlutusData` iteratively via `Constant::drop`.
+    let consumed = &bytes[..decoder.position()];
+    let constant = Constant::Data(data);
+    validate_plutus_data_cbor(consumed)?;
+    Ok(constant)
+}
+
+fn read_cbor_head(bytes: &[u8], pos: usize) -> Result<(u8, u8, u64, usize), DecodeError> {
+    let first = *bytes
+        .get(pos)
+        .ok_or_else(|| DecodeError::InvalidPlutusData("unexpected end of CBOR".into()))?;
+    let major = first >> 5;
+    let ai = first & 0x1f;
+    let (arg, head_len) = match ai {
+        0..=23 => (u64::from(ai), 1usize),
+        24 => {
+            let b = *bytes
+                .get(pos + 1)
+                .ok_or_else(|| DecodeError::InvalidPlutusData("truncated CBOR head".into()))?;
+            (u64::from(b), 2)
+        }
+        25 => {
+            let slice: [u8; 2] = bytes
+                .get(pos + 1..pos + 3)
+                .and_then(|s| s.try_into().ok())
+                .ok_or_else(|| DecodeError::InvalidPlutusData("truncated CBOR head".into()))?;
+            (u64::from(u16::from_be_bytes(slice)), 3)
+        }
+        26 => {
+            let slice: [u8; 4] = bytes
+                .get(pos + 1..pos + 5)
+                .and_then(|s| s.try_into().ok())
+                .ok_or_else(|| DecodeError::InvalidPlutusData("truncated CBOR head".into()))?;
+            (u64::from(u32::from_be_bytes(slice)), 5)
+        }
+        27 => {
+            let slice: [u8; 8] = bytes
+                .get(pos + 1..pos + 9)
+                .and_then(|s| s.try_into().ok())
+                .ok_or_else(|| DecodeError::InvalidPlutusData("truncated CBOR head".into()))?;
+            (u64::from_be_bytes(slice), 9)
+        }
+        31 => (0, 1),
+        _ => {
+            return Err(DecodeError::InvalidPlutusData(format!(
+                "invalid CBOR additional info: {ai}"
+            )));
+        }
+    };
+    Ok((major, ai, arg, head_len))
+}
+
+/// Validates ledger CBOR rules linearly over the bytes consumed by `PlutusData`:
+/// byte-string leaves/chunks/bignum payloads at most 64 bytes (`dBlock`), and
+/// bignum tags 2 and 3 encoded in one byte (`0xc2`/`0xc3`). The spec prose
+/// allows non-minimal tag heads, while the Haskell reference (`cborg`'s token
+/// table) recognises only `0xc2`/`0xc3` as bignums and rejects longer heads.
+fn validate_plutus_data_cbor(consumed: &[u8]) -> Result<(), DecodeError> {
+    let mut pos = 0usize;
+    while pos < consumed.len() {
+        let (major, ai, arg, head_len) = read_cbor_head(consumed, pos)?;
+        match major {
+            0 | 1 => {
+                if ai == 31 {
+                    return Err(DecodeError::InvalidPlutusData(
+                        "indefinite-length integer".into(),
+                    ));
+                }
+                pos = pos
+                    .checked_add(head_len)
+                    .ok_or_else(|| DecodeError::InvalidPlutusData("CBOR offset overflow".into()))?;
+            }
+            2 => {
+                if ai == 31 {
+                    pos += 1;
+                } else {
+                    if arg > MAX_PLUTUS_DATA_BYTES_LEN {
+                        return Err(DecodeError::InvalidPlutusData(format!(
+                            "byte string length {arg} exceeds maximum {MAX_PLUTUS_DATA_BYTES_LEN}"
+                        )));
+                    }
+                    pos = pos
+                        .checked_add(head_len)
+                        .and_then(|p| p.checked_add(arg as usize))
+                        .ok_or_else(|| {
+                            DecodeError::InvalidPlutusData("CBOR byte string out of bounds".into())
+                        })?;
+                    if pos > consumed.len() {
+                        return Err(DecodeError::InvalidPlutusData(
+                            "truncated CBOR byte string".into(),
+                        ));
+                    }
+                }
+            }
+            4 | 5 => {
+                pos = pos
+                    .checked_add(head_len)
+                    .ok_or_else(|| DecodeError::InvalidPlutusData("CBOR offset overflow".into()))?;
+            }
+            6 => {
+                if ai == 31 {
+                    return Err(DecodeError::InvalidPlutusData(
+                        "indefinite-length tag".into(),
+                    ));
+                }
+                if (arg == 2 || arg == 3) && head_len > 1 {
+                    return Err(DecodeError::InvalidPlutusData(format!(
+                        "non-minimal CBOR tag {arg} for bignum"
+                    )));
+                }
+                pos = pos
+                    .checked_add(head_len)
+                    .ok_or_else(|| DecodeError::InvalidPlutusData("CBOR offset overflow".into()))?;
+            }
+            7 if ai == 31 => {
+                pos += 1;
+            }
+            _ => {
+                return Err(DecodeError::InvalidPlutusData(format!(
+                    "unexpected CBOR major type {major} (ai={ai})"
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn decode_value(d: &mut Decoder<'_>) -> Result<Value, DecodeError> {
