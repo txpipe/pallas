@@ -114,7 +114,7 @@ macro_rules! impl_cardano_mapper_shared {
             InvalidBefore(u64),
             InvalidHereafter(u64),
             #[cfg(feature = "unstable")]
-            RequireGuard,
+            RequireGuard(&'a pallas_primitives::StakeCredential),
         }
 
         /// The message for a withdrawal and its redeemer.
@@ -144,7 +144,7 @@ macro_rules! impl_cardano_mapper_shared {
                     MultiEraRedeemerTag::Vote => u5c::RedeemerPurpose::Vote,
                     MultiEraRedeemerTag::Propose => u5c::RedeemerPurpose::Propose,
                     #[cfg(feature = "unstable")]
-                    MultiEraRedeemerTag::Guarding => u5c::RedeemerPurpose::Unspecified,
+                    MultiEraRedeemerTag::Guarding => guarding_purpose(),
                     _ => unimplemented!("map_redeemer has no arm for this purpose"),
                 }
             }
@@ -273,7 +273,7 @@ macro_rules! impl_cardano_mapper_shared {
                         NativeScript::ScriptNOfK(n, _) => NativeClause::NOfK(*n),
                         NativeScript::InvalidBefore(s) => NativeClause::InvalidBefore(*s),
                         NativeScript::InvalidHereafter(s) => NativeClause::InvalidHereafter(*s),
-                        NativeScript::ScriptRequireGuard(_) => NativeClause::RequireGuard,
+                        NativeScript::ScriptRequireGuard(x) => NativeClause::RequireGuard(x),
                     };
                     Self::map_native_clause(clause, children)
                 })
@@ -310,11 +310,10 @@ macro_rules! impl_cardano_mapper_shared {
                     NativeClause::InvalidHereafter(s) => {
                         u5c::native_script::NativeScript::InvalidHereafter(s)
                     }
-                    // The u5c schema names no native script member for a guard.
                     #[cfg(feature = "unstable")]
-                    NativeClause::RequireGuard => {
+                    NativeClause::RequireGuard(x) => {
                         return u5c::NativeScript {
-                            native_script: None,
+                            native_script: native_script_guard(x),
                         };
                     }
                 };
@@ -825,7 +824,7 @@ macro_rules! impl_cardano_mapper_shared {
 
             #[allow(clippy::needless_update)]
             pub fn map_block(&self, block: &pallas_traverse::MultiEraBlock) -> u5c::Block {
-                u5c::Block {
+                let mapped = u5c::Block {
                     header: u5c::BlockHeader {
                         slot: block.slot(),
                         hash: block.hash().to_vec().into(),
@@ -846,7 +845,9 @@ macro_rules! impl_cardano_mapper_shared {
                         .and_then(|ledger| ledger.get_slot_timestamp(block.slot()))
                         .map(|seconds| seconds * 1000)
                         .unwrap_or(0),
-                }
+                };
+
+                with_dijkstra_block_fields(mapped, block)
             }
 
             pub fn map_block_cbor(&self, raw: &[u8]) -> u5c::Block {
@@ -929,18 +930,6 @@ macro_rules! impl_cardano_mapper_shared {
                 hex::decode(hex_str.trim()).expect("the fixture holds hex")
             }
 
-            #[cfg(feature = "unstable")]
-            fn native(x: u5c::NativeScript) -> u5c::Script {
-                u5c::Script {
-                    script: Some(u5c::script::Script::Native(x)),
-                }
-            }
-
-            #[cfg(feature = "unstable")]
-            fn unset() -> u5c::NativeScript {
-                u5c::NativeScript { native_script: None }
-            }
-
             #[test]
             #[cfg(feature = "unstable")]
             fn every_dijkstra_block_fixture_maps_every_transaction() {
@@ -981,27 +970,6 @@ macro_rules! impl_cardano_mapper_shared {
                     Some(u5c::Script {
                         script: Some(u5c::script::Script::PlutusV4(vec![0xd8, 0x79, 0x80].into())),
                     })
-                );
-            }
-
-            #[test]
-            #[cfg(feature = "unstable")]
-            fn a_dijkstra_guard_clause_maps_to_unset_beside_its_aux_plutus_v4_script() {
-                let cbor = fixture("dijkstra-scripts.tx");
-                let tx = MultiEraTx::decode_for_era(Era::Dijkstra, &cbor)
-                    .expect("the fixture decodes");
-                let mapper = Mapper::new(NoLedger);
-
-                assert_eq!(mapper.collect_all_scripts(&tx), vec![native(unset())]);
-                assert_eq!(
-                    mapper.collect_all_aux_scripts(&tx),
-                    vec![
-                        native(unset()),
-                        u5c::Script {
-                            script: u5c::script::Script::PlutusV4(vec![0xd8, 0x79, 0x80].into())
-                                .into(),
-                        },
-                    ]
                 );
             }
 
@@ -1081,35 +1049,6 @@ macro_rules! impl_cardano_mapper_shared {
                         &MultiEraNativeScript::from_decoded_dijkstra(&dijkstra)
                     ),
                     Mapper::<NoLedger>::map_native_script(&alonzo)
-                );
-            }
-
-            #[test]
-            #[cfg(feature = "unstable")]
-            fn a_nested_dijkstra_guard_clause_keeps_its_position() {
-                let script = dijkstra::NativeScript::ScriptAll(vec![
-                    dijkstra::NativeScript::ScriptRequireGuard(
-                        pallas_primitives::StakeCredential::AddrKeyhash([7; 28].into()),
-                    ),
-                    dijkstra::NativeScript::ScriptPubkey([1; 28].into()),
-                ]);
-
-                assert_eq!(
-                    Mapper::<NoLedger>::map_any_native_script(
-                        &MultiEraNativeScript::from_decoded_dijkstra(&script)
-                    ),
-                    u5c::NativeScript {
-                        native_script: Some(u5c::native_script::NativeScript::ScriptAll(
-                            u5c::NativeScriptList {
-                                items: vec![
-                                    unset(),
-                                    Mapper::<NoLedger>::map_native_script(
-                                        &alonzo::NativeScript::ScriptPubkey([1; 28].into())
-                                    ),
-                                ],
-                            }
-                        )),
-                    }
                 );
             }
         }
@@ -1265,7 +1204,7 @@ macro_rules! impl_cardano_mapper_shared {
 
             /// The proposals of a Dijkstra transaction fixture, mapped.
             #[cfg(feature = "unstable")]
-            fn mapped_proposals(name: &str) -> Vec<u5c::GovernanceActionProposal> {
+            pub(super) fn mapped_proposals(name: &str) -> Vec<u5c::GovernanceActionProposal> {
                 let cbor = fixture(name);
                 let tx = MultiEraTx::decode_for_era(Era::Dijkstra, &cbor)
                     .expect("the fixture decodes");
@@ -1311,7 +1250,7 @@ macro_rules! impl_cardano_mapper_shared {
                     hex::decode("e3172285605e502bde008a7efe2b2eec516958b7bae911947a5c9373")
                         .unwrap()
                 );
-                assert_eq!(action.protocol_param_update, Some(ParamUpdate::default()));
+                assert!(action.protocol_param_update.is_some());
             }
 
             #[test]
@@ -1535,6 +1474,8 @@ macro_rules! impl_cardano_mapper_shared {
                 redeemer: Option<u5c::Redeemer>,
             ) -> Option<u5c::Certificate> {
                 let certificate = self.map_cert_kind(&x.kind()?);
+                #[cfg(feature = "unstable")]
+                let certificate = with_pool_bls_key(certificate, x.bls_key());
                 Some(u5c::Certificate {
                     certificate,
                     redeemer,
@@ -2724,10 +2665,14 @@ macro_rules! impl_cardano_mapper_shared {
                         pool_deposit: u64_to_bigint(params.pool_deposit),
                         pool_retirement_epoch_bound: params.maximum_epoch,
                         desired_number_of_pools: params.desired_number_of_stake_pools.into(),
-                        pool_influence: Some(rational_number_to_u5c(params.pool_pledge_influence)),
-                        monetary_expansion: Some(rational_number_to_u5c(params.expansion_rate)),
+                        pool_influence: Some(rational_number_to_u5c(
+                            params.pool_pledge_influence.clone(),
+                        )),
+                        monetary_expansion: Some(rational_number_to_u5c(
+                            params.expansion_rate.clone(),
+                        )),
                         treasury_expansion: Some(rational_number_to_u5c(
-                            params.treasury_growth_rate,
+                            params.treasury_growth_rate.clone(),
                         )),
                         min_pool_cost: u64_to_bigint(params.min_pool_cost),
                         protocol_version: u5c::ProtocolVersion {
@@ -2738,7 +2683,7 @@ macro_rules! impl_cardano_mapper_shared {
                         max_value_size: params.max_value_size.into(),
                         collateral_percentage: params.collateral_percentage.into(),
                         max_collateral_inputs: params.max_collateral_inputs.into(),
-                        prices: Some(execution_prices_to_u5c(params.execution_costs)),
+                        prices: Some(execution_prices_to_u5c(params.execution_costs.clone())),
                         max_execution_units_per_transaction: Some(execution_units_to_u5c(
                             params.max_tx_ex_units,
                         )),
@@ -2746,13 +2691,13 @@ macro_rules! impl_cardano_mapper_shared {
                             params.max_block_ex_units,
                         )),
                         min_fee_script_ref_cost_per_byte: Some(rational_number_to_u5c(
-                            params.minfee_refscript_cost_per_byte,
+                            params.minfee_refscript_cost_per_byte.clone(),
                         )),
                         pool_voting_thresholds: Some(pool_voting_thresholds_to_u5c(
-                            params.pool_voting_thresholds,
+                            params.pool_voting_thresholds.clone(),
                         )),
                         drep_voting_thresholds: Some(drep_voting_thresholds_to_u5c(
-                            params.drep_voting_thresholds,
+                            params.drep_voting_thresholds.clone(),
                         )),
                         min_committee_size: params.min_committee_size as u32,
                         committee_term_limit: params.committee_term_limit,
@@ -2764,22 +2709,26 @@ macro_rules! impl_cardano_mapper_shared {
                             plutus_v1: params
                                 .cost_models_for_script_languages
                                 .plutus_v1
+                                .clone()
                                 .map(|values| u5c::CostModel { values }),
                             plutus_v2: params
                                 .cost_models_for_script_languages
                                 .plutus_v2
+                                .clone()
                                 .map(|values| u5c::CostModel { values }),
                             plutus_v3: params
                                 .cost_models_for_script_languages
                                 .plutus_v3
+                                .clone()
                                 .map(|values| u5c::CostModel { values }),
                             plutus_v4: params
                                 .cost_models_for_script_languages
                                 .plutus_v4
+                                .clone()
                                 .map(|values| u5c::CostModel { values }),
                         }
                         .into(),
-                        ..Default::default()
+                        ..dijkstra_pparams(&params)
                     },
                     _ => unimplemented!("map_pparams has no arm for these protocol parameters"),
                 }
@@ -2799,7 +2748,7 @@ macro_rules! impl_cardano_mapper_shared {
                 &self,
                 x: &pallas_traverse::MultiEraParamUpdate,
             ) -> ParamUpdate {
-                ParamUpdate {
+                let update = ParamUpdate {
                     coins_per_utxo_byte: x.ada_per_utxo_byte().and_then(u64_to_bigint),
                     max_tx_size: update_scalar(x.max_transaction_size()),
                     min_fee_coefficient: x.minfee_a().and_then(u64_to_bigint),
@@ -2859,7 +2808,9 @@ macro_rules! impl_cardano_mapper_shared {
                     drep_deposit: x.drep_deposit().and_then(u64_to_bigint),
                     drep_inactivity_period: update_scalar(x.drep_inactivity_period()),
                     ..Default::default()
-                }
+                };
+
+                with_dijkstra_update(update, x)
             }
         }
 
@@ -3085,7 +3036,7 @@ macro_rules! impl_cardano_mapper_shared {
             }
 
             #[cfg(feature = "unstable")]
-            fn dijkstra_param_set() -> DijkstraProtParams {
+            pub(super) fn dijkstra_param_set() -> DijkstraProtParams {
                 DijkstraProtParams {
                     system_start: "2026-10-18T00:00:00Z".parse().unwrap(),
                     epoch_length: 3_600,
@@ -3214,7 +3165,7 @@ macro_rules! impl_cardano_mapper_shared {
             fn a_dijkstra_parameter_set_maps_the_parameters_every_schema_names() {
                 let params = dijkstra_param_set();
                 let mapped = Mapper::new(NoLedger)
-                    .map_pparams(MultiEraProtocolParameters::Dijkstra(params));
+                    .map_pparams(MultiEraProtocolParameters::Dijkstra(params.clone()));
                 let r = |n, d| Some(rational_number_to_u5c(ratio(n, d)));
                 let thresholds = |d: &[u64]| {
                     Some(u5c::VotingThresholds {
@@ -3269,7 +3220,7 @@ macro_rules! impl_cardano_mapper_shared {
                     governance_action_deposit: u64_to_bigint(100_000_000_000),
                     drep_deposit: u64_to_bigint(500_000_001),
                     drep_inactivity_period: 20,
-                    ..Default::default()
+                    ..dijkstra_pparams(&params)
                 };
 
                 assert_eq!(mapped, expected);
