@@ -179,18 +179,240 @@ fn withdrawals_in_ledger_order<'a>(tx: &'a trv::MultiEraTx) -> Vec<(&'a [u8], u6
     withdrawals
 }
 
+/// The u5c purpose of a guarding redeemer.
+fn guarding_purpose() -> u5c::RedeemerPurpose {
+    u5c::RedeemerPurpose::Guarding
+}
+
+/// The u5c member of a guard clause.
+fn native_script_guard(
+    x: &pallas_primitives::StakeCredential,
+) -> Option<u5c::native_script::NativeScript> {
+    Some(u5c::native_script::NativeScript::ScriptRequireGuard(
+        map_credential(x),
+    ))
+}
+
+/// Adds the pool BLS key to a pool registration certificate.
+fn with_pool_bls_key(
+    cert: Option<u5c::certificate::Certificate>,
+    key: Option<&pallas_primitives::dijkstra::BlsKey>,
+) -> Option<u5c::certificate::Certificate> {
+    match cert {
+        Some(u5c::certificate::Certificate::PoolRegistration(x)) => Some(
+            u5c::certificate::Certificate::PoolRegistration(u5c::PoolRegistrationCert {
+                bls_key: key.map(|k| u5c::PoolBlsKey {
+                    bls_pubkey: k.bls_pubkey.to_vec().into(),
+                    bls_possession_proof: k.bls_possession_proof.to_vec().into(),
+                }),
+                ..x
+            }),
+        ),
+        other => other,
+    }
+}
+
+/// Sets the fields of an update for the keys after 33 that the update proposes.
+fn with_dijkstra_update(
+    mut update: u5c::PParamsUpdate,
+    x: &trv::MultiEraParamUpdate,
+) -> u5c::PParamsUpdate {
+    use pallas_codec::utils::Nullable;
+    use u5c::max_pledge_leverage_update::Update;
+    use u5c::peras_bootstrap_round_update::Update as PerasBootstrapRound;
+
+    update.max_ref_script_size_per_block = x.max_ref_script_size_per_block().proposed();
+    update.max_ref_script_size_per_tx = x.max_ref_script_size_per_tx().proposed();
+    update.ref_script_cost_stride = x.ref_script_cost_stride().proposed();
+    update.ref_script_cost_multiplier = x
+        .ref_script_cost_multiplier()
+        .proposed()
+        .map(rational_number_to_u5c);
+    update.max_pledge_leverage = match x.max_pledge_leverage().proposed() {
+        Some(Nullable::Some(r)) => Some(Update::Leverage(rational_number_to_u5c(r))),
+        Some(Nullable::Null) => Some(Update::NoLimit(true)),
+        Some(Nullable::Undefined) | None => None,
+    }
+    .map(|x| u5c::MaxPledgeLeverageUpdate { update: Some(x) });
+    update.min_pool_margin = x.min_pool_margin().proposed().map(rational_number_to_u5c);
+    update.leios_announcement_period_length = x.leios_announcement_period_length().proposed();
+    update.leios_vote_period_length = x.leios_vote_period_length().proposed();
+    update.leios_diffusion_period_length = x.leios_diffusion_period_length().proposed();
+    update.leios_committee_size = x.leios_committee_size().proposed().map(|x| x as u32);
+    update.leios_quorum_stake_threshold = x
+        .leios_quorum_stake_threshold()
+        .proposed()
+        .map(rational_number_to_u5c);
+    update.max_endorser_block_references_size = x.max_endorser_block_references_size().proposed();
+    update.max_endorser_block_txs_size = x.max_endorser_block_txs_size().proposed();
+    update.max_endorser_block_execution_units = x
+        .max_endorser_block_execution_units()
+        .proposed()
+        .map(execution_units_to_u5c);
+    update.max_ref_script_size_per_endorser_block =
+        x.max_ref_script_size_per_endorser_block().proposed();
+    update.peras_min_candidate_block_age = x.peras_min_candidate_block_age().proposed();
+    update.peras_healing_factor = x
+        .peras_healing_factor()
+        .proposed()
+        .map(rational_number_to_u5c);
+    update.peras_cert_boost = x.peras_cert_boost().proposed().map(|x| x as u32);
+    update.peras_target_committee_size =
+        x.peras_target_committee_size().proposed().map(|x| x as u32);
+    update.peras_bootstrap_round = match x.peras_bootstrap_round().proposed() {
+        Some(Nullable::Some(round)) => Some(PerasBootstrapRound::Round(round)),
+        Some(Nullable::Null) => Some(PerasBootstrapRound::Unset(true)),
+        Some(Nullable::Undefined) | None => None,
+    }
+    .map(|x| u5c::PerasBootstrapRoundUpdate { update: Some(x) });
+    update.peras_quorum_threshold_safety_margin = x
+        .peras_quorum_threshold_safety_margin()
+        .proposed()
+        .map(rational_number_to_u5c);
+    update.ref_inputs_cost_per_multi_asset_policy = x
+        .ref_inputs_cost_per_multi_asset_byte()
+        .proposed()
+        .and_then(u64_to_bigint);
+    update.ref_inputs_cost_per_datum_byte = x
+        .ref_inputs_cost_per_datum_byte()
+        .proposed()
+        .and_then(u64_to_bigint);
+
+    update
+}
+
+/// The fields of a parameter set for the parameters after the DRep inactivity period.
+fn dijkstra_pparams(params: &pallas_validate::utils::DijkstraProtParams) -> u5c::PParams {
+    let r = |x: &pallas_primitives::RationalNumber| Some(rational_number_to_u5c(x.clone()));
+
+    u5c::PParams {
+        max_ref_script_size_per_block: Some(params.max_ref_script_size_per_block.into()),
+        max_ref_script_size_per_tx: Some(params.max_ref_script_size_per_tx.into()),
+        ref_script_cost_stride: Some(params.ref_script_cost_stride.into()),
+        ref_script_cost_multiplier: r(&params.ref_script_cost_multiplier),
+        max_pledge_leverage: params.max_pledge_leverage.as_ref().and_then(r),
+        min_pool_margin: r(&params.min_pool_margin),
+        leios_announcement_period_length: Some(params.leios_announcement_period_length.into()),
+        leios_vote_period_length: Some(params.leios_vote_period_length.into()),
+        leios_diffusion_period_length: Some(params.leios_diffusion_period_length.into()),
+        leios_committee_size: Some(params.leios_committee_size.into()),
+        leios_quorum_stake_threshold: r(&params.leios_quorum_stake_threshold),
+        max_endorser_block_references_size: Some(params.max_endorser_block_references_size.into()),
+        max_endorser_block_txs_size: Some(params.max_endorser_block_txs_size.into()),
+        max_endorser_block_execution_units: Some(execution_units_to_u5c(
+            params.max_endorser_block_ex_units,
+        )),
+        max_ref_script_size_per_endorser_block: Some(
+            params.max_ref_script_size_per_endorser_block.into(),
+        ),
+        peras_min_candidate_block_age: Some(params.peras_min_candidate_block_age.into()),
+        peras_healing_factor: r(&params.peras_healing_factor),
+        peras_cert_boost: Some(params.peras_cert_boost.into()),
+        peras_target_committee_size: Some(params.peras_target_committee_size.into()),
+        peras_bootstrap_round: params.peras_bootstrap_round.map(u64::from),
+        peras_quorum_threshold_safety_margin: r(&params.peras_quorum_threshold_safety_margin),
+        ref_inputs_cost_per_multi_asset_policy: u64_to_bigint(
+            params.ref_inputs_cost_per_multi_asset_byte,
+        ),
+        ref_inputs_cost_per_datum_byte: u64_to_bigint(params.ref_inputs_cost_per_datum_byte),
+        ..Default::default()
+    }
+}
+
+/// The deposit of one coin into one reward account.
+fn map_direct_deposit(
+    (account, coin): (&pallas_primitives::RewardAccount, &pallas_primitives::Coin),
+) -> u5c::DirectDeposit {
+    u5c::DirectDeposit {
+        reward_account: account.to_vec().into(),
+        coin: u64_to_bigint(*coin),
+    }
+}
+
+/// The interval one reward account balance must fall within.
+fn map_account_balance_interval(
+    (account, interval): (
+        &pallas_primitives::RewardAccount,
+        &pallas_primitives::dijkstra::AccountBalanceInterval,
+    ),
+) -> u5c::AccountBalanceInterval {
+    use pallas_primitives::dijkstra::AccountBalanceInterval;
+    use u5c::account_balance_interval::Interval;
+
+    let range = |lower: Option<u64>, upper: Option<u64>| {
+        Some(Interval::Range(u5c::AccountBalanceRange {
+            inclusive_lower_bound: lower.and_then(u64_to_bigint),
+            exclusive_upper_bound: upper.and_then(u64_to_bigint),
+        }))
+    };
+
+    u5c::AccountBalanceInterval {
+        reward_account: account.to_vec().into(),
+        interval: match *interval {
+            AccountBalanceInterval::LowerBound(l) => range(Some(l), None),
+            AccountBalanceInterval::Bounded(l, u) => range(Some(l), Some(u)),
+            AccountBalanceInterval::UpperBound(u) => range(None, Some(u)),
+            AccountBalanceInterval::Exact(c) => u64_to_bigint(c).map(Interval::Exact),
+        },
+    }
+}
+
 /// A key hash as a key credential.
 fn map_key_hash(x: &pallas_primitives::AddrKeyhash) -> u5c::StakeCredential {
     map_credential(&pallas_primitives::StakeCredential::AddrKeyhash(*x))
 }
 
-/// The credentials at body key 14, which hold key hashes before Dijkstra.
+/// The credentials at body key 14, key hashes before Dijkstra and guards from it on.
 fn map_signers(x: &trv::MultiEraSigners) -> Vec<u5c::StakeCredential> {
     if let Some(x) = x.as_alonzo() {
         return x.iter().map(map_key_hash).collect();
     }
 
+    if let Some(x) = x.as_dijkstra() {
+        return map_guards(x);
+    }
+
     vec![]
+}
+
+/// The credentials that guard a transaction, a bare key hash as a key credential.
+fn map_guards(x: &pallas_primitives::dijkstra::Guards) -> Vec<u5c::StakeCredential> {
+    use pallas_primitives::dijkstra::Guards;
+
+    match x {
+        Guards::AddrKeyhashes(x) => x.iter().map(map_key_hash).collect(),
+        Guards::Credentials(x) => x.iter().map(map_credential).collect(),
+    }
+}
+
+/// Sets the Leios and Peras fields of a mapped block from the block's header and body.
+fn with_dijkstra_block_fields(mut mapped: u5c::Block, block: &trv::MultiEraBlock) -> u5c::Block {
+    let header = block.header();
+
+    if let Some(mapped) = mapped.header.as_mut() {
+        mapped.body_contains_leios_certificate =
+            header.block_body_contains_leios_cert().unwrap_or_default();
+        mapped.endorser_block_announcement =
+            header
+                .eb_references_announcement()
+                .map(|x| u5c::EndorserBlockAnnouncement {
+                    references_hash: x.eb_hash.to_vec().into(),
+                    references_size: x.eb_size,
+                });
+    }
+
+    if let Some(mapped) = mapped.body.as_mut() {
+        mapped.leios_certificate = block.leios_certificate().map(|x| u5c::LeiosCertificate {
+            signers: x.signers.to_vec().into(),
+            signature: x.signature.to_vec().into(),
+        });
+        mapped.peras_certificate = block
+            .peras_certificate()
+            .map(|x| x.to_vec().into())
+            .unwrap_or_default();
+    }
+
+    mapped
 }
 
 /// The fields a sub transaction shares, which this schema defines as `Tx.common`.
@@ -218,7 +440,17 @@ impl<C: LedgerContext> Mapper<C> {
             collateral: self.map_collateral(tx, &resolved),
             fee: tx.fee().and_then(u64_to_bigint),
             successful: tx.is_valid(),
-            ..Default::default()
+            sub_transactions: tx
+                .sub_transactions()
+                .iter()
+                .map(|x| self.map_tx_common(x, &self.resolve(x)))
+                .collect(),
+            starting_account_balance_intervals: tx
+                .starting_account_balance_intervals()
+                .into_iter()
+                .flatten()
+                .map(map_account_balance_interval)
+                .collect(),
         }
     }
 
@@ -337,7 +569,43 @@ impl<C: LedgerContext> Mapper<C> {
             treasury_value: tx.treasury_value().and_then(u64_to_bigint),
             treasury_donation: tx.donation().and_then(u64_to_bigint),
             guards: map_signers(&tx.required_signers()),
-            ..Default::default()
+            direct_deposits: tx
+                .direct_deposits()
+                .into_iter()
+                .flatten()
+                .map(map_direct_deposit)
+                .collect(),
+            account_balance_intervals: tx
+                .account_balance_intervals()
+                .into_iter()
+                .flatten()
+                .map(map_account_balance_interval)
+                .collect(),
+            required_top_level_guards: tx
+                .required_top_level_guards()
+                .into_iter()
+                .flatten()
+                .map(|x| self.map_required_top_level_guard(x))
+                .collect(),
+        }
+    }
+
+    /// One credential required of the top level transaction, with no datum for a nil one.
+    fn map_required_top_level_guard(
+        &self,
+        (credential, datum): (
+            &pallas_primitives::StakeCredential,
+            &pallas_primitives::Nullable<pallas_primitives::PlutusData>,
+        ),
+    ) -> u5c::RequiredTopLevelGuard {
+        use pallas_primitives::Nullable;
+
+        u5c::RequiredTopLevelGuard {
+            credential: Some(map_credential(credential)),
+            datum: match datum {
+                Nullable::Some(x) => Some(self.map_plutus_datum(x)),
+                Nullable::Null | Nullable::Undefined => None,
+            },
         }
     }
 
@@ -377,11 +645,18 @@ mod tests {
 
     #[test]
     fn snapshot() {
-        let cases = [(
-            include_str!("../../../test_data/u5c1.block"),
-            include_str!("../../../test_data/u5c_v1.json"),
-            "u5c_v1.json",
-        )];
+        let cases = [
+            (
+                include_str!("../../../test_data/u5c1.block"),
+                include_str!("../../../test_data/u5c_v1.json"),
+                "u5c_v1.json",
+            ),
+            (
+                include_str!("../../../test_data/dijkstra6.block"),
+                include_str!("../../../test_data/u5c_v1_dijkstra.json"),
+                "u5c_v1_dijkstra.json",
+            ),
+        ];
 
         let mapper = Mapper::new(NoLedger);
 
@@ -601,6 +876,766 @@ mod tests {
         );
     }
 
+    /// The parameter update of the one proposal in a Dijkstra transaction fixture, mapped.
+    fn proposed_update(name: &str) -> Option<u5c::PParamsUpdate> {
+        let proposals = gov_tests::mapped_proposals(name);
+        assert_eq!(proposals.len(), 1, "the fixture carries one proposal");
+
+        match proposals[0]
+            .gov_action
+            .clone()
+            .and_then(|x| x.governance_action)
+        {
+            Some(u5c::governance_action::GovernanceAction::ParameterChangeAction(x)) => {
+                x.protocol_param_update
+            }
+            other => panic!("the proposal maps to a parameter change, not {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_dijkstra_parameter_change_maps_the_endorser_block_sizes_it_sets() {
+        assert_eq!(
+            proposed_update("dijkstra-param-change.tx"),
+            Some(u5c::PParamsUpdate {
+                max_endorser_block_references_size: Some(308_000),
+                max_endorser_block_txs_size: Some(2_000_000),
+                ..Default::default()
+            }),
+            "keys 45 and 46 map to their fields and every other field is absent"
+        );
+    }
+
+    #[test]
+    fn a_dijkstra_parameter_change_maps_the_endorser_block_reference_script_cap() {
+        assert_eq!(
+            proposed_update("dijkstra-proposal.tx"),
+            Some(u5c::PParamsUpdate {
+                max_ref_script_size_per_endorser_block: Some(20_000),
+                ..Default::default()
+            }),
+            "key 48 maps to its field and every other field is absent"
+        );
+    }
+
+    /// The key 38 member a Dijkstra update maps to, for the update CBOR given and an optional override of key 38.
+    fn mapped_leverage(
+        cbor: &[u8],
+        key_38: Option<Option<pallas_codec::utils::Nullable<pallas_primitives::RationalNumber>>>,
+    ) -> Option<u5c::max_pledge_leverage_update::Update> {
+        let mut update: pallas_primitives::dijkstra::ProtocolParamUpdate =
+            pallas_codec::minicbor::decode(cbor).expect("a parameter update map decodes");
+        if let Some(value) = key_38 {
+            update.max_pledge_leverage = value;
+        }
+
+        let update = trv::MultiEraParamUpdate::Dijkstra(Box::new(std::borrow::Cow::Owned(update)));
+        Mapper::new(NoLedger)
+            .map_pparams_update(&update)
+            .max_pledge_leverage
+            .and_then(|x| x.update)
+    }
+
+    #[test]
+    fn a_dijkstra_update_maps_key_38_to_a_leverage_or_to_no_limit() {
+        use pallas_codec::utils::Nullable;
+        use u5c::max_pledge_leverage_update::Update;
+
+        // {38: 1/2}
+        assert_eq!(
+            mapped_leverage(&[0xa1, 0x18, 0x26, 0xd8, 0x1e, 0x82, 0x01, 0x02], None),
+            Some(Update::Leverage(u5c::RationalNumber {
+                numerator: 1,
+                denominator: 2,
+            }))
+        );
+        assert_eq!(
+            mapped_leverage(&[0xa0], Some(Some(Nullable::Null))),
+            Some(Update::NoLimit(true)),
+            "a proposed nil lifts the cap"
+        );
+    }
+
+    #[test]
+    fn an_update_without_key_38_maps_no_leverage() {
+        assert_eq!(mapped_leverage(&[0xa0], None), None);
+
+        // {3: 0}
+        let update = conway_update(&[0xa1, 0x03, 0x00]);
+        let update = trv::MultiEraParamUpdate::Conway(Box::new(std::borrow::Cow::Owned(update)));
+        assert_eq!(
+            Mapper::new(NoLedger).map_pparams_update(&update),
+            u5c::PParamsUpdate {
+                max_tx_size: Some(0),
+                ..Default::default()
+            },
+            "a Conway update maps no field for a key after 33"
+        );
+    }
+
+    /// A Dijkstra update decoded from its CBOR and mapped.
+    fn mapped_dijkstra_update(cbor: &[u8]) -> u5c::PParamsUpdate {
+        let update: pallas_primitives::dijkstra::ProtocolParamUpdate =
+            pallas_codec::minicbor::decode(cbor).expect("a parameter update map decodes");
+        let update = trv::MultiEraParamUpdate::Dijkstra(Box::new(std::borrow::Cow::Owned(update)));
+        Mapper::new(NoLedger).map_pparams_update(&update)
+    }
+
+    #[test]
+    fn a_dijkstra_update_maps_keys_34_to_37_and_39_to_44_and_47() {
+        let r = |numerator, denominator| {
+            Some(u5c::RationalNumber {
+                numerator,
+                denominator,
+            })
+        };
+        // {34: 101, 35: 102, 36: 103, 37: 7/3, 39: 1/5, 40: 104, 41: 105, 42: 106, 43: 107, 44: 3/4, 47: [108, 109]}
+        let cbor = hex::decode(
+            "ab1822186518231866182418671825d81e8207031827d81e8201051828186818291869\
+             182a186a182b186b182cd81e820304182f82186c186d",
+        )
+        .unwrap();
+
+        assert_eq!(
+            mapped_dijkstra_update(&cbor),
+            u5c::PParamsUpdate {
+                max_ref_script_size_per_block: Some(101),
+                max_ref_script_size_per_tx: Some(102),
+                ref_script_cost_stride: Some(103),
+                ref_script_cost_multiplier: r(7, 3),
+                min_pool_margin: r(1, 5),
+                leios_announcement_period_length: Some(104),
+                leios_vote_period_length: Some(105),
+                leios_diffusion_period_length: Some(106),
+                leios_committee_size: Some(107),
+                leios_quorum_stake_threshold: r(3, 4),
+                max_endorser_block_execution_units: Some(u5c::ExUnits {
+                    memory: 108,
+                    steps: 109,
+                }),
+                ..Default::default()
+            }
+        );
+    }
+
+    #[test]
+    fn a_dijkstra_update_maps_keys_49_to_56() {
+        use u5c::peras_bootstrap_round_update::Update;
+
+        // {49: 113, 50: 7/3, 51: 114, 52: 115, 53: 116, 54: 1/9, 55: 117, 56: 118}
+        let cbor = hex::decode(
+            "a8183118711832d81e8207031833187218341873183518741836d81e8201091837187518381876",
+        )
+        .unwrap();
+
+        assert_eq!(
+            mapped_dijkstra_update(&cbor),
+            u5c::PParamsUpdate {
+                peras_min_candidate_block_age: Some(113),
+                peras_healing_factor: Some(u5c::RationalNumber {
+                    numerator: 7,
+                    denominator: 3,
+                }),
+                peras_cert_boost: Some(114),
+                peras_target_committee_size: Some(115),
+                peras_bootstrap_round: Some(u5c::PerasBootstrapRoundUpdate {
+                    update: Some(Update::Round(116)),
+                }),
+                peras_quorum_threshold_safety_margin: Some(u5c::RationalNumber {
+                    numerator: 1,
+                    denominator: 9,
+                }),
+                ref_inputs_cost_per_multi_asset_policy: u64_to_bigint(117),
+                ref_inputs_cost_per_datum_byte: u64_to_bigint(118),
+                ..Default::default()
+            }
+        );
+    }
+
+    #[test]
+    fn a_dijkstra_update_maps_a_nil_at_key_38_or_53_to_its_unset_member() {
+        // {38: nil, 53: nil}
+        let mapped = mapped_dijkstra_update(&[0xa2, 0x18, 0x26, 0xf6, 0x18, 0x35, 0xf6]);
+
+        assert_eq!(
+            (mapped.max_pledge_leverage, mapped.peras_bootstrap_round),
+            (
+                Some(u5c::MaxPledgeLeverageUpdate {
+                    update: Some(u5c::max_pledge_leverage_update::Update::NoLimit(true)),
+                }),
+                Some(u5c::PerasBootstrapRoundUpdate {
+                    update: Some(u5c::peras_bootstrap_round_update::Update::Unset(true)),
+                }),
+            )
+        );
+        assert_eq!(
+            mapped_dijkstra_update(&[0xa0]).peras_bootstrap_round,
+            None,
+            "an update without key 53 maps no bootstrap round"
+        );
+    }
+
+    #[test]
+    fn a_dijkstra_update_maps_an_undefined_at_key_38_or_53_to_no_member() {
+        // {38: undefined, 53: undefined}
+        let mapped = mapped_dijkstra_update(&[0xa2, 0x18, 0x26, 0xf7, 0x18, 0x35, 0xf7]);
+
+        assert_eq!(
+            (mapped.max_pledge_leverage, mapped.peras_bootstrap_round),
+            (None, None)
+        );
+    }
+
+    #[test]
+    fn a_dijkstra_parameter_set_maps_the_fields_from_32_to_54() {
+        let r = |numerator, denominator| {
+            Some(u5c::RationalNumber {
+                numerator,
+                denominator,
+            })
+        };
+        let mapped = Mapper::new(NoLedger).map_pparams(
+            pallas_validate::utils::MultiEraProtocolParameters::Dijkstra(
+                pparams_tests::dijkstra_param_set(),
+            ),
+        );
+
+        assert_eq!(
+            u5c::PParams {
+                max_ref_script_size_per_block: Some(1_048_576),
+                max_ref_script_size_per_tx: Some(204_800),
+                ref_script_cost_stride: Some(25_600),
+                ref_script_cost_multiplier: r(6, 5),
+                max_pledge_leverage: r(10, 1),
+                min_pool_margin: r(3, 200),
+                leios_announcement_period_length: Some(1_000),
+                leios_vote_period_length: Some(4_000),
+                leios_diffusion_period_length: Some(7_000),
+                leios_committee_size: Some(900),
+                leios_quorum_stake_threshold: r(3, 4),
+                max_endorser_block_references_size: Some(100_000),
+                max_endorser_block_txs_size: Some(1_000_000),
+                max_endorser_block_execution_units: Some(u5c::ExUnits {
+                    memory: 310_000_000,
+                    steps: 100_000_000_000,
+                }),
+                max_ref_script_size_per_endorser_block: Some(4_000_000),
+                peras_min_candidate_block_age: Some(30),
+                peras_healing_factor: r(3, 2),
+                peras_cert_boost: Some(5),
+                peras_target_committee_size: Some(400),
+                peras_bootstrap_round: Some(9),
+                peras_quorum_threshold_safety_margin: r(1, 10),
+                ref_inputs_cost_per_multi_asset_policy: u64_to_bigint(1_001),
+                ref_inputs_cost_per_datum_byte: u64_to_bigint(15),
+                ..mapped.clone()
+            },
+            mapped,
+            "each parameter after the DRep inactivity period maps to its field"
+        );
+    }
+
+    #[test]
+    fn a_dijkstra_parameter_set_without_a_leverage_cap_or_bootstrap_round_maps_neither() {
+        let mut params = pparams_tests::dijkstra_param_set();
+        params.max_pledge_leverage = None;
+        params.peras_bootstrap_round = None;
+
+        let mapped = Mapper::new(NoLedger)
+            .map_pparams(pallas_validate::utils::MultiEraProtocolParameters::Dijkstra(params));
+
+        assert_eq!(
+            (mapped.max_pledge_leverage, mapped.peras_bootstrap_round),
+            (None, None)
+        );
+    }
+
+    #[test]
+    fn a_block_before_dijkstra_maps_no_leios_or_peras_field() {
+        let cbor = hex::decode(include_str!("../../../test_data/conway1.block")).unwrap();
+        let block = trv::MultiEraBlock::decode(&cbor).unwrap();
+        let mapped = Mapper::new(NoLedger).map_block(&block);
+
+        let header = mapped.header.unwrap();
+        let body = mapped.body.unwrap();
+        assert_eq!(
+            (
+                header.body_contains_leios_certificate,
+                header.endorser_block_announcement,
+                body.leios_certificate,
+                body.peras_certificate.to_vec(),
+            ),
+            (false, None, None, vec![])
+        );
+    }
+
+    #[test]
+    fn a_dijkstra_block_without_certificates_maps_no_leios_or_peras_field() {
+        let block = dijkstra_block(include_str!("../../../test_data/dijkstra11.block"));
+        let mapped = Mapper::new(NoLedger).map_block(&block);
+
+        let header = mapped.header.unwrap();
+        let body = mapped.body.unwrap();
+        assert_eq!(
+            (
+                header.body_contains_leios_certificate,
+                header.endorser_block_announcement,
+                body.leios_certificate,
+                body.peras_certificate.to_vec(),
+            ),
+            (false, None, None, vec![])
+        );
+    }
+
+    #[test]
+    fn a_dijkstra_block_maps_its_leios_certificate_and_announcement() {
+        let block = dijkstra_block(include_str!("../../../test_data/dijkstra8.block"));
+        let mapped = Mapper::new(NoLedger).map_block(&block);
+
+        let header = mapped.header.unwrap();
+        assert!(header.body_contains_leios_certificate);
+        assert_eq!(
+            header.endorser_block_announcement,
+            Some(u5c::EndorserBlockAnnouncement {
+                references_hash: hex::decode(
+                    "de5f4b812d0e6dc3129510c6663de4ea99bbd6bf019ec2d541853242926fd446"
+                )
+                .unwrap()
+                .into(),
+                references_size: 39_495,
+            })
+        );
+
+        let body = mapped.body.unwrap();
+        let certificate = body
+            .leios_certificate
+            .expect("dijkstra8 carries a Leios certificate");
+        assert_eq!(hex::encode(&certificate.signers), "f218a17300000e08200200");
+        assert_eq!(
+            hex::encode(&certificate.signature),
+            "b033236ab20c0f6aeec3a32c78500aa532c23c442f914e4688e831a7972524955e2ceaa29a898ec813f7993d08bd6d18"
+        );
+        assert_eq!(body.peras_certificate.to_vec(), Vec::<u8>::new());
+    }
+
+    #[test]
+    fn a_dijkstra_block_certifying_without_announcing_maps_no_announcement() {
+        let block = dijkstra_block(include_str!("../../../test_data/dijkstra9.block"));
+        let mapped = Mapper::new(NoLedger).map_block(&block);
+
+        let header = mapped.header.unwrap();
+        assert!(header.body_contains_leios_certificate);
+        assert_eq!(header.endorser_block_announcement, None);
+        assert!(mapped.body.unwrap().leios_certificate.is_some());
+    }
+
+    #[test]
+    fn a_dijkstra_block_maps_its_peras_certificate_bytes() {
+        use pallas_codec::minicbor;
+        use pallas_primitives::dijkstra;
+
+        let cbor = hex::decode(include_str!("../../../test_data/dijkstra3.block")).unwrap();
+        let (_, mut block): (u16, dijkstra::Block) = minicbor::decode(&cbor).unwrap();
+        block.block_body.peras_certificate =
+            pallas_primitives::Nullable::Some(vec![0x22; 16].into());
+        let cbor = minicbor::to_vec((8u16, &block)).unwrap();
+
+        let block = trv::MultiEraBlock::decode(&cbor).unwrap();
+        let mapped = Mapper::new(NoLedger).map_block(&block);
+
+        assert_eq!(
+            mapped.body.unwrap().peras_certificate.to_vec(),
+            vec![0x22; 16]
+        );
+    }
+
+    /// Reads the transaction id and output index of each input given.
+    fn input_refs(inputs: &[u5c::TxInput]) -> Vec<(String, u32)> {
+        inputs
+            .iter()
+            .map(|x| (hex::encode(&x.tx_hash), x.output_index))
+            .collect()
+    }
+
+    #[test]
+    fn a_transaction_without_sub_transactions_maps_none() {
+        let conway =
+            Mapper::new(NoLedger).map_tx(&conway_tx(include_str!("../../../test_data/conway9.tx")));
+        let block = dijkstra_block(include_str!("../../../test_data/dijkstra3.block"));
+        let dijkstra = Mapper::new(NoLedger).map_tx(&block.txs()[0]);
+
+        assert_eq!(
+            (
+                conway.sub_transactions.len(),
+                dijkstra.sub_transactions.len(),
+                common(&dijkstra).direct_deposits.len(),
+                common(&dijkstra).account_balance_intervals.len(),
+                dijkstra.starting_account_balance_intervals.len(),
+            ),
+            (0, 0, 0, 0, 0),
+            "a Conway transaction and a Dijkstra one whose body has none of keys 23, 25, 26 or 27 map to empty lists"
+        );
+    }
+
+    #[test]
+    fn a_dijkstra_transaction_maps_its_own_body_and_its_sub_transaction() {
+        let tx = dijkstra_tx(include_str!("../../../test_data/dijkstra-subtx.tx"));
+        let mapped = Mapper::new(NoLedger).map_tx(&tx);
+        let outer = common(&mapped);
+
+        assert_eq!(
+            hex::encode(&outer.hash),
+            "74e2116ca6e0c809f156aa062a9d4ee8b156322618846f1bdea5d9ad7a206a12",
+            "the common fields hold the id of the transaction itself"
+        );
+        assert_eq!(
+            (
+                input_refs(&outer.inputs),
+                outer
+                    .outputs
+                    .iter()
+                    .map(|x| x.coin.clone())
+                    .collect::<Vec<_>>(),
+                input_refs(&outer.reference_inputs),
+            ),
+            (
+                vec![(
+                    "737549420add1f19d144809aa02e2ae68a89b1761368e3294fbb30ee1467e3e4".to_string(),
+                    12
+                )],
+                vec![u64_to_bigint(1_903_631)],
+                vec![
+                    (
+                        "2ed1285cced47acb5f08502843d980d7231665af9d90ef33fe6751e0f9e0b171"
+                            .to_string(),
+                        0
+                    ),
+                    (
+                        "c095234678d98a74cd1488bda1971fbd2e9c828acf57f7673c679ec601abf7a6"
+                            .to_string(),
+                        0
+                    ),
+                ],
+            ),
+            "the outer body's one input, one output and two reference inputs map to the common fields"
+        );
+
+        assert_eq!(
+            mapped.sub_transactions.len(),
+            1,
+            "the body has one sub transaction"
+        );
+        let sub = &mapped.sub_transactions[0];
+
+        assert_eq!(
+            hex::encode(&sub.hash),
+            "63ac433eefaed71cf0fa2c7134f82ea38f3c6c338b3d5129c686c47b44162691",
+            "the sub transaction's id is the hash of its own body"
+        );
+        assert_eq!(
+            (
+                input_refs(&sub.inputs),
+                sub.outputs
+                    .iter()
+                    .map(|x| x.coin.clone())
+                    .collect::<Vec<_>>(),
+                input_refs(&sub.reference_inputs),
+            ),
+            (
+                vec![(
+                    "2ed1285cced47acb5f08502843d980d7231665af9d90ef33fe6751e0f9e0b171".to_string(),
+                    0
+                )],
+                vec![u64_to_bigint(3_000_000)],
+                vec![(
+                    "c095234678d98a74cd1488bda1971fbd2e9c828acf57f7673c679ec601abf7a6".to_string(),
+                    0
+                )],
+            ),
+            "the sub body's one input, one output and one reference input map to the sub transaction"
+        );
+        assert_eq!(
+            (hex::encode(&sub.script_data_hash), sub.guards.clone()),
+            (
+                "860576d43755cdb611c2f5fdd10d38a91e11362cebe52b198e8beacd900d883e".to_string(),
+                vec![u5c::StakeCredential {
+                    stake_credential: Some(u5c::stake_credential::StakeCredential::AddrKeyHash(
+                        hex::decode("81aa16380175bef2da792c64e694d92e76f0b6c56b333499ea2662df")
+                            .unwrap()
+                            .into()
+                    )),
+                }],
+            ),
+            "the sub body's script data hash and bare key hash guard map to the sub transaction"
+        );
+    }
+
+    #[test]
+    fn reference_inputs_map_the_outputs_the_ledger_resolves_for_them() {
+        let tx = dijkstra_tx(include_str!("../../../test_data/dijkstra-subtx.tx"));
+        let reference_inputs = tx.reference_inputs();
+        let ledger = HeldOutputs(crate::UtxoMap::from([
+            (input_ref(&reference_inputs[0]), conway_output(2_000_000)),
+            (input_ref(&reference_inputs[1]), conway_output(3_000_000)),
+        ]));
+        let mapped = Mapper::new(ledger).map_tx(&tx);
+
+        assert_eq!(
+            (
+                resolved_coins(&common(&mapped).reference_inputs),
+                resolved_coins(&mapped.sub_transactions[0].reference_inputs),
+            ),
+            (
+                vec![u64_to_bigint(2_000_000), u64_to_bigint(3_000_000)],
+                vec![u64_to_bigint(3_000_000)],
+            ),
+            "each reference input maps the output the ledger holds for it, the sub transaction's included"
+        );
+    }
+
+    #[test]
+    fn a_sub_transaction_input_the_ledger_does_not_hold_maps_no_output() {
+        let tx = dijkstra_tx_with_guards();
+        let ledger = HeldOutputs(crate::UtxoMap::from([(
+            input_ref(&tx.inputs()[0]),
+            conway_output(1_000_000),
+        )]));
+        let mapped = Mapper::new(ledger).map_tx(&tx);
+
+        assert_eq!(
+            (
+                resolved_coins(&common(&mapped).inputs),
+                resolved_coins(&mapped.sub_transactions[0].inputs),
+            ),
+            (vec![u64_to_bigint(1_000_000)], vec![None]),
+            "the ledger holds the output of the outer input and not that of the sub transaction's input"
+        );
+    }
+
+    #[test]
+    fn a_sub_transaction_input_maps_the_output_the_ledger_resolves_for_it() {
+        let tx = dijkstra_tx_with_guards();
+        let ledger = HeldOutputs(crate::UtxoMap::from([
+            (input_ref(&tx.inputs()[0]), conway_output(1_000_000)),
+            (
+                input_ref(&tx.sub_transactions()[0].inputs()[0]),
+                conway_output(2_000_000),
+            ),
+        ]));
+        let mapped = Mapper::new(ledger).map_tx(&tx);
+
+        assert_eq!(
+            (
+                resolved_coins(&common(&mapped).inputs),
+                resolved_coins(&mapped.sub_transactions[0].inputs),
+            ),
+            (
+                vec![u64_to_bigint(1_000_000)],
+                vec![u64_to_bigint(2_000_000)]
+            ),
+            "each input maps the output the ledger holds for it, the sub transaction's input included"
+        );
+    }
+
+    /// The datum hash and the datum bytes mapped on a sub transaction's first output.
+    fn sub_output_datum(cbor: &str) -> (Vec<u8>, Option<Vec<u8>>) {
+        let tx = dijkstra_tx(cbor);
+        let mapped = Mapper::new(NoLedger).map_tx(&tx);
+        let datum = mapped.sub_transactions[0].outputs[0]
+            .datum
+            .clone()
+            .expect("the output carries a datum");
+
+        (datum.hash.to_vec(), datum.original_cbor.map(|x| x.to_vec()))
+    }
+
+    #[test]
+    fn a_sub_transaction_mapped_alone_maps_the_datum_its_top_level_transaction_holds() {
+        let cbor = include_str!("../../../test_data/dijkstra-sub-output-top-datum.tx").trim();
+        let tx = dijkstra_tx(cbor);
+        let sub = &tx.sub_transactions()[0];
+
+        let mapped = Mapper::new(NoLedger).map_tx(sub);
+        let datum = common(&mapped).outputs[0]
+            .datum
+            .clone()
+            .expect("the output carries a datum");
+
+        assert_eq!(
+            datum.original_cbor.map(|x| x.to_vec()),
+            Some(vec![0x18, 0x2b]),
+            "a sub transaction maps the same datum alone as inside its top level transaction"
+        );
+    }
+
+    #[test]
+    fn a_sub_transaction_output_hash_maps_the_datum_its_top_level_transaction_holds() {
+        let cbor = include_str!("../../../test_data/dijkstra-sub-output-top-datum.tx").trim();
+
+        assert_eq!(
+            sub_output_datum(cbor),
+            (
+                hex::decode("45262f40ee42b0f71855608c466ff80dec3728859a2de93ef71e56d9105510a6")
+                    .unwrap(),
+                Some(vec![0x18, 0x2b]),
+            ),
+            "the ledger accepts the datum for a sub transaction's output hash from the top level witnesses"
+        );
+    }
+
+    #[test]
+    fn a_sub_transaction_output_hash_the_batch_holds_no_datum_for_maps_the_hash_alone() {
+        let cbor = include_str!("../../../test_data/dijkstra-sub-output-top-datum.tx")
+            .trim()
+            .replacen("04d9010281182b", "04d9010281182a", 1);
+
+        assert_eq!(
+            sub_output_datum(&cbor),
+            (
+                hex::decode("45262f40ee42b0f71855608c466ff80dec3728859a2de93ef71e56d9105510a6")
+                    .unwrap(),
+                None,
+            ),
+            "with the top level datum changed from 43 to 42, no datum in the batch hashes to the output's hash"
+        );
+    }
+
+    #[test]
+    fn a_dijkstra_transaction_maps_its_collateral_input_and_fee() {
+        let tx = dijkstra_tx(include_str!("../../../test_data/dijkstra-subtx.tx"));
+        let mapped = Mapper::new(NoLedger).map_tx(&tx);
+
+        assert_eq!(
+            (
+                input_refs(&mapped.collateral.as_ref().unwrap().collateral),
+                mapped.fee,
+            ),
+            (
+                vec![(
+                    "7727ec1dfb0f84f2ffeb51935f35850cf84cfabfca1957e8c74cf8fde871dd34".to_string(),
+                    12
+                )],
+                u64_to_bigint(700_000)
+            ),
+            "the outer body's collateral input and fee map to the transaction"
+        );
+    }
+
+    #[test]
+    fn deposits_and_intervals_map_with_their_accounts() {
+        use u5c::account_balance_interval::Interval;
+
+        let mapped = Mapper::new(NoLedger).map_tx(&dijkstra_tx_with_account_fields());
+
+        let range = |lower: Option<u64>, upper: Option<u64>| {
+            Some(Interval::Range(u5c::AccountBalanceRange {
+                inclusive_lower_bound: lower.and_then(u64_to_bigint),
+                exclusive_upper_bound: upper.and_then(u64_to_bigint),
+            }))
+        };
+        let interval =
+            |account: [u8; 29], interval: Option<Interval>| u5c::AccountBalanceInterval {
+                reward_account: account.to_vec().into(),
+                interval,
+            };
+
+        let deposit = |account: [u8; 29], coin: u64| u5c::DirectDeposit {
+            reward_account: account.to_vec().into(),
+            coin: u64_to_bigint(coin),
+        };
+
+        assert_eq!(
+            common(&mapped).direct_deposits,
+            vec![
+                deposit(DEPOSIT_ACCOUNT, DEPOSIT_COIN),
+                deposit(SECOND_DEPOSIT_ACCOUNT, 15),
+            ],
+            "each of the body's deposits maps with its account and its coin, in body order"
+        );
+
+        assert_eq!(
+            common(&mapped).account_balance_intervals,
+            vec![
+                interval(LOWER_BOUND_ACCOUNT, range(Some(5), None)),
+                interval(UPPER_BOUND_ACCOUNT, range(None, Some(6))),
+                interval(BOUNDED_ACCOUNT, range(Some(7), Some(8))),
+                interval(COIN_ACCOUNT, u64_to_bigint(9).map(Interval::Exact)),
+            ],
+            "each interval keeps the bounds it was written with while a bare coin maps to an exact balance"
+        );
+
+        assert_eq!(
+            mapped.starting_account_balance_intervals,
+            vec![
+                interval(STARTING_ACCOUNT, range(Some(10), None)),
+                interval(SECOND_STARTING_ACCOUNT, range(None, Some(16))),
+            ],
+            "the starting intervals map to their own field, in body order"
+        );
+
+        assert_eq!(
+            mapped
+                .sub_transactions
+                .iter()
+                .map(|x| (
+                    x.direct_deposits.clone(),
+                    x.account_balance_intervals.clone()
+                ))
+                .collect::<Vec<_>>(),
+            vec![
+                (
+                    vec![deposit(SUB_DEPOSIT_ACCOUNT, 12)],
+                    vec![interval(SUB_INTERVAL_ACCOUNT, range(None, Some(13)))],
+                ),
+                (vec![deposit(SECOND_SUB_DEPOSIT_ACCOUNT, 14)], vec![]),
+            ],
+            "each sub body's deposit and interval map to its own sub transaction and not to the one holding it, in body order"
+        );
+    }
+
+    #[test]
+    fn a_body_without_guards_maps_none() {
+        let mapped = Mapper::new(NoLedger).map_tx(&dijkstra_tx_with_account_fields());
+
+        assert_eq!(
+            (
+                common(&mapped).guards.len(),
+                mapped.sub_transactions[0].guards.len()
+            ),
+            (0, 0),
+            "a Dijkstra body and a sub body without key 14 map to no guards"
+        );
+    }
+
+    #[test]
+    fn guards_map_with_their_key_or_script_tag() {
+        use u5c::stake_credential::StakeCredential;
+
+        let credential = |inner: StakeCredential| u5c::StakeCredential {
+            stake_credential: Some(inner),
+        };
+        let mapped = Mapper::new(NoLedger).map_tx(&dijkstra_tx_with_guards());
+
+        assert_eq!(
+            common(&mapped).guards,
+            vec![
+                credential(StakeCredential::AddrKeyHash(GUARD_KEY_HASH.to_vec().into())),
+                credential(StakeCredential::ScriptHash(
+                    GUARD_SCRIPT_HASH.to_vec().into()
+                )),
+            ],
+            "each credential of the body's guards maps with its key or script tag, in body order"
+        );
+
+        assert_eq!(
+            mapped.sub_transactions[0].guards,
+            vec![credential(StakeCredential::AddrKeyHash(
+                SUB_GUARD_KEY_HASH.to_vec().into()
+            ))],
+            "a sub body's bare key hash maps to a key credential of the sub transaction"
+        );
+    }
+
     #[test]
     fn a_conway_body_without_required_signers_maps_no_guards() {
         let mapped = Mapper::new(NoLedger).map_tx(&conway_tx_with_certificate_redeemers());
@@ -645,6 +1680,97 @@ mod tests {
             common(&mapped).guards,
             vec![key(FIRST_REQUIRED_SIGNER), key(SECOND_REQUIRED_SIGNER)],
             "each required signer maps to a key credential of the guards, in body order"
+        );
+    }
+
+    #[test]
+    fn a_body_without_required_top_level_guards_maps_none() {
+        let mapped = Mapper::new(NoLedger).map_tx(&dijkstra_tx_with_guards());
+
+        assert_eq!(
+            (
+                common(&mapped).required_top_level_guards.len(),
+                mapped.sub_transactions[0].required_top_level_guards.len()
+            ),
+            (0, 0),
+            "a body and a sub body without key 24 map to no required top level guards"
+        );
+    }
+
+    #[test]
+    fn required_top_level_guards_map_with_their_credential_and_datum() {
+        use u5c::stake_credential::StakeCredential;
+
+        let guard = |inner: StakeCredential, datum: Option<u5c::plutus_data::PlutusData>| {
+            u5c::RequiredTopLevelGuard {
+                credential: Some(u5c::StakeCredential {
+                    stake_credential: Some(inner),
+                }),
+                datum: datum.map(|x| u5c::PlutusData {
+                    plutus_data: Some(x),
+                }),
+            }
+        };
+        let mapped = Mapper::new(NoLedger).map_tx(&dijkstra_tx_with_required_top_level_guards());
+
+        assert_eq!(
+            common(&mapped).required_top_level_guards,
+            vec![
+                guard(
+                    StakeCredential::ScriptHash(TOP_LEVEL_GUARD_SCRIPT_HASH.to_vec().into()),
+                    None,
+                ),
+                guard(
+                    StakeCredential::AddrKeyHash(TOP_LEVEL_GUARD_KEY_HASH.to_vec().into()),
+                    Some(u5c::plutus_data::PlutusData::BigInt(u5c::BigInt {
+                        big_int: Some(u5c::big_int::BigInt::Int(TOP_LEVEL_GUARD_DATUM)),
+                    })),
+                ),
+            ],
+            "each entry of the body's key 24 maps with its credential, a nil datum as none, in the ledger's credential order with script credentials first"
+        );
+
+        assert_eq!(
+            mapped.sub_transactions[0].required_top_level_guards,
+            vec![guard(
+                StakeCredential::AddrKeyHash(SUB_TOP_LEVEL_GUARD_KEY_HASH.to_vec().into()),
+                Some(u5c::plutus_data::PlutusData::Constr(u5c::Constr {
+                    tag: 121,
+                    any_constructor: 0,
+                    fields: vec![],
+                })),
+            )],
+            "a sub body's key 24 maps to the sub transaction"
+        );
+    }
+
+    #[test]
+    fn a_required_top_level_guard_with_an_undefined_datum_maps_no_datum() {
+        // [{0: [[0x15 * 32, 0]], 1: [], 2: 1000, 24: {[0, key hash]: undefined}}, {}, nil, true]
+        let cbor = format!(
+            "84a400d9010281825820{}000180021903e81818a18200581c{}f7a0f6f5",
+            hex::encode([0x15; 32]),
+            hex::encode(TOP_LEVEL_GUARD_KEY_HASH)
+        );
+        let tx = dijkstra_tx(&cbor);
+        let mapped = Mapper::new(NoLedger).map_tx(&tx);
+
+        assert_eq!(
+            common(&mapped)
+                .required_top_level_guards
+                .iter()
+                .map(|x| x.datum.clone())
+                .collect::<Vec<_>>(),
+            vec![None]
+        );
+    }
+
+    #[test]
+    fn a_guarding_redeemer_maps_to_the_guarding_purpose() {
+        assert_eq!(
+            Mapper::new(NoLedger).map_multi_era_purpose(&trv::MultiEraRedeemerTag::Guarding),
+            u5c::RedeemerPurpose::Guarding,
+            "a guarding redeemer maps to the purpose of the same name"
         );
     }
 
@@ -946,6 +2072,78 @@ mod tests {
                 "in {era}, each entry maps its own key and value bytes, the Spend entry with its two byte memory count"
             );
         }
+    }
+
+    #[test]
+    fn a_guard_clause_maps_to_the_credential_it_names() {
+        use pallas_primitives::{StakeCredential, dijkstra};
+
+        let script = dijkstra::NativeScript::ScriptAll(vec![
+            dijkstra::NativeScript::ScriptRequireGuard(StakeCredential::ScriptHash(
+                [0x7a; 28].into(),
+            )),
+            dijkstra::NativeScript::ScriptPubkey([0x44; 28].into()),
+        ]);
+
+        let mapped = Mapper::<NoLedger>::map_any_native_script(
+            &trv::MultiEraNativeScript::from_decoded_dijkstra(&script),
+        );
+
+        let Some(u5c::native_script::NativeScript::ScriptAll(list)) = mapped.native_script else {
+            panic!(
+                "the root clause is script_all, got {:?}",
+                mapped.native_script
+            );
+        };
+        assert_eq!(
+            list.items[0].native_script,
+            Some(u5c::native_script::NativeScript::ScriptRequireGuard(
+                u5c::StakeCredential {
+                    stake_credential: Some(u5c::stake_credential::StakeCredential::ScriptHash(
+                        [0x7a; 28].to_vec().into()
+                    )),
+                }
+            )),
+            "the guard maps to the credential it requires, of the kind it names"
+        );
+    }
+
+    #[test]
+    fn a_dijkstra_pool_registration_maps_the_bls_key_it_fills() {
+        let block = dijkstra_block(include_str!("../../../test_data/dijkstra6.block"));
+        let txs = block.txs();
+        let expected: Vec<u5c::PoolBlsKey> = txs
+            .iter()
+            .flat_map(|tx| tx.certs())
+            .filter_map(|cert| {
+                cert.bls_key().map(|k| u5c::PoolBlsKey {
+                    bls_pubkey: k.bls_pubkey.to_vec().into(),
+                    bls_possession_proof: k.bls_possession_proof.to_vec().into(),
+                })
+            })
+            .collect();
+        assert_eq!(
+            expected.len(),
+            2,
+            "this block's two pool registrations each fill the BLS key slot"
+        );
+
+        let mapped = Mapper::new(NoLedger).map_block(&block);
+        let found: Vec<u5c::PoolBlsKey> = mapped
+            .body
+            .iter()
+            .flat_map(|body| body.tx.iter())
+            .flat_map(|tx| common(tx).certificates.iter())
+            .filter_map(|cert| match &cert.certificate {
+                Some(u5c::certificate::Certificate::PoolRegistration(x)) => x.bls_key.clone(),
+                _ => None,
+            })
+            .collect();
+
+        assert_eq!(
+            found, expected,
+            "each pool registration's key and proof map to its certificate"
+        );
     }
 
     #[test]
