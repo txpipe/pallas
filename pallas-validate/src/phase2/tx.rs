@@ -146,6 +146,8 @@ fn protocol_version_from_pparams(pparams: &MultiEraProtocolParameters) -> Protoc
         MultiEraProtocolParameters::Alonzo(p) => p.protocol_version,
         MultiEraProtocolParameters::Babbage(p) => p.protocol_version,
         MultiEraProtocolParameters::Conway(p) => p.protocol_version,
+        #[cfg(feature = "unstable")]
+        MultiEraProtocolParameters::Dijkstra(p) => p.protocol_version,
     };
     ProtocolVersion::new(
         u32::try_from(major).unwrap_or(u32::MAX),
@@ -159,6 +161,12 @@ fn cost_model_values<'a>(
 ) -> Option<&'a [i64]> {
     match pparams {
         MultiEraProtocolParameters::Conway(p) => match language {
+            Language::PlutusV1 => p.cost_models_for_script_languages.plutus_v1.as_deref(),
+            Language::PlutusV2 => p.cost_models_for_script_languages.plutus_v2.as_deref(),
+            Language::PlutusV3 => p.cost_models_for_script_languages.plutus_v3.as_deref(),
+        },
+        #[cfg(feature = "unstable")]
+        MultiEraProtocolParameters::Dijkstra(p) => match language {
             Language::PlutusV1 => p.cost_models_for_script_languages.plutus_v1.as_deref(),
             Language::PlutusV2 => p.cost_models_for_script_languages.plutus_v2.as_deref(),
             Language::PlutusV3 => p.cost_models_for_script_languages.plutus_v3.as_deref(),
@@ -184,6 +192,8 @@ fn budget_from_pparams(pparams: &MultiEraProtocolParameters) -> ExBudget {
         MultiEraProtocolParameters::Alonzo(p) => p.max_tx_ex_units,
         MultiEraProtocolParameters::Babbage(p) => p.max_tx_ex_units,
         MultiEraProtocolParameters::Conway(p) => p.max_tx_ex_units,
+        #[cfg(feature = "unstable")]
+        MultiEraProtocolParameters::Dijkstra(p) => p.max_tx_ex_units,
         MultiEraProtocolParameters::Byron(_) | MultiEraProtocolParameters::Shelley(_) => {
             return DEFAULT_EX_BUDGET;
         }
@@ -241,6 +251,15 @@ fn eval_tx_inner(
     slot_config: &SlotConfig,
     deduplicate_redeemers: bool,
 ) -> Result<Vec<TxEvalResult>, Error> {
+    if !matches!(
+        tx,
+        MultiEraTx::Byron(_)
+            | MultiEraTx::AlonzoCompatible(..)
+            | MultiEraTx::Babbage(_)
+            | MultiEraTx::Conway(_)
+    ) {
+        return Err(Error::WrongEra());
+    }
     let utxos = utxos
         .iter()
         .map(|(txoref, eracbor)| {

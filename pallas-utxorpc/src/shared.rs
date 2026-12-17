@@ -2562,7 +2562,11 @@ macro_rules! impl_cardano_mapper_shared {
                         .into(),
                         ..Default::default()
                     },
-                    _ => unimplemented!(),
+                    #[cfg(feature = "unstable")]
+                    MultiEraProtocolParameters::Dijkstra(_) => {
+                        unimplemented!("map_pparams is not yet implemented for Dijkstra")
+                    }
+                    _ => unimplemented!("map_pparams has no arm for these protocol parameters"),
                 }
             }
 
