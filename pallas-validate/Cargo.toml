@@ -30,3 +30,4 @@ amaru-uplc = { version = "0.1.0", optional = true } # v2: remove amaru-uplc; Fla
 
 [features]
 phase2 = ["dep:pallas-plutus", "amaru-uplc"]
+unstable = ["pallas-traverse/unstable", "pallas-primitives/unstable"]

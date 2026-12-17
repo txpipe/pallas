@@ -91,6 +91,13 @@ pub fn validate_tx(
             }
             _ => Err(TxAndProtParamsDiffer),
         },
+        #[cfg(feature = "unstable")]
+        (MultiEraProtocolParameters::Dijkstra(_), _) => match metx {
+            MultiEraTx::Dijkstra(_) | MultiEraTx::DijkstraSub(..) => {
+                Err(crate::utils::ValidationError::UnsupportedEra)
+            }
+            _ => Err(TxAndProtParamsDiffer),
+        },
         (_, None) => Err(EnvMissingAccountState),
     }
 }
