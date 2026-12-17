@@ -1,4 +1,4 @@
-//! Transaction builders for the schema test modules.
+//! Fixture decoders and transaction builders for the schema test modules.
 
 use pallas_codec::minicbor::{self, data::Tag};
 use pallas_traverse as trv;
@@ -56,6 +56,24 @@ const CERTIFICATE_REDEEMER_TAG: u8 = 2;
 
 /// The Conway redeemer tag of a withdrawal's redeemer.
 const REWARD_REDEEMER_TAG: u8 = 3;
+
+/// Decodes a hex encoded Conway transaction.
+pub fn conway_tx(tx_str: &str) -> trv::MultiEraTx<'_> {
+    let cbor: &'static [u8] = Box::leak(hex::decode(tx_str).unwrap().into_boxed_slice());
+    trv::MultiEraTx::decode_for_era(trv::Era::Conway, cbor).unwrap()
+}
+
+/// Decodes a hex encoded Dijkstra block.
+pub fn dijkstra_block(block_str: &str) -> trv::MultiEraBlock<'_> {
+    let cbor: &'static [u8] = Box::leak(hex::decode(block_str).unwrap().into_boxed_slice());
+    trv::MultiEraBlock::decode(cbor).unwrap()
+}
+
+/// Decodes a hex encoded Dijkstra transaction.
+pub fn dijkstra_tx(tx_str: &str) -> trv::MultiEraTx<'_> {
+    let cbor: &'static [u8] = Box::leak(hex::decode(tx_str).unwrap().into_boxed_slice());
+    trv::MultiEraTx::decode_for_era(trv::Era::Dijkstra, cbor).unwrap()
+}
 
 /// A Conway transaction with a redeemer for the certificate at each of positions 0 and 1.
 pub fn conway_tx_with_certificate_redeemers() -> trv::MultiEraTx<'static> {
@@ -264,6 +282,279 @@ const fn reward_account(fill: u8) -> [u8; 29] {
     let mut account = [fill; 29];
     account[0] = 0xe0;
     account
+}
+
+/// The account `dijkstra_tx_with_account_fields` deposits into.
+pub const DEPOSIT_ACCOUNT: [u8; 29] = reward_account(0x21);
+
+/// The coin `dijkstra_tx_with_account_fields` deposits into `DEPOSIT_ACCOUNT`.
+pub const DEPOSIT_COIN: u64 = 4_000_000;
+
+/// The account of `dijkstra_tx_with_account_fields` whose interval has only a lower bound.
+pub const LOWER_BOUND_ACCOUNT: [u8; 29] = reward_account(0x22);
+
+/// The account of `dijkstra_tx_with_account_fields` whose interval has only an upper bound.
+pub const UPPER_BOUND_ACCOUNT: [u8; 29] = reward_account(0x23);
+
+/// The account of `dijkstra_tx_with_account_fields` whose interval has both bounds.
+pub const BOUNDED_ACCOUNT: [u8; 29] = reward_account(0x24);
+
+/// The account of `dijkstra_tx_with_account_fields` whose interval is a bare coin.
+pub const COIN_ACCOUNT: [u8; 29] = reward_account(0x25);
+
+/// The account of the first starting interval of `dijkstra_tx_with_account_fields`, a lower bound.
+pub const STARTING_ACCOUNT: [u8; 29] = reward_account(0x26);
+
+/// The account the first sub transaction of `dijkstra_tx_with_account_fields` deposits into.
+pub const SUB_DEPOSIT_ACCOUNT: [u8; 29] = reward_account(0x27);
+
+/// The account of the interval of the first sub transaction of `dijkstra_tx_with_account_fields`, an upper bound.
+pub const SUB_INTERVAL_ACCOUNT: [u8; 29] = reward_account(0x28);
+
+/// The account `dijkstra_tx_with_account_fields` deposits into after `DEPOSIT_ACCOUNT`.
+pub const SECOND_DEPOSIT_ACCOUNT: [u8; 29] = reward_account(0x29);
+
+/// The account of the second starting interval of `dijkstra_tx_with_account_fields`, an upper bound.
+pub const SECOND_STARTING_ACCOUNT: [u8; 29] = reward_account(0x2a);
+
+/// The account the second sub transaction of `dijkstra_tx_with_account_fields` deposits into.
+pub const SECOND_SUB_DEPOSIT_ACCOUNT: [u8; 29] = reward_account(0x2b);
+
+/// Writes `[lower, upper]` with nil for a bound that is absent.
+fn write_interval(e: &mut minicbor::Encoder<Vec<u8>>, lower: Option<u64>, upper: Option<u64>) {
+    e.array(2).unwrap();
+    for bound in [lower, upper] {
+        match bound {
+            Some(coin) => e.u64(coin).unwrap(),
+            None => e.null().unwrap(),
+        };
+    }
+}
+
+/// A Dijkstra transaction with two direct deposits, an account balance interval of each of the four shapes, two starting intervals, and two sub transactions with a deposit of their own, the first also with an interval.
+pub fn dijkstra_tx_with_account_fields() -> trv::MultiEraTx<'static> {
+    let mut e = minicbor::Encoder::new(Vec::new());
+    e.array(4).unwrap();
+
+    e.map(7).unwrap();
+    e.u8(0).unwrap();
+    e.tag(Tag::new(258)).unwrap();
+    e.array(1).unwrap();
+    e.array(2).unwrap();
+    e.bytes(&[0x11; 32]).unwrap();
+    e.u8(0).unwrap();
+    e.u8(1).unwrap();
+    e.array(0).unwrap();
+    e.u8(2).unwrap();
+    e.u32(1_000).unwrap();
+
+    // sub_transaction = [body, witness set, auxiliary data or nil]
+    e.u8(23).unwrap();
+    e.tag(Tag::new(258)).unwrap();
+    e.array(2).unwrap();
+    e.array(3).unwrap();
+    e.map(4).unwrap();
+    e.u8(0).unwrap();
+    e.tag(Tag::new(258)).unwrap();
+    e.array(1).unwrap();
+    e.array(2).unwrap();
+    e.bytes(&[0x12; 32]).unwrap();
+    e.u8(0).unwrap();
+    e.u8(1).unwrap();
+    e.array(0).unwrap();
+    e.u8(25).unwrap();
+    e.map(1).unwrap();
+    e.bytes(&SUB_DEPOSIT_ACCOUNT).unwrap();
+    e.u64(12).unwrap();
+    e.u8(26).unwrap();
+    e.map(1).unwrap();
+    e.bytes(&SUB_INTERVAL_ACCOUNT).unwrap();
+    write_interval(&mut e, None, Some(13));
+    e.map(0).unwrap();
+    e.null().unwrap();
+    e.array(3).unwrap();
+    e.map(3).unwrap();
+    e.u8(0).unwrap();
+    e.tag(Tag::new(258)).unwrap();
+    e.array(1).unwrap();
+    e.array(2).unwrap();
+    e.bytes(&[0x10; 32]).unwrap();
+    e.u8(0).unwrap();
+    e.u8(1).unwrap();
+    e.array(0).unwrap();
+    e.u8(25).unwrap();
+    e.map(1).unwrap();
+    e.bytes(&SECOND_SUB_DEPOSIT_ACCOUNT).unwrap();
+    e.u64(14).unwrap();
+    e.map(0).unwrap();
+    e.null().unwrap();
+
+    e.u8(25).unwrap();
+    e.map(2).unwrap();
+    e.bytes(&DEPOSIT_ACCOUNT).unwrap();
+    e.u64(DEPOSIT_COIN).unwrap();
+    e.bytes(&SECOND_DEPOSIT_ACCOUNT).unwrap();
+    e.u64(15).unwrap();
+
+    e.u8(26).unwrap();
+    e.map(4).unwrap();
+    e.bytes(&LOWER_BOUND_ACCOUNT).unwrap();
+    write_interval(&mut e, Some(5), None);
+    e.bytes(&UPPER_BOUND_ACCOUNT).unwrap();
+    write_interval(&mut e, None, Some(6));
+    e.bytes(&BOUNDED_ACCOUNT).unwrap();
+    write_interval(&mut e, Some(7), Some(8));
+    e.bytes(&COIN_ACCOUNT).unwrap();
+    e.u64(9).unwrap();
+
+    e.u8(27).unwrap();
+    e.map(2).unwrap();
+    e.bytes(&STARTING_ACCOUNT).unwrap();
+    write_interval(&mut e, Some(10), None);
+    e.bytes(&SECOND_STARTING_ACCOUNT).unwrap();
+    write_interval(&mut e, None, Some(16));
+
+    e.map(0).unwrap();
+    e.null().unwrap();
+    e.bool(true).unwrap();
+
+    let cbor: &'static [u8] = Box::leak(e.into_writer().into_boxed_slice());
+    trv::MultiEraTx::decode_for_era(trv::Era::Dijkstra, cbor).unwrap()
+}
+
+/// The key credential of the top body's guards.
+pub const GUARD_KEY_HASH: [u8; 28] = [0x31; 28];
+
+/// The script credential of the top body's guards.
+pub const GUARD_SCRIPT_HASH: [u8; 28] = [0x32; 28];
+
+/// The key hash of the sub body's guards.
+pub const SUB_GUARD_KEY_HASH: [u8; 28] = [0x33; 28];
+
+/// A Dijkstra transaction whose guards are a key and a script credential and whose one sub transaction's guards are a bare key hash.
+pub fn dijkstra_tx_with_guards() -> trv::MultiEraTx<'static> {
+    let mut e = minicbor::Encoder::new(Vec::new());
+    e.array(4).unwrap();
+
+    e.map(5).unwrap();
+    e.u8(0).unwrap();
+    e.tag(Tag::new(258)).unwrap();
+    e.array(1).unwrap();
+    e.array(2).unwrap();
+    e.bytes(&[0x13; 32]).unwrap();
+    e.u8(0).unwrap();
+    e.u8(1).unwrap();
+    e.array(0).unwrap();
+    e.u8(2).unwrap();
+    e.u32(1_000).unwrap();
+
+    e.u8(14).unwrap();
+    e.tag(Tag::new(258)).unwrap();
+    e.array(2).unwrap();
+    e.array(2).unwrap();
+    e.u8(0).unwrap();
+    e.bytes(&GUARD_KEY_HASH).unwrap();
+    e.array(2).unwrap();
+    e.u8(1).unwrap();
+    e.bytes(&GUARD_SCRIPT_HASH).unwrap();
+
+    e.u8(23).unwrap();
+    e.tag(Tag::new(258)).unwrap();
+    e.array(1).unwrap();
+    e.array(3).unwrap();
+    e.map(3).unwrap();
+    e.u8(0).unwrap();
+    e.tag(Tag::new(258)).unwrap();
+    e.array(1).unwrap();
+    e.array(2).unwrap();
+    e.bytes(&[0x14; 32]).unwrap();
+    e.u8(0).unwrap();
+    e.u8(1).unwrap();
+    e.array(0).unwrap();
+    e.u8(14).unwrap();
+    e.tag(Tag::new(258)).unwrap();
+    e.array(1).unwrap();
+    e.bytes(&SUB_GUARD_KEY_HASH).unwrap();
+    e.map(0).unwrap();
+    e.null().unwrap();
+
+    e.map(0).unwrap();
+    e.null().unwrap();
+    e.bool(true).unwrap();
+
+    let cbor: &'static [u8] = Box::leak(e.into_writer().into_boxed_slice());
+    trv::MultiEraTx::decode_for_era(trv::Era::Dijkstra, cbor).unwrap()
+}
+
+/// The key credential the top body requires of the top level guards, with a datum.
+pub const TOP_LEVEL_GUARD_KEY_HASH: [u8; 28] = [0x34; 28];
+
+/// The integer datum the top body gives its key credential.
+pub const TOP_LEVEL_GUARD_DATUM: i64 = 7;
+
+/// The script credential the top body requires of the top level guards, with no datum.
+pub const TOP_LEVEL_GUARD_SCRIPT_HASH: [u8; 28] = [0x35; 28];
+
+/// The key credential the sub body requires of the top level guards.
+pub const SUB_TOP_LEVEL_GUARD_KEY_HASH: [u8; 28] = [0x36; 28];
+
+/// A Dijkstra transaction whose body requires a key credential with an integer datum and a script credential with none and whose one sub body requires a key credential with a constructor datum.
+pub fn dijkstra_tx_with_required_top_level_guards() -> trv::MultiEraTx<'static> {
+    let mut e = minicbor::Encoder::new(Vec::new());
+    e.array(4).unwrap();
+
+    e.map(5).unwrap();
+    e.u8(0).unwrap();
+    e.tag(Tag::new(258)).unwrap();
+    e.array(1).unwrap();
+    e.array(2).unwrap();
+    e.bytes(&[0x15; 32]).unwrap();
+    e.u8(0).unwrap();
+    e.u8(1).unwrap();
+    e.array(0).unwrap();
+    e.u8(2).unwrap();
+    e.u32(1_000).unwrap();
+
+    e.u8(23).unwrap();
+    e.tag(Tag::new(258)).unwrap();
+    e.array(1).unwrap();
+    e.array(3).unwrap();
+    e.map(3).unwrap();
+    e.u8(0).unwrap();
+    e.tag(Tag::new(258)).unwrap();
+    e.array(1).unwrap();
+    e.array(2).unwrap();
+    e.bytes(&[0x16; 32]).unwrap();
+    e.u8(0).unwrap();
+    e.u8(1).unwrap();
+    e.array(0).unwrap();
+    e.u8(24).unwrap();
+    e.map(1).unwrap();
+    e.array(2).unwrap();
+    e.u8(0).unwrap();
+    e.bytes(&SUB_TOP_LEVEL_GUARD_KEY_HASH).unwrap();
+    e.tag(Tag::new(121)).unwrap();
+    e.array(0).unwrap();
+    e.map(0).unwrap();
+    e.null().unwrap();
+
+    e.u8(24).unwrap();
+    e.map(2).unwrap();
+    e.array(2).unwrap();
+    e.u8(0).unwrap();
+    e.bytes(&TOP_LEVEL_GUARD_KEY_HASH).unwrap();
+    e.i64(TOP_LEVEL_GUARD_DATUM).unwrap();
+    e.array(2).unwrap();
+    e.u8(1).unwrap();
+    e.bytes(&TOP_LEVEL_GUARD_SCRIPT_HASH).unwrap();
+    e.null().unwrap();
+
+    e.map(0).unwrap();
+    e.null().unwrap();
+    e.bool(true).unwrap();
+
+    let cbor: &'static [u8] = Box::leak(e.into_writer().into_boxed_slice());
+    trv::MultiEraTx::decode_for_era(trv::Era::Dijkstra, cbor).unwrap()
 }
 
 /// The PlutusV2, PlutusV3 and PlutusV4 scripts in the auxiliary data of `dijkstra_tx_with_aux_plutus_scripts`.
