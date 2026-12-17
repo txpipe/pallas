@@ -16,6 +16,10 @@ pub enum ValidationError {
     #[error("unknown protocol parameters")]
     UnknownProtParams,
 
+    #[cfg(feature = "unstable")]
+    #[error("unsupported era")]
+    UnsupportedEra,
+
     #[error("{0}")]
     Byron(ByronError),
 

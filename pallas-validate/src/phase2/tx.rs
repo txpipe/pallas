@@ -33,6 +33,16 @@ pub fn eval_tx(
     utxos: &UtxoMap,
     slot_config: &SlotConfig,
 ) -> Result<Vec<TxEvalResult>, Error> {
+    if !matches!(
+        tx,
+        MultiEraTx::Byron(_)
+            | MultiEraTx::AlonzoCompatible(..)
+            | MultiEraTx::Babbage(_)
+            | MultiEraTx::Conway(_)
+    ) {
+        return Err(Error::WrongEra());
+    }
+
     let utxos = utxos
         .iter()
         .map(|(txoref, eracbor)| {
