@@ -27,6 +27,51 @@ macro_rules! impl_cardano_mapper_before_v1 {
             Some(u5c::metadatum::Metadatum::Int(n as i64))
         }
 
+        /// Returns the mapped block unchanged, as this schema has no Leios or Peras field.
+        fn with_dijkstra_block_fields(
+            mapped: u5c::Block,
+            _block: &pallas_traverse::MultiEraBlock,
+        ) -> u5c::Block {
+            mapped
+        }
+
+        /// Returns the update unchanged, as this schema has no field for a key after 33.
+        fn with_dijkstra_update(
+            update: ParamUpdate,
+            _: &pallas_traverse::MultiEraParamUpdate,
+        ) -> ParamUpdate {
+            update
+        }
+
+        /// An empty parameter set, as this schema has no field after the DRep inactivity period.
+        #[cfg(feature = "unstable")]
+        fn dijkstra_pparams(_: &pallas_validate::utils::DijkstraProtParams) -> u5c::PParams {
+            u5c::PParams::default()
+        }
+
+        /// Returns the unspecified purpose for a guarding redeemer, for which this schema has no member.
+        #[cfg(feature = "unstable")]
+        fn guarding_purpose() -> u5c::RedeemerPurpose {
+            u5c::RedeemerPurpose::Unspecified
+        }
+
+        /// Returns no clause for a guard clause, for which this schema has no member.
+        #[cfg(feature = "unstable")]
+        fn native_script_guard(
+            _: &pallas_primitives::StakeCredential,
+        ) -> Option<u5c::native_script::NativeScript> {
+            None
+        }
+
+        /// Returns the certificate unchanged, as this schema has no field for a pool BLS key.
+        #[cfg(feature = "unstable")]
+        fn with_pool_bls_key(
+            cert: Option<u5c::certificate::Certificate>,
+            _: Option<&pallas_primitives::dijkstra::BlsKey>,
+        ) -> Option<u5c::certificate::Certificate> {
+            cert
+        }
+
         /// The fields a sub transaction shares, which this schema defines on the transaction itself.
         #[cfg(test)]
         fn common(tx: &u5c::Tx) -> &u5c::Tx {
@@ -244,6 +289,85 @@ macro_rules! impl_cardano_mapper_before_v1 {
                         (SCRIPT_REWARD_ACCOUNT.to_vec(), false),
                     ]
                 );
+            }
+
+            #[cfg(feature = "unstable")]
+            fn native(x: u5c::NativeScript) -> u5c::Script {
+                u5c::Script {
+                    script: Some(u5c::script::Script::Native(x)),
+                }
+            }
+
+            #[cfg(feature = "unstable")]
+            fn unset() -> u5c::NativeScript {
+                u5c::NativeScript { native_script: None }
+            }
+
+            #[test]
+            #[cfg(feature = "unstable")]
+            fn a_dijkstra_guard_clause_maps_to_unset_beside_its_aux_plutus_v4_script() {
+                let cbor = super::script_tests::fixture("dijkstra-scripts.tx");
+                let tx = MultiEraTx::decode_for_era(pallas_traverse::Era::Dijkstra, &cbor)
+                    .expect("the fixture decodes");
+                let mapper = Mapper::new(NoLedger);
+
+                assert_eq!(mapper.collect_all_scripts(&tx), vec![native(unset())]);
+                assert_eq!(
+                    mapper.collect_all_aux_scripts(&tx),
+                    vec![
+                        native(unset()),
+                        u5c::Script {
+                            script: u5c::script::Script::PlutusV4(vec![0xd8, 0x79, 0x80].into())
+                                .into(),
+                        },
+                    ]
+                );
+            }
+
+            #[test]
+            #[cfg(feature = "unstable")]
+            fn a_nested_dijkstra_guard_clause_keeps_its_position() {
+                use pallas_primitives::dijkstra;
+
+                let script = dijkstra::NativeScript::ScriptAll(vec![
+                    dijkstra::NativeScript::ScriptRequireGuard(
+                        pallas_primitives::StakeCredential::AddrKeyhash([7; 28].into()),
+                    ),
+                    dijkstra::NativeScript::ScriptPubkey([1; 28].into()),
+                ]);
+
+                assert_eq!(
+                    Mapper::<NoLedger>::map_any_native_script(
+                        &pallas_traverse::MultiEraNativeScript::from_decoded_dijkstra(&script)
+                    ),
+                    u5c::NativeScript {
+                        native_script: Some(u5c::native_script::NativeScript::ScriptAll(
+                            u5c::NativeScriptList {
+                                items: vec![
+                                    unset(),
+                                    Mapper::<NoLedger>::map_native_script(
+                                        &alonzo::NativeScript::ScriptPubkey([1; 28].into())
+                                    ),
+                                ],
+                            }
+                        )),
+                    }
+                );
+            }
+
+            #[test]
+            #[cfg(feature = "unstable")]
+            fn a_dijkstra_parameter_change_proposal_maps_to_an_empty_update() {
+                let proposals = super::gov_tests::mapped_proposals("dijkstra-param-change.tx");
+                let Some(u5c::governance_action::GovernanceAction::ParameterChangeAction(action)) =
+                    proposals[0]
+                        .gov_action
+                        .as_ref()
+                        .and_then(|x| x.governance_action.as_ref())
+                else {
+                    panic!("the proposal maps to a parameter change");
+                };
+                assert_eq!(action.protocol_param_update, Some(ParamUpdate::default()));
             }
 
             #[test]
