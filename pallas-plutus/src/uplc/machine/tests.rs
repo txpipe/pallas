@@ -1025,6 +1025,8 @@ fn builtin_table_covers_every_default_function_and_seam_supports_costs_logs_and_
     );
     assert_eq!(oob_outcome.term(), Err(MachineError::OutOfBudget));
     assert!(oob_outcome.logs.is_empty());
+    // The six steps taken before the builtin wait in a batch that is never charged.
+    assert_eq!(oob_outcome.spent, ExBudget::new(50, 10));
 
     // Logs emitted before a subsequent `error` are preserved in EvalOutcome::logs.
     let trace_then_err = prog(
