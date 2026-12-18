@@ -80,6 +80,9 @@ use pallas_primitives::{
 };
 
 #[cfg(feature = "unstable")]
+use std::sync::Arc;
+
+#[cfg(feature = "unstable")]
 use pallas_primitives::dijkstra;
 
 mod support;
@@ -245,12 +248,29 @@ pub enum MultiEraTx<'b> {
     ),
 }
 
+#[cfg(feature = "unstable")]
+#[derive(Debug, Clone)]
+enum TopLevelPlutusData<'b> {
+    Borrowed(&'b [KeepRaw<'b, pallas_primitives::PlutusData>]),
+    Shared(Arc<[KeepRaw<'b, pallas_primitives::PlutusData>]>),
+}
+
+#[cfg(feature = "unstable")]
+impl<'b> TopLevelPlutusData<'b> {
+    fn as_slice(&self) -> &[KeepRaw<'b, pallas_primitives::PlutusData>] {
+        match self {
+            Self::Borrowed(data) => data,
+            Self::Shared(data) => data,
+        }
+    }
+}
+
 /// The facts of a Dijkstra top level transaction that each of its sub transactions reads.
 #[cfg(feature = "unstable")]
 #[derive(Debug, Clone)]
 pub struct TopLevelFacts<'b> {
     success: bool,
-    plutus_data: &'b [KeepRaw<'b, pallas_primitives::PlutusData>],
+    plutus_data: TopLevelPlutusData<'b>,
 }
 
 /// Ada-plus-multi-asset value normalized across eras.

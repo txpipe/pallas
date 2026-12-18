@@ -398,7 +398,7 @@ impl<'b> MultiEraTx<'b> {
     #[cfg(feature = "unstable")]
     pub fn top_level_plutus_data(&self) -> &[KeepRaw<'b, PlutusData>] {
         match self {
-            Self::DijkstraSub(_, top) => top.plutus_data,
+            Self::DijkstraSub(_, top) => top.plutus_data.as_slice(),
             Self::Byron(_)
             | Self::AlonzoCompatible(..)
             | Self::Babbage(_)

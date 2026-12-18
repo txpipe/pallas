@@ -10,6 +10,9 @@ use pallas_primitives::{
 };
 
 #[cfg(feature = "unstable")]
+use std::sync::Arc;
+
+#[cfg(feature = "unstable")]
 use pallas_primitives::dijkstra;
 
 use crate::{
@@ -19,7 +22,7 @@ use crate::{
 };
 
 #[cfg(feature = "unstable")]
-use crate::TopLevelFacts;
+use crate::{TopLevelFacts, TopLevelPlutusData};
 
 impl<'b> MultiEraTx<'b> {
     pub fn from_byron(tx: &'b byron::TxPayload<'b>) -> Self {
@@ -50,12 +53,13 @@ impl<'b> MultiEraTx<'b> {
     ) -> Self {
         let top = TopLevelFacts {
             success: MultiEraTx::from_dijkstra(top).is_valid(),
-            plutus_data: top
-                .transaction_witness_set
-                .plutus_data
-                .as_ref()
-                .map(|x| x.as_ref())
-                .unwrap_or(&[]),
+            plutus_data: TopLevelPlutusData::Borrowed(
+                top.transaction_witness_set
+                    .plutus_data
+                    .as_ref()
+                    .map(|x| x.as_ref())
+                    .unwrap_or(&[]),
+            ),
         };
 
         Self::DijkstraSub(Box::new(Cow::Borrowed(tx)), Box::new(top))
@@ -1146,6 +1150,51 @@ impl<'b> MultiEraTx<'b> {
                 .map(|sub| MultiEraTx::from_dijkstra_sub(sub, x))
                 .collect(),
             // The rule admits no nesting, so a sub transaction carries none.
+            MultiEraTx::DijkstraSub(..) => vec![],
+            MultiEraTx::Byron(_)
+            | MultiEraTx::AlonzoCompatible(..)
+            | MultiEraTx::Babbage(_)
+            | MultiEraTx::Conway(_) => vec![],
+        }
+    }
+
+    /// Consumes the transaction and returns the sub transactions at body key
+    /// 23, each read as a transaction of its own. Empty for eras before
+    /// Dijkstra and for a sub transaction.
+    #[cfg(feature = "unstable")]
+    pub fn into_sub_transactions(self) -> Vec<MultiEraTx<'b>> {
+        let success = self.is_valid();
+        match self {
+            MultiEraTx::Dijkstra(x) => match *x {
+                Cow::Borrowed(top) => top
+                    .transaction_body
+                    .sub_transactions
+                    .iter()
+                    .flat_map(|subs| subs.iter())
+                    .map(|sub| MultiEraTx::from_dijkstra_sub(sub, top))
+                    .collect(),
+                Cow::Owned(top) => {
+                    let Some(subs) = top.transaction_body.unwrap().sub_transactions else {
+                        return vec![];
+                    };
+                    let plutus_data = match top.transaction_witness_set.unwrap().plutus_data {
+                        Some(data) => {
+                            TopLevelPlutusData::Shared(Arc::from(data.unwrap().into_vec()))
+                        }
+                        None => TopLevelPlutusData::Borrowed(&[]),
+                    };
+                    subs.into_vec()
+                        .into_iter()
+                        .map(|sub| {
+                            let top = TopLevelFacts {
+                                success,
+                                plutus_data: plutus_data.clone(),
+                            };
+                            MultiEraTx::DijkstraSub(Box::new(Cow::Owned(sub)), Box::new(top))
+                        })
+                        .collect()
+                }
+            },
             MultiEraTx::DijkstraSub(..) => vec![],
             MultiEraTx::Byron(_)
             | MultiEraTx::AlonzoCompatible(..)
@@ -2629,5 +2678,224 @@ mod tests {
             ],
             "the parent's inputs, reference inputs and collateral, then each sub transaction's inputs and reference inputs, with repeats kept"
         );
+    }
+
+    #[test]
+    fn into_sub_transactions_outlive_the_parent() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<MultiEraTx<'_>>();
+
+        fn decode_sub_transactions(cbor: &[u8]) -> Vec<MultiEraTx<'_>> {
+            let parent = MultiEraTx::decode_for_era(Era::Dijkstra, cbor)
+                .expect("a Dijkstra transaction decodes");
+            parent.into_sub_transactions()
+        }
+
+        let account = [0xe1; 29];
+        let sub_a = testing::sub_body_with_account_fields(&account, 100);
+        let sub_b = testing::sub_body_with_account_fields(&account, 200);
+        let body = testing::body_with_account_fields(&account, 50, &[&sub_a, &sub_b]);
+        let witnesses = testing::empty_witness_set();
+        let expected_hashes = [Hasher::<256>::hash(&sub_a), Hasher::<256>::hash(&sub_b)];
+
+        for valid in [true, false] {
+            let cbor = testing::dijkstra_block_tx(&body, &witnesses, None, valid);
+            let subs = decode_sub_transactions(&cbor);
+            let actual_hashes: Vec<_> = subs.iter().map(|sub| sub.hash()).collect();
+
+            assert_eq!(actual_hashes, expected_hashes);
+            for sub in &subs {
+                assert_eq!(sub.is_valid(), valid);
+                assert!(sub.top_level_plutus_data().is_empty());
+            }
+        }
+
+        let mempool = testing::dijkstra_mempool_tx(&body, &witnesses, None);
+        let subs = decode_sub_transactions(&mempool);
+        let actual_hashes: Vec<_> = subs.iter().map(|sub| sub.hash()).collect();
+
+        assert_eq!(actual_hashes, expected_hashes);
+        for sub in &subs {
+            assert!(sub.is_valid());
+            assert!(sub.top_level_plutus_data().is_empty());
+        }
+    }
+
+    #[test]
+    fn into_sub_transactions_shares_top_level_datums_of_an_owned_parent() {
+        let (first, second, own): (&[u8], &[u8], &[u8]) = (&[0x01], &[0x02], &[0x03]);
+        let sub_a = testing::sub_body_with_hashes_and_treasury(5);
+        let sub_b = testing::sub_body_with_hashes_and_treasury(6);
+        let sub_a_witnesses = testing::witness_set_with_plutus_data(&[own]);
+        let empty = testing::empty_witness_set();
+        let body = testing::body_with_witnessed_sub_transactions(&[
+            (&sub_a, &sub_a_witnesses),
+            (&sub_b, &empty),
+        ]);
+        let top_witnesses = testing::witness_set_with_plutus_data(&[first, second]);
+        let expected_hashes = [Hasher::<256>::hash(&sub_a), Hasher::<256>::hash(&sub_b)];
+
+        let raw = |data: &[KeepRaw<'_, pallas_primitives::PlutusData>]| {
+            data.iter()
+                .map(|x| x.raw_cbor().to_vec())
+                .collect::<Vec<_>>()
+        };
+
+        for (cbor, valid) in [
+            (
+                testing::dijkstra_block_tx(&body, &top_witnesses, None, true),
+                true,
+            ),
+            (
+                testing::dijkstra_block_tx(&body, &top_witnesses, None, false),
+                false,
+            ),
+            (
+                testing::dijkstra_mempool_tx(&body, &top_witnesses, None),
+                true,
+            ),
+        ] {
+            let top = MultiEraTx::decode_for_era(Era::Dijkstra, &cbor).unwrap();
+            let expected_datums = raw(top.plutus_data());
+            assert_eq!(expected_datums, [first, second]);
+
+            let subs = top.into_sub_transactions();
+            let actual_hashes: Vec<_> = subs.iter().map(|s| s.hash()).collect();
+            assert_eq!(actual_hashes, expected_hashes);
+            for sub in &subs {
+                assert_eq!(sub.is_valid(), valid);
+                assert_eq!(raw(sub.top_level_plutus_data()), expected_datums);
+            }
+            assert!(
+                std::ptr::eq(
+                    subs[0].top_level_plutus_data().as_ptr(),
+                    subs[1].top_level_plutus_data().as_ptr(),
+                ),
+                "sub transactions of one owned parent must share one copy of the top level datums"
+            );
+            assert_eq!(raw(subs[0].plutus_data()), [own]);
+            assert_eq!(
+                subs[0]
+                    .find_plutus_data(&Hasher::<256>::hash(first))
+                    .map(|x| x.raw_cbor()),
+                Some(first)
+            );
+        }
+    }
+
+    #[test]
+    fn into_sub_transactions_borrows_from_a_borrowed_parent() {
+        let (first, second): (&[u8], &[u8]) = (&[0x01], &[0x02]);
+        let sub_a = testing::sub_body_with_hashes_and_treasury(5);
+        let sub_b = testing::sub_body_with_hashes_and_treasury(6);
+        let empty = testing::empty_witness_set();
+        let body =
+            testing::body_with_witnessed_sub_transactions(&[(&sub_a, &empty), (&sub_b, &empty)]);
+        let top_witnesses = testing::witness_set_with_plutus_data(&[first, second]);
+        let expected_hashes = [Hasher::<256>::hash(&sub_a), Hasher::<256>::hash(&sub_b)];
+
+        let raw = |data: &[KeepRaw<'_, pallas_primitives::PlutusData>]| {
+            data.iter()
+                .map(|x| x.raw_cbor().to_vec())
+                .collect::<Vec<_>>()
+        };
+
+        for (witnesses, expected_datums) in [
+            (&top_witnesses, [first, second].as_slice()),
+            (&empty, [].as_slice()),
+        ] {
+            for (cbor, valid) in [
+                (
+                    testing::dijkstra_block_tx(&body, witnesses, None, true),
+                    true,
+                ),
+                (
+                    testing::dijkstra_block_tx(&body, witnesses, None, false),
+                    false,
+                ),
+                (testing::dijkstra_mempool_tx(&body, witnesses, None), true),
+            ] {
+                let decoded: dijkstra::Tx<'_> = minicbor::decode(&cbor).unwrap();
+                let expected_subs = decoded
+                    .transaction_body
+                    .sub_transactions
+                    .as_deref()
+                    .unwrap();
+                let top = MultiEraTx::from_dijkstra(&decoded);
+                let top_ptr = top.plutus_data().as_ptr();
+
+                let subs = top.into_sub_transactions();
+                let actual_hashes: Vec<_> = subs.iter().map(|s| s.hash()).collect();
+
+                assert_eq!(actual_hashes, expected_hashes);
+                for (sub, expected_sub) in subs.iter().zip(expected_subs) {
+                    assert_eq!(sub.is_valid(), valid);
+                    assert!(
+                        std::ptr::eq(sub.as_dijkstra_sub().unwrap(), expected_sub),
+                        "a borrowed parent's sub transactions must borrow from the parent"
+                    );
+                    assert_eq!(raw(sub.top_level_plutus_data()), expected_datums);
+                    if !expected_datums.is_empty() {
+                        assert!(
+                            std::ptr::eq(sub.top_level_plutus_data().as_ptr(), top_ptr),
+                            "a borrowed parent's sub transactions must borrow the parent's top level datums"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn into_sub_transactions_returns_empty_without_sub_transactions_or_outside_dijkstra() {
+        let empty_cbor = testing::dijkstra_block_tx(
+            &testing::minimal_body(),
+            &testing::empty_witness_set(),
+            None,
+            true,
+        );
+        let owned_empty = MultiEraTx::decode_for_era(Era::Dijkstra, &empty_cbor).unwrap();
+        assert!(owned_empty.into_sub_transactions().is_empty());
+
+        let decoded_empty: dijkstra::Tx<'_> = minicbor::decode(&empty_cbor).unwrap();
+        let borrowed_empty = MultiEraTx::from_dijkstra(&decoded_empty);
+        assert!(borrowed_empty.into_sub_transactions().is_empty());
+
+        let account = [0xe1; 29];
+        let sub_body = testing::sub_body_with_account_fields(&account, 100);
+        let with_sub_cbor = testing::dijkstra_block_tx(
+            &testing::body_with_account_fields(&account, 50, &[&sub_body]),
+            &testing::empty_witness_set(),
+            None,
+            true,
+        );
+        let subs = MultiEraTx::decode_for_era(Era::Dijkstra, &with_sub_cbor)
+            .unwrap()
+            .into_sub_transactions();
+        assert_eq!(subs.len(), 1);
+        for sub in subs {
+            assert!(sub.into_sub_transactions().is_empty());
+        }
+
+        let decoded_with_sub: dijkstra::Tx<'_> = minicbor::decode(&with_sub_cbor).unwrap();
+        let borrowed_subs = MultiEraTx::from_dijkstra(&decoded_with_sub).into_sub_transactions();
+        assert_eq!(borrowed_subs.len(), 1);
+        for sub in borrowed_subs {
+            assert!(sub.into_sub_transactions().is_empty());
+        }
+
+        for (era, fixture) in [
+            (Era::Byron, include_str!("../../test_data/byron1.tx")),
+            (Era::Alonzo, include_str!("../../test_data/alonzo1.tx")),
+            (Era::Babbage, include_str!("../../test_data/babbage2.tx")),
+            (Era::Conway, include_str!("../../test_data/conway1.tx")),
+        ] {
+            let cbor = hex::decode(fixture.trim()).unwrap();
+            let tx = MultiEraTx::decode_for_era(era, &cbor).unwrap();
+            assert!(
+                tx.into_sub_transactions().is_empty(),
+                "{era:?} has no sub transactions"
+            );
+        }
     }
 }
