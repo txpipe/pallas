@@ -1418,21 +1418,28 @@ fn closures_over_one_environment_at_every_level_are_dropped_on_2mib_stack() {
 fn values_bound_behind_newer_bindings_at_every_level_are_dropped_on_2mib_stack() {
     const DEPTH: usize = 100_000;
 
-    // Built directly: each level is a closure over four bindings, the oldest of them the
-    // level below, which the environment holds in a child of the tree of its second node.
-    run_on_2mib_stack(|| {
-        let mut value = CekValue::constant(Constant::Unit);
-        for _ in 0..DEPTH {
-            let mut env = Env::empty().cons(value);
-            for _ in 0..3 {
-                env = env.cons(CekValue::constant(Constant::Unit));
+    // Built directly: each level is a closure over four bindings, with the level below as
+    // the oldest or the second oldest of them. The environment holds those two in the right
+    // and the left child of the tree of its second node.
+    for older in [0usize, 1] {
+        run_on_2mib_stack(move || {
+            let mut value = CekValue::constant(Constant::Unit);
+            for _ in 0..DEPTH {
+                let mut bindings = [(); 4].map(|()| CekValue::constant(Constant::Unit));
+                bindings[older] = value;
+                let env = bindings
+                    .into_iter()
+                    .fold(Env::empty(), |env, binding| env.cons(binding));
+                value = CekValue::Lambda {
+                    body: var(4 - older),
+                    env,
+                };
             }
-            value = CekValue::Lambda { body: var(4), env };
-        }
-        let copy = value.clone();
-        drop(value);
-        drop(copy);
-    });
+            let copy = value.clone();
+            drop(value);
+            drop(copy);
+        });
+    }
 
     // Built by a script: [[cN [cN (lam x [(lam a [(lam b [(lam c (delay x)) ()]) ()]) ()])]]
     // (constr 0)], which for this N takes most of a transaction's budget.
