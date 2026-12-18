@@ -464,6 +464,58 @@ fn write_account_fields(e: &mut minicbor::Encoder<Vec<u8>>, account: &[u8], coin
     e.u64(coin).unwrap();
 }
 
+/// Builds a body with key 24 on the credential and a sub transaction per sub body.
+pub fn body_with_required_top_level_guard(
+    credential: (u8, &[u8]),
+    datum: Option<u64>,
+    sub_bodies: &[&[u8]],
+) -> Vec<u8> {
+    let mut e = minicbor::Encoder::new(Vec::new());
+    e.map(if sub_bodies.is_empty() { 4 } else { 5 }).unwrap();
+    write_mandatory_keys(&mut e);
+    write_sub_transactions(&mut e, sub_bodies);
+    write_required_top_level_guard(&mut e, credential, datum);
+    e.into_writer()
+}
+
+/// Builds a sub transaction body with key 24 on the credential.
+pub fn sub_body_with_required_top_level_guard(
+    credential: (u8, &[u8]),
+    datum: Option<u64>,
+) -> Vec<u8> {
+    let mut e = minicbor::Encoder::new(Vec::new());
+    e.map(3).unwrap();
+
+    e.u8(0).unwrap();
+    e.tag(Tag::new(258)).unwrap();
+    e.array(1).unwrap();
+    e.array(2).unwrap();
+    e.bytes(&[0x12; 32]).unwrap();
+    e.u8(0).unwrap();
+
+    e.u8(1).unwrap();
+    e.array(0).unwrap();
+
+    write_required_top_level_guard(&mut e, credential, datum);
+    e.into_writer()
+}
+
+fn write_required_top_level_guard(
+    e: &mut minicbor::Encoder<Vec<u8>>,
+    (kind, hash): (u8, &[u8]),
+    datum: Option<u64>,
+) {
+    e.u8(24).unwrap();
+    e.map(1).unwrap();
+    e.array(2).unwrap();
+    e.u8(kind).unwrap();
+    e.bytes(hash).unwrap();
+    match datum {
+        Some(datum) => e.u64(datum).unwrap(),
+        None => e.null().unwrap(),
+    };
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

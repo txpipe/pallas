@@ -1501,6 +1501,63 @@ mod tests {
         );
     }
 
+    #[test]
+    fn each_transaction_reports_the_required_top_level_guards_of_its_own_body() {
+        let cbor = testing::dijkstra_block_tx(
+            &testing::minimal_body(),
+            &testing::empty_witness_set(),
+            None,
+            true,
+        );
+        let tx = MultiEraTx::decode_for_era(Era::Dijkstra, &cbor).unwrap();
+        assert_eq!(
+            tx.required_top_level_guards(),
+            None,
+            "a body without key 24 reports no guards"
+        );
+
+        let sub_with_guard =
+            testing::sub_body_with_required_top_level_guard((1, &[0xa2; 28]), Some(42));
+        let sub_without_guard = testing::sub_body_with_account_fields(&[0xe2; 29], 12);
+        let cbor = testing::dijkstra_block_tx(
+            &testing::body_with_required_top_level_guard(
+                (0, &[0xa1; 28]),
+                None,
+                &[&sub_with_guard, &sub_without_guard],
+            ),
+            &testing::empty_witness_set(),
+            None,
+            true,
+        );
+        let tx = MultiEraTx::decode_for_era(Era::Dijkstra, &cbor).unwrap();
+        assert_eq!(
+            tx.required_top_level_guards().cloned(),
+            Some(dijkstra::RequiredTopLevelGuards::from([(
+                dijkstra::StakeCredential::AddrKeyhash(Hash::new([0xa1; 28])),
+                pallas_codec::utils::Nullable::Null,
+            )])),
+            "the transaction reports key 24 of its own body"
+        );
+
+        let subs = tx.sub_transactions();
+        assert_eq!(subs.len(), 2, "body key 23 holds two sub transactions");
+        assert_eq!(
+            subs[0].required_top_level_guards().cloned(),
+            Some(dijkstra::RequiredTopLevelGuards::from([(
+                dijkstra::StakeCredential::ScriptHash(Hash::new([0xa2; 28])),
+                pallas_codec::utils::Nullable::Some(dijkstra::PlutusData::BigInt(
+                    pallas_primitives::BigInt::Int(42.into())
+                )),
+            )])),
+            "the sub transaction reports key 24 of the sub body, not of the body carrying it"
+        );
+        assert_eq!(
+            subs[1].required_top_level_guards(),
+            None,
+            "a sub body without key 24 reports no guards"
+        );
+    }
+
     /// Keys 7, 11, 21 and 22 of a transaction and whether it has auxiliary data.
     type HashesAndTreasury = (
         Option<Vec<u8>>,
