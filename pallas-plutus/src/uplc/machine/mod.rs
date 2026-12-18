@@ -897,10 +897,7 @@ fn force_value(
             if usize::from(*forces) < fun.force_count() {
                 *forces += 1;
                 if usize::from(*forces) == fun.force_count() && args.len() == fun.arity() {
-                    let args = args.to_vec();
-                    let mut ctx = BuiltinContext::new(costs, budget, logs);
-                    let res = table[fun.tag() as usize](&mut ctx, args)?;
-                    Ok(State::Return(res))
+                    invoke_builtin(fun, args.to_vec(), costs, budget, logs, table)
                 } else {
                     Ok(State::Return(value))
                 }
@@ -936,9 +933,7 @@ fn apply_value(
             }
             let applied = args.iter().cloned().chain(std::iter::once(arg));
             if args.len() + 1 == builtin.arity() {
-                let mut ctx = BuiltinContext::new(costs, budget, logs);
-                let res = table[builtin.tag() as usize](&mut ctx, applied.collect())?;
-                Ok(State::Return(res))
+                invoke_builtin(builtin, applied.collect(), costs, budget, logs, table)
             } else {
                 Ok(State::Return(CekValue::Builtin {
                     fun: builtin,
@@ -949,6 +944,22 @@ fn apply_value(
         }
         _ => Err(MachineError::NonFunctionalApplication),
     }
+}
+
+fn invoke_builtin(
+    fun: DefaultFunction,
+    args: Vec<CekValue>,
+    costs: &CostModel,
+    budget: &mut BudgetTracker,
+    logs: &mut Vec<String>,
+    table: &BuiltinTable,
+) -> Result<State, MachineError> {
+    if costs.builtins.get(fun).is_none() {
+        return Err(MachineError::MissingBuiltinCost(fun));
+    }
+    let mut ctx = BuiltinContext::new(costs, budget, logs);
+    let res = table[fun.tag() as usize](&mut ctx, args)?;
+    Ok(State::Return(res))
 }
 
 impl Program {

@@ -1,16 +1,17 @@
 mod common;
 
-use common::{ExpectedResult, load_conformance_cases};
-use pallas_plutus::uplc::flat::{ScopeCheckMode, check_scope, decode_program_unrestricted};
-use pallas_plutus::uplc::{
-    BuiltinCosts, CostModel, DefaultFunction, ExBudget, MachineCosts, MachineError, Program,
+use common::{
+    CONFORMANCE_SEMANTICS_VARIANT, ExpectedResult, default_cost_model_for_testing,
+    load_conformance_cases,
 };
+use pallas_plutus::uplc::flat::{ScopeCheckMode, check_scope, decode_program_unrestricted};
+use pallas_plutus::uplc::{CostModel, DefaultFunction, ExBudget, MachineError, Program};
 
 /// Case folders not yet expected to pass until their built-in functions are implemented.
 ///
 /// Each entry matches either an exact case path or a directory prefix. A pending case
-/// that passes fails the test so this list only shrinks as builtin groups land.
-/// Budgets are not compared here yet.
+/// whose output and budget both match fails the test so this list only shrinks as builtin
+/// groups land.
 const PENDING: &[&str] = &[
     // builtin/interleaving cases that saturate a built-in function
     "builtin/interleaving/iteAtIntegerArrowIntegerApplied1",
@@ -174,10 +175,17 @@ enum ActualOutcome {
     ParseError,
     EvaluationFailure,
     BuiltinNotImplemented(DefaultFunction),
-    Program(Program),
+    Program { program: Program, spent: ExBudget },
 }
 
-fn evaluate_case(input_flat: &[u8]) -> ActualOutcome {
+#[derive(Debug, PartialEq, Eq)]
+enum ExpectedBudget {
+    ParseError,
+    EvaluationFailure,
+    Budget(ExBudget),
+}
+
+fn evaluate_case(costs: &CostModel, input_flat: &[u8]) -> ActualOutcome {
     let program = match decode_program_unrestricted(input_flat)
         .and_then(|prog| check_scope(&prog.term, ScopeCheckMode::Full).map(|()| prog))
     {
@@ -185,44 +193,103 @@ fn evaluate_case(input_flat: &[u8]) -> ActualOutcome {
         Err(_) => return ActualOutcome::ParseError,
     };
 
-    let outcome = program.eval(&CostModel::unit(), ExBudget::MAX);
+    let outcome = program.eval(costs, ExBudget::MAX);
     match outcome.result {
-        Ok(value) => ActualOutcome::Program(Program {
-            version: program.version,
-            term: value.discharge(),
-        }),
+        Ok(value) => ActualOutcome::Program {
+            program: Program {
+                version: program.version,
+                term: value.discharge(),
+            },
+            spent: outcome.spent,
+        },
         Err(MachineError::BuiltinNotImplemented(fun)) => ActualOutcome::BuiltinNotImplemented(fun),
         Err(_) => ActualOutcome::EvaluationFailure,
     }
 }
 
-fn matches_expected(actual: &ActualOutcome, expected: &ExpectedResult) -> Result<(), String> {
+/// Parses a conformance `.budget.expected` file (`({cpu: <n>\n| mem: <m>})` or a failure marker).
+fn parse_expected_budget(text: &str) -> Result<ExpectedBudget, String> {
+    let trimmed = text.trim();
+    match trimmed {
+        "parse/decode error" | "parse error" => return Ok(ExpectedBudget::ParseError),
+        "evaluation failure" => return Ok(ExpectedBudget::EvaluationFailure),
+        _ => {}
+    }
+    let malformed = || format!("malformed .budget.expected: {trimmed:?}");
+    let inner = trimmed
+        .strip_prefix("({")
+        .and_then(|s| s.strip_suffix("})"))
+        .ok_or_else(malformed)?;
+    let (cpu_part, mem_part) = inner.split_once('|').ok_or_else(malformed)?;
+    let cpu = cpu_part
+        .trim()
+        .strip_prefix("cpu:")
+        .ok_or_else(malformed)?
+        .trim()
+        .parse()
+        .map_err(|_| malformed())?;
+    let mem = mem_part
+        .trim()
+        .strip_prefix("mem:")
+        .ok_or_else(malformed)?
+        .trim()
+        .parse()
+        .map_err(|_| malformed())?;
+    Ok(ExpectedBudget::Budget(ExBudget::new(cpu, mem)))
+}
+
+fn matches_expected(
+    actual: &ActualOutcome,
+    expected: &ExpectedResult,
+    expected_budget_text: Option<&str>,
+) -> Result<(), String> {
     match (actual, expected) {
-        (ActualOutcome::ParseError, ExpectedResult::ParseError) => Ok(()),
-        (ActualOutcome::EvaluationFailure, ExpectedResult::EvaluationFailure) => Ok(()),
-        (ActualOutcome::Program(actual_prog), ExpectedResult::ProgramFlat(expected_flat)) => {
+        (ActualOutcome::ParseError, ExpectedResult::ParseError)
+        | (ActualOutcome::EvaluationFailure, ExpectedResult::EvaluationFailure) => {}
+        (ActualOutcome::Program { program, .. }, ExpectedResult::ProgramFlat(expected_flat)) => {
             let expected_prog = decode_program_unrestricted(expected_flat)
                 .and_then(|prog| check_scope(&prog.term, ScopeCheckMode::Full).map(|()| prog))
                 .map_err(|err| format!("failed to decode expected flat output: {err}"))?;
-            if *actual_prog == expected_prog {
-                Ok(())
-            } else {
-                Err(format!(
-                    "output mismatch:\n  actual:   {actual_prog:?}\n  expected: {expected_prog:?}"
-                ))
+            if *program != expected_prog {
+                return Err(format!(
+                    "output mismatch:\n  actual:   {program:?}\n  expected: {expected_prog:?}"
+                ));
             }
         }
         (ActualOutcome::BuiltinNotImplemented(fun), _) => {
-            Err(format!("builtin `{fun}` not implemented"))
+            return Err(format!("builtin `{fun}` not implemented"));
         }
+        (actual, expected) => {
+            return Err(format!(
+                "outcome mismatch: actual={actual:?}, expected={expected:?}"
+            ));
+        }
+    }
+
+    let budget_text =
+        expected_budget_text.ok_or_else(|| "missing .budget.expected file".to_owned())?;
+    let expected_budget = parse_expected_budget(budget_text)?;
+    match (actual, expected_budget) {
+        (ActualOutcome::ParseError, ExpectedBudget::ParseError)
+        | (ActualOutcome::EvaluationFailure, ExpectedBudget::EvaluationFailure) => Ok(()),
+        (ActualOutcome::Program { spent, .. }, ExpectedBudget::Budget(expected))
+            if *spent == expected =>
+        {
+            Ok(())
+        }
+        (ActualOutcome::Program { spent, .. }, ExpectedBudget::Budget(expected)) => Err(format!(
+            "budget mismatch: actual={spent:?}, expected={expected:?}"
+        )),
         (actual, expected) => Err(format!(
-            "outcome mismatch: actual={actual:?}, expected={expected:?}"
+            "budget outcome mismatch: actual={actual:?}, expected={expected:?}"
         )),
     }
 }
 
 #[test]
 fn uplc_conformance() {
+    let costs = default_cost_model_for_testing();
+    assert_eq!(costs.semantics, CONFORMANCE_SEMANTICS_VARIANT);
     let cases = load_conformance_cases();
     assert!(
         cases.len() >= 900,
@@ -232,18 +299,23 @@ fn uplc_conformance() {
 
     let mut unexpected_failures = Vec::new();
     let mut unexpected_passes = Vec::new();
+    let mut checked_non_pending = 0usize;
 
     for case in &cases {
-        let actual = evaluate_case(&case.input_flat);
-        let verdict = matches_expected(&actual, &case.expected);
+        let actual = evaluate_case(&costs, &case.input_flat);
+        let verdict = matches_expected(&actual, &case.expected, case.expected_budget.as_deref());
         let pending = is_pending(&case.name);
 
+        if !pending {
+            checked_non_pending += 1;
+        }
         match (pending, verdict) {
             (false, Ok(())) | (true, Err(_)) => {}
             (false, Err(reason)) => unexpected_failures.push(format!("{}: {reason}", case.name)),
             (true, Ok(())) => unexpected_passes.push(case.name.clone()),
         }
     }
+    assert!(checked_non_pending > 0, "expected non-pending cases");
 
     let stale_pending: Vec<&&str> = PENDING
         .iter()
@@ -263,73 +335,4 @@ fn uplc_conformance() {
         unexpected_failures.len(),
         unexpected_failures.join("\n"),
     );
-}
-
-/// Parses a conformance `.budget.expected` file of the form `({cpu: <n>\n| mem: <m>})`.
-fn parse_expected_budget(text: &str) -> Option<ExBudget> {
-    let trimmed = text.trim();
-    if trimmed == "parse/decode error"
-        || trimmed == "parse error"
-        || trimmed == "evaluation failure"
-    {
-        return None;
-    }
-    let inner = trimmed.strip_prefix("({")?.strip_suffix("})")?;
-    let (cpu_part, mem_part) = inner.split_once('|')?;
-    let cpu = cpu_part.trim().strip_prefix("cpu:")?.trim().parse().ok()?;
-    let mem = mem_part.trim().strip_prefix("mem:")?.trim().parse().ok()?;
-    Some(ExBudget::new(cpu, mem))
-}
-
-#[test]
-fn non_pending_machine_step_budgets_match_golden() {
-    // Reference testing machine step costs (`cekMachineCostsE.json` at tag 1.73.0.0).
-    let step = ExBudget::new(16_000, 100);
-    let costs = CostModel::new(
-        MachineCosts {
-            startup: ExBudget::new(100, 100),
-            var: step,
-            constant: step,
-            lam: step,
-            delay: step,
-            force: step,
-            apply: step,
-            builtin: step,
-            constr: step,
-            case: step,
-        },
-        BuiltinCosts::unit(),
-    );
-
-    let cases = load_conformance_cases();
-    let mut checked = 0usize;
-    for case in &cases {
-        if is_pending(&case.name) {
-            continue;
-        }
-        let budget_text = case
-            .expected_budget
-            .as_deref()
-            .unwrap_or_else(|| panic!("case {} missing .budget.expected", case.name));
-        let Some(expected_budget) = parse_expected_budget(budget_text) else {
-            continue;
-        };
-        let program = decode_program_unrestricted(&case.input_flat)
-            .and_then(|prog| check_scope(&prog.term, ScopeCheckMode::Full).map(|()| prog))
-            .unwrap_or_else(|err| panic!("case {} failed to decode: {err}", case.name));
-        let outcome = program.eval(&costs, ExBudget::MAX);
-        assert!(
-            outcome.result.is_ok(),
-            "case {} unexpectedly failed: {:?}",
-            case.name,
-            outcome.result
-        );
-        assert_eq!(
-            outcome.spent, expected_budget,
-            "budget mismatch for {}",
-            case.name
-        );
-        checked += 1;
-    }
-    assert!(checked > 0, "expected succeeding non-pending cases");
 }

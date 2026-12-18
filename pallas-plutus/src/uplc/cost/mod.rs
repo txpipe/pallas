@@ -7,6 +7,7 @@
 
 mod builtins;
 pub mod function;
+pub mod params;
 pub mod size;
 
 pub use builtins::{BuiltinCostingFun, BuiltinCosts, CostModelVariant};
@@ -326,6 +327,35 @@ impl CostModel {
             builtins,
             semantics,
         })
+    }
+
+    /// Builds a [`CostModel`] from the ledger's positional parameter array for `language`
+    /// and `protocol`.
+    ///
+    /// Selects [`SemanticsVariant`] and the matching costing-shape variant from `language`
+    /// and `protocol.major`. Trailing values beyond the language's [`params`] table are
+    /// ignored; missing machine parameters default to `i64::MAX`, and any builtin missing
+    /// one or more parameters has no cost entry so calling it fails evaluation.
+    pub fn from_ledger(
+        language: Language,
+        protocol: ProtocolVersion,
+        values: &[i64],
+    ) -> Result<Self, CostModelError> {
+        let semantics = SemanticsVariant::for_language_and_protocol(language, protocol);
+        let names = params::param_names(language);
+        let model = Self::from_named_params(
+            semantics.cost_model_variant(),
+            names.iter().copied().zip(values.iter().copied()),
+        )?;
+        Ok(model.with_semantics(semantics))
+    }
+
+    /// Returns the [`CostModel`] built from the parameter arrays in force on Cardano
+    /// mainnet at epoch 661, using the semantics and costing-shape variants for `language`
+    /// and `protocol`.
+    pub fn mainnet_default(language: Language, protocol: ProtocolVersion) -> Self {
+        Self::from_ledger(language, protocol, params::mainnet_default_values(language))
+            .expect("mainnet default cost model parameters match language table")
     }
 }
 
