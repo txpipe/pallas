@@ -2822,6 +2822,71 @@ fn a_gov_action_reads_either_length_form() {
 }
 
 #[test]
+fn a_certificate_reads_either_length_form() {
+    let credential = format!("8200{HASH}");
+    let drep = "8102";
+    let pool_head = format!("03{HASH}{HASH32}");
+    let pool_tail = format!("0a0bd81e820102{REWARD}d9010281{HASH}80f6");
+    let bls_key_fields = format!("58c0{}5860{}", "11".repeat(192), "22".repeat(96));
+    let populated_pool_reg = format!("8b{pool_head}82{bls_key_fields}{pool_tail}");
+    assert_reads_either_length_form::<Certificate>(&[
+        format!("8302{credential}{HASH}"),
+        format!("8a{pool_head}{pool_tail}"),
+        format!("8b{pool_head}f6{pool_tail}"),
+        populated_pool_reg.clone(),
+        format!("8304{HASH}05"),
+        format!("8307{credential}0a"),
+        format!("8308{credential}0a"),
+        format!("8309{credential}{drep}"),
+        format!("840a{credential}{HASH}{drep}"),
+        format!("840b{credential}{HASH}0a"),
+        format!("840c{credential}{drep}0a"),
+        format!("850d{credential}{HASH}{drep}0a"),
+        format!("830e{credential}8201{HASH}"),
+        format!("830f{credential}f6"),
+        format!("8410{credential}0af6"),
+        format!("8311{credential}0a"),
+        format!("8312{credential}f6"),
+    ]);
+
+    let expected: Certificate = decode_all(&hex::decode(&populated_pool_reg).unwrap());
+    for encoding in [
+        format!("8b{pool_head}9f{bls_key_fields}ff{pool_tail}"),
+        format!("9f{pool_head}9f{bls_key_fields}ff{pool_tail}ff"),
+    ] {
+        let bytes = hex::decode(&encoding).unwrap();
+        let decoded: Certificate = decode_all(&bytes);
+        assert_eq!(
+            decoded, expected,
+            "{encoding} must read the same with an indefinite bls_key array"
+        );
+    }
+}
+
+#[test]
+fn the_certificates_dijkstra_removed_are_refused_as_removed() {
+    let credential = format!("8200{HASH}");
+    for (variant, expected) in [
+        (5, "unknown certificate variant 5"),
+        (0, "certificate variant 0 was removed in Dijkstra"),
+        (1, "certificate variant 1 was removed in Dijkstra"),
+    ] {
+        for encoding in [
+            format!("82{variant:02x}{credential}"),
+            format!("9f{variant:02x}{credential}ff"),
+        ] {
+            let bytes = hex::decode(&encoding).unwrap();
+            let err = minicbor::decode::<Certificate>(&bytes)
+                .expect_err("no Dijkstra certificate has this variant");
+            assert!(
+                err.to_string().contains(expected),
+                "variant {variant} ({encoding}): {err}"
+            );
+        }
+    }
+}
+
+#[test]
 fn a_script_reference_reads_either_length_form() {
     assert_reads_either_length_form::<ScriptRef>(&[
         format!("82008200{HASH}"),
