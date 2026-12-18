@@ -1,11 +1,17 @@
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use dashu_int::IBig;
 use pallas_codec::utils::MaybeIndefArray;
 use pallas_primitives::{BigInt, BoundedBytes, Constr, Int, PlutusData};
 
 use super::*;
+use crate::uplc::cost::CostModelVariant;
 use crate::uplc::{BuiltinCosts, Language, ProtocolVersion};
+
+/// Upper bound for programs that take milliseconds when values are shared and would not
+/// finish, or would take minutes, if each use copied them.
+const SHARING_TIME_BOUND: Duration = Duration::from_secs(60);
 
 fn run_on_2mib_stack(f: impl FnOnce() + Send + 'static) {
     std::thread::Builder::new()
@@ -49,6 +55,60 @@ fn force(body: Arc<Term>) -> Arc<Term> {
 
 fn var(i: usize) -> Arc<Term> {
     Arc::new(Term::Var(i))
+}
+
+fn unit_term() -> Arc<Term> {
+    Arc::new(Term::Constant(Arc::new(Constant::Unit)))
+}
+
+fn constr(tag: u64, fields: Vec<Arc<Term>>) -> Arc<Term> {
+    Arc::new(Term::Constr { tag, fields })
+}
+
+fn case(scrutinee: Arc<Term>, branches: Vec<Arc<Term>>) -> Arc<Term> {
+    Arc::new(Term::Case {
+        scrutinee,
+        branches,
+    })
+}
+
+fn builtin(fun: DefaultFunction) -> Arc<Term> {
+    Arc::new(Term::Builtin(fun))
+}
+
+fn int_constant(n: i64) -> Constant {
+    Constant::Integer(IBig::from(n))
+}
+
+fn program_of(version: (u32, u32, u32), term: Arc<Term>) -> Program {
+    prog(version, Arc::unwrap_or_clone(term))
+}
+
+/// Call-by-value fixed-point combinator: `\f. (\x. f (\v. x x v)) (\x. f (\v. x x v))`.
+fn fix() -> Arc<Term> {
+    let half = lam(app(var(2), lam(app(app(var(2), var(2)), var(1)))));
+    lam(app(Arc::clone(&half), half))
+}
+
+/// Step costs and transaction budget of the size mainnet uses.
+fn ledger_sized_costs() -> (CostModel, ExBudget) {
+    let step = ExBudget::new(16_000, 100);
+    let machine = MachineCosts {
+        startup: ExBudget::new(100, 100),
+        var: step,
+        constant: step,
+        lam: step,
+        delay: step,
+        force: step,
+        apply: step,
+        builtin: step,
+        constr: step,
+        case: step,
+    };
+    (
+        CostModel::new(machine, BuiltinCosts::unit()),
+        ExBudget::new(10_000_000_000, 14_000_000),
+    )
 }
 
 #[test]
@@ -95,6 +155,7 @@ fn machine_types_are_send_and_sync() {
     assert_send_sync::<EvalOutcome>();
     assert_send_sync::<MachineError>();
     assert_send_sync::<CekValue>();
+    assert_send_sync::<CekValues>();
     assert_send_sync::<Env>();
     assert_send_sync::<ExBudget>();
     assert_send_sync::<MachineCosts>();
@@ -190,7 +251,7 @@ fn deep_discharge_and_deep_value_drop_succeed_on_2mib_stack() {
         for _ in 0..100_000 {
             nested_constr = CekValue::Constr {
                 tag: 0,
-                fields: vec![nested_constr],
+                fields: vec![nested_constr].into(),
             };
         }
         drop(nested_constr);
@@ -200,7 +261,7 @@ fn deep_discharge_and_deep_value_drop_succeed_on_2mib_stack() {
             nested_builtin = CekValue::Builtin {
                 fun: DefaultFunction::AddInteger,
                 forces: 0,
-                args: vec![nested_builtin],
+                args: vec![nested_builtin].into(),
             };
         }
         let dbg = format!("{nested_builtin:?}");
@@ -415,7 +476,7 @@ fn machine_error_variants_and_strict_evaluation_order() {
     assert_eq!(c.into_constant().unwrap().as_ref(), &Constant::Bool(true));
     let non_c = CekValue::Constr {
         tag: 0,
-        fields: vec![],
+        fields: CekValues::new(),
     };
     assert_eq!(non_c.as_constant(), None);
     assert!(non_c.into_constant().is_err());
@@ -489,6 +550,50 @@ fn exact_per_step_machine_costs_charge_each_step_kind() {
     );
     assert_eq!(outcome_batched.spent, expected_spent);
     assert_eq!(outcome_batched, outcome_per_step);
+
+    // Every step kind occurs a different number of times, so charging one kind at another
+    // kind's cost changes the total. Fields of one `constr`, with the steps each adds:
+    //   2 x (con integer 1)                         constant 2
+    //   3 x (builtin addInteger)                    builtin 3
+    //   4 x (lam x x)                               lam 4
+    //   5 x (delay (con integer 1))                 delay 5
+    //   6 x (force (delay (con integer 1)))         force 6, delay 6, constant 6
+    //   1 x [(lam x (constr 0 x x x x x x x)) 1]    apply 1, lam 1, constant 1, constr 1, var 7
+    //   7 x (case (constr 0) (con integer 1))       case 7, constr 7, constant 7
+    //   9 x [(lam x x) (con integer 1)]             apply 9, lam 9, constant 9, var 9
+    let one = || int_term(1);
+    let mut fields = Vec::new();
+    fields.extend((0..2).map(|_| one()));
+    fields.extend((0..3).map(|_| builtin(DefaultFunction::AddInteger)));
+    fields.extend((0..4).map(|_| lam(var(1))));
+    fields.extend((0..5).map(|_| delay(one())));
+    fields.extend((0..6).map(|_| force(delay(one()))));
+    fields.push(app(lam(constr(0, vec![var(1); 7])), one()));
+    fields.extend((0..7).map(|_| case(constr(0, vec![]), vec![one()])));
+    fields.extend((0..9).map(|_| app(lam(var(1)), one())));
+    let counted = program_of((1, 1, 0), constr(0, fields));
+
+    let counts = [
+        (machine_costs.var, 16),
+        (machine_costs.constant, 25),
+        (machine_costs.lam, 14),
+        (machine_costs.delay, 11),
+        (machine_costs.force, 6),
+        (machine_costs.apply, 10),
+        (machine_costs.builtin, 3),
+        (machine_costs.constr, 9),
+        (machine_costs.case, 7),
+    ];
+    let expected_counted = counts
+        .iter()
+        .fold(machine_costs.startup, |total, (cost, count)| {
+            total.saturating_add(cost.saturating_mul(*count))
+        });
+    for slippage in [1, 7, DEFAULT_SLIPPAGE] {
+        let outcome = eval_with_config(&counted, &costs, ExBudget::MAX, slippage, &BUILTIN_TABLE);
+        assert!(outcome.result.is_ok(), "{:?}", outcome.result);
+        assert_eq!(outcome.spent, expected_counted, "slippage {slippage}");
+    }
 }
 
 #[test]
@@ -708,7 +813,8 @@ fn case_on_constants_respects_protocol_version_and_plc_version() {
                 Arc::new(Type::Data),
                 vec![Constant::Data(PlutusData::BigInt(BigInt::Int(Int::from(
                     5
-                ))))],
+                ))))]
+                .into(),
             ))))
         );
     }
@@ -885,5 +991,540 @@ fn open_term_errors_on_zero_and_out_of_range_de_bruijn_indices() {
             .eval(&costs, ExBudget::MAX)
             .result,
         Err(MachineError::OpenTermEvaluated { index: 2 })
+    );
+}
+
+#[test]
+fn cek_values_share_their_storage() {
+    let empty = CekValues::new();
+    assert!(empty.is_empty());
+    assert_eq!(format!("{empty:?}"), "[]");
+    assert!(CekValues::from(Vec::new()).is_empty());
+    assert!(std::iter::empty().collect::<CekValues>().is_empty());
+    assert!(CekValues::default().is_empty());
+
+    let values: CekValues = vec![
+        CekValue::constant(int_constant(1)),
+        CekValue::constant(int_constant(2)),
+    ]
+    .into();
+    let copy = values.clone();
+    assert_eq!(copy.len(), 2);
+    assert!(std::ptr::eq(values.as_ptr(), copy.as_ptr()));
+    assert_eq!(copy[1].as_constant(), Some(&int_constant(2)));
+    assert_eq!(
+        format!("{copy:?}"),
+        "[Constant(Integer(1)), Constant(Integer(2))]"
+    );
+
+    let collected: CekValues = values.iter().cloned().collect();
+    assert_eq!(collected.len(), 2);
+    assert!(!std::ptr::eq(values.as_ptr(), collected.as_ptr()));
+}
+
+#[test]
+fn deeply_nested_values_are_cloned_looked_up_and_discharged_on_2mib_stack() {
+    const DEPTH: usize = 100_000;
+
+    run_on_2mib_stack(|| {
+        let mut value = CekValue::Constr {
+            tag: 0,
+            fields: CekValues::new(),
+        };
+        for _ in 0..DEPTH {
+            value = CekValue::Constr {
+                tag: 0,
+                fields: vec![value].into(),
+            };
+        }
+        let copy = value.clone();
+        drop(value);
+        let env = Env::empty().cons(copy);
+        let looked_up = env.get(1).expect("bound").clone();
+        drop(env);
+        drop(looked_up);
+    });
+
+    // [(lam x [(lam y x) x]) NESTED]: `x` is looked up twice while bound to a value DEPTH
+    // deep, which is then discharged.
+    let twice = |nested: Arc<Term>| app(lam(app(lam(var(2)), var(1))), nested);
+
+    run_on_2mib_stack(move || {
+        let mut nested = constr(0, vec![]);
+        for _ in 0..DEPTH {
+            nested = constr(0, vec![nested]);
+        }
+        let outcome = program_of((1, 1, 0), twice(nested)).eval(&CostModel::unit(), ExBudget::MAX);
+        let result = outcome.result.expect("nested constructor evaluates");
+        let mut cursor = &result;
+        let mut depth = 0usize;
+        while let Term::Constr { tag: 0, fields } = cursor {
+            let [inner] = fields.as_slice() else { break };
+            depth += 1;
+            cursor = inner;
+        }
+        assert_eq!(depth, DEPTH);
+        assert_eq!(*cursor, *constr(0, vec![]));
+    });
+
+    run_on_2mib_stack(move || {
+        let mut nested = unit_term();
+        for _ in 0..DEPTH {
+            nested = app(builtin(DefaultFunction::AddInteger), nested);
+        }
+        let outcome = program_of((1, 0, 0), twice(nested)).eval(&CostModel::unit(), ExBudget::MAX);
+        let result = outcome
+            .result
+            .expect("nested partial application evaluates");
+        let mut cursor = &result;
+        let mut depth = 0usize;
+        while let Term::Apply { function, argument } = cursor {
+            assert_eq!(**function, Term::Builtin(DefaultFunction::AddInteger));
+            depth += 1;
+            cursor = argument;
+        }
+        assert_eq!(depth, DEPTH);
+        assert_eq!(*cursor, *unit_term());
+    });
+
+    // go acc = go (constr 0 acc), until the budget runs out: each round looks up a value
+    // one level deeper than the last.
+    run_on_2mib_stack(|| {
+        let step = lam(lam(app(var(2), constr(0, vec![var(1)]))));
+        let term = app(app(fix(), step), constr(0, vec![]));
+        let outcome =
+            program_of((1, 1, 0), term).eval(&CostModel::unit(), ExBudget::new(2_000_000, 0));
+        assert_eq!(outcome.result, Err(MachineError::OutOfBudget));
+    });
+}
+
+#[test]
+fn values_used_twice_are_shared_instead_of_copied() {
+    const LEVELS: usize = 40;
+    let (costs, budget) = ledger_sized_costs();
+    let started = Instant::now();
+
+    // [(lam d [(lam v ()) [d [d ... (constr 0)]]]) (lam x (constr 0 x x))]: a value that
+    // would have 2^LEVELS leaves if each use of `x` copied it.
+    let chain = |innermost: Arc<Term>| {
+        let mut nested = innermost;
+        for _ in 0..LEVELS {
+            nested = app(var(1), nested);
+        }
+        nested
+    };
+    let double_constr = lam(constr(0, vec![var(1), var(1)]));
+    let discarded = app(
+        lam(app(lam(unit_term()), chain(constr(0, vec![])))),
+        Arc::clone(&double_constr),
+    );
+    let outcome = program_of((1, 1, 0), discarded).eval(&costs, budget);
+    assert_eq!(outcome.result, Ok(Term::Constant(Arc::new(Constant::Unit))));
+    // 5 steps per level, 7 around them.
+    let steps = 5 * LEVELS as i64 + 7;
+    assert_eq!(
+        outcome.spent,
+        ExBudget::new(100 + 16_000 * steps, 100 + 100 * steps)
+    );
+
+    // The same with a partial builtin application holding the value twice.
+    let double_partial = lam(app(
+        app(force(builtin(DefaultFunction::IfThenElse)), var(1)),
+        var(1),
+    ));
+    let discarded = app(
+        lam(app(lam(unit_term()), chain(unit_term()))),
+        double_partial,
+    );
+    let outcome = program_of((1, 0, 0), discarded).eval(&costs, budget);
+    assert_eq!(outcome.result, Ok(Term::Constant(Arc::new(Constant::Unit))));
+
+    // Returned instead of discarded, the value discharges to a term that shares each level.
+    let returned = app(lam(chain(constr(0, vec![]))), double_constr);
+    let outcome = program_of((1, 1, 0), returned).eval(&costs, budget);
+    let result = outcome.result.expect("doubling evaluates");
+    let mut cursor = &result;
+    for level in 0..LEVELS {
+        let Term::Constr { tag: 0, fields } = cursor else {
+            panic!("level {level}: expected a constructor");
+        };
+        let [left, right] = fields.as_slice() else {
+            panic!("level {level}: expected two fields");
+        };
+        // The innermost level holds two empty constructors, which have nothing to share.
+        assert!(
+            level + 1 == LEVELS || Arc::ptr_eq(left, right),
+            "level {level} is not shared"
+        );
+        assert_eq!(**right, **left);
+        cursor = left;
+    }
+    assert_eq!(*cursor, *constr(0, vec![]));
+    drop(result);
+
+    assert!(started.elapsed() < SHARING_TIME_BOUND);
+}
+
+#[test]
+fn closures_captured_twice_discharge_to_shared_subterms() {
+    const LEVELS: usize = 40;
+    let started = Instant::now();
+
+    // [(lam d [d [d ... (lam z z)]]) (lam x (lam y [x x]))], and the same with `delay`: the
+    // result is a closure whose discharge would have 2^LEVELS nodes as a plain tree.
+    for delayed in [false, true] {
+        let mut nested = lam(var(1));
+        for _ in 0..LEVELS {
+            nested = app(var(1), nested);
+        }
+        let duplicate = if delayed {
+            lam(delay(app(var(1), var(1))))
+        } else {
+            lam(lam(app(var(2), var(2))))
+        };
+        let outcome = program_of((1, 0, 0), app(lam(nested), duplicate))
+            .eval(&CostModel::unit(), ExBudget::MAX);
+        // 3 steps per level, 4 around them.
+        assert_eq!(outcome.spent, ExBudget::new(3 * LEVELS as i64 + 4, 0));
+
+        let result = outcome.result.expect("doubling closure evaluates");
+        let mut cursor = &result;
+        for level in 0..LEVELS {
+            let body = match cursor {
+                Term::Delay(body) if delayed => body,
+                Term::Lambda(body) if !delayed => body,
+                other => panic!("level {level}: unexpected {other:?}"),
+            };
+            let Term::Apply { function, argument } = &**body else {
+                panic!("level {level}: expected an application");
+            };
+            assert!(
+                Arc::ptr_eq(function, argument),
+                "level {level} is not shared"
+            );
+            cursor = function;
+        }
+        assert_eq!(*cursor, Term::Lambda(var(1)));
+    }
+
+    assert!(started.elapsed() < SHARING_TIME_BOUND);
+}
+
+#[test]
+fn discharge_substitutes_each_captured_variable_under_inner_binders() {
+    // [[(lam a (lam b (lam c (constr 0 a b c (lam d (constr 0 a b c d)))))) 1] 2]: the result
+    // closure captures `a` and `b`, used under one and under two binders.
+    let inner = lam(constr(0, vec![var(4), var(3), var(2), var(1)]));
+    let body = constr(0, vec![var(3), var(2), var(1), inner]);
+    let term = app(app(lam(lam(lam(body))), int_term(1)), int_term(2));
+    let outcome = program_of((1, 1, 0), term).eval(&CostModel::unit(), ExBudget::MAX);
+
+    let expected = Term::Lambda(constr(
+        0,
+        vec![
+            int_term(1),
+            int_term(2),
+            var(1),
+            lam(constr(0, vec![int_term(1), int_term(2), var(2), var(1)])),
+        ],
+    ));
+    assert_eq!(outcome.result, Ok(expected));
+}
+
+#[test]
+fn discharge_tells_apart_values_that_share_storage() {
+    // [(lam f (constr 0 [f 1] [f 2])) (lam x (lam y x))]: two closures over one body, each
+    // with its own environment.
+    let term = app(
+        lam(constr(
+            0,
+            vec![app(var(1), int_term(1)), app(var(1), int_term(2))],
+        )),
+        lam(lam(var(2))),
+    );
+    let outcome = program_of((1, 1, 0), term).eval(&CostModel::unit(), ExBudget::MAX);
+    assert_eq!(
+        outcome.result,
+        Ok(Term::Constr {
+            tag: 0,
+            fields: vec![lam(int_term(1)), lam(int_term(2))],
+        })
+    );
+
+    // Values built over the same fields, arguments, body and environment that differ only
+    // in tag, function, forces or kind.
+    let shared: CekValues = vec![CekValue::constant(int_constant(5))].into();
+    let env = Env::empty()
+        .cons(CekValue::constant(int_constant(6)))
+        .cons(CekValue::constant(int_constant(7)));
+    let body = var(2);
+    let fields: CekValues = vec![
+        CekValue::Constr {
+            tag: 1,
+            fields: shared.clone(),
+        },
+        CekValue::Constr {
+            tag: 2,
+            fields: shared.clone(),
+        },
+        CekValue::Builtin {
+            fun: DefaultFunction::AddInteger,
+            forces: 0,
+            args: shared.clone(),
+        },
+        CekValue::Builtin {
+            fun: DefaultFunction::SubtractInteger,
+            forces: 0,
+            args: shared.clone(),
+        },
+        CekValue::Builtin {
+            fun: DefaultFunction::IfThenElse,
+            forces: 0,
+            args: shared.clone(),
+        },
+        CekValue::Builtin {
+            fun: DefaultFunction::IfThenElse,
+            forces: 1,
+            args: shared,
+        },
+        CekValue::Lambda {
+            body: Arc::clone(&body),
+            env: env.clone(),
+        },
+        CekValue::Delay { body, env },
+    ]
+    .into();
+    let five = int_term(5);
+    let applied = |function: Arc<Term>| app(function, Arc::clone(&five));
+    assert_eq!(
+        discharge(&CekValue::Constr { tag: 0, fields }),
+        Term::Constr {
+            tag: 0,
+            fields: vec![
+                constr(1, vec![Arc::clone(&five)]),
+                constr(2, vec![Arc::clone(&five)]),
+                applied(builtin(DefaultFunction::AddInteger)),
+                applied(builtin(DefaultFunction::SubtractInteger)),
+                applied(builtin(DefaultFunction::IfThenElse)),
+                applied(force(builtin(DefaultFunction::IfThenElse))),
+                lam(int_term(7)),
+                delay(int_term(6)),
+            ],
+        }
+    );
+}
+
+#[test]
+fn case_applies_constructor_fields_in_declaration_order() {
+    // case (constr 1 10 20 30) [error, (lam a (lam b (lam c <one of them>)))]
+    for (picked, expected) in [(3usize, 10i64), (2, 20), (1, 30)] {
+        let scrutinee = constr(1, vec![int_term(10), int_term(20), int_term(30)]);
+        let branches = vec![Arc::new(Term::Error), lam(lam(lam(var(picked))))];
+        let outcome = program_of((1, 1, 0), case(scrutinee, branches))
+            .eval(&CostModel::unit(), ExBudget::MAX);
+        assert_eq!(
+            outcome.result,
+            Ok(Term::Constant(Arc::new(int_constant(expected)))),
+            "variable {picked}"
+        );
+    }
+}
+
+#[test]
+fn case_on_a_list_passes_its_head_and_its_tail() {
+    let costs = CostModel::unit();
+    let integers = Arc::new(Type::Integer);
+    let items: ConstantList = vec![int_constant(1), int_constant(2), int_constant(3)].into();
+    let list = Arc::new(Term::Constant(Arc::new(Constant::List(
+        Arc::clone(&integers),
+        items.clone(),
+    ))));
+    let eval = |term: Arc<Term>| {
+        program_of((1, 1, 0), term)
+            .eval(&costs, ExBudget::MAX)
+            .result
+    };
+
+    let take_head = lam(lam(var(2)));
+    let take_tail = lam(lam(var(1)));
+    for branches in [
+        vec![Arc::clone(&take_head)],
+        vec![Arc::clone(&take_head), unit_term()],
+    ] {
+        assert_eq!(
+            eval(case(Arc::clone(&list), branches)),
+            Ok(Term::Constant(Arc::new(int_constant(1))))
+        );
+    }
+
+    let tail = eval(case(
+        Arc::clone(&list),
+        vec![Arc::clone(&take_tail), unit_term()],
+    ))
+    .expect("tail of a non-empty list");
+    let Term::Constant(tail) = &tail else {
+        panic!("expected a constant, got {tail:?}");
+    };
+    let Constant::List(tail_ty, tail_items) = tail.as_ref() else {
+        panic!("expected a list, got {tail:?}");
+    };
+    assert_eq!(**tail_ty, Type::Integer);
+    assert_eq!(*tail_items, vec![int_constant(2), int_constant(3)].into());
+    // The tail is the list's own second cell, not a copy of it.
+    let (_, expected_tail) = items.split_first().unwrap();
+    assert!(Arc::ptr_eq(
+        tail_items.first().unwrap(),
+        expected_tail.first().unwrap()
+    ));
+
+    // The tail of a one-element list is the empty list of the same type.
+    let single = Arc::new(Term::Constant(Arc::new(Constant::List(
+        Arc::clone(&integers),
+        vec![int_constant(7)].into(),
+    ))));
+    assert_eq!(
+        eval(case(single, vec![Arc::clone(&take_tail)])),
+        Ok(Term::Constant(Arc::new(Constant::List(
+            Arc::clone(&integers),
+            ConstantList::new()
+        ))))
+    );
+
+    // An empty list takes the second branch, and fails when there is none.
+    let empty = Arc::new(Term::Constant(Arc::new(Constant::List(
+        integers,
+        ConstantList::new(),
+    ))));
+    assert_eq!(
+        eval(case(
+            Arc::clone(&empty),
+            vec![Arc::clone(&take_tail), int_term(5)]
+        )),
+        Ok(Term::Constant(Arc::new(int_constant(5))))
+    );
+    assert!(matches!(
+        eval(case(Arc::clone(&empty), vec![Arc::clone(&take_tail)])),
+        Err(MachineError::CaseBuiltinError(_))
+    ));
+    assert!(matches!(
+        eval(case(empty, vec![take_head, take_tail, unit_term()])),
+        Err(MachineError::CaseBuiltinError(_))
+    ));
+}
+
+#[test]
+fn walking_a_long_list_with_case_does_not_copy_it_at_each_step() {
+    const LEN: usize = 128_000;
+    let started = Instant::now();
+
+    // fix (\self. \l. case l [(\h. \t. self t), ()]) applied to LEN units.
+    let items: ConstantList = (0..LEN).map(|_| Constant::Unit).collect();
+    let list = Arc::new(Term::Constant(Arc::new(Constant::List(
+        Arc::new(Type::Unit),
+        items,
+    ))));
+    let walk = lam(lam(case(
+        var(1),
+        vec![lam(lam(app(var(4), var(1)))), unit_term()],
+    )));
+    let term = app(app(fix(), walk), list);
+
+    let whole = program_of((1, 1, 0), Arc::clone(&term)).eval(&CostModel::unit(), ExBudget::MAX);
+    assert_eq!(whole.result, Ok(Term::Constant(Arc::new(Constant::Unit))));
+
+    // Under ledger-sized costs the walk runs out of budget part of the way through.
+    let (costs, budget) = ledger_sized_costs();
+    let bounded = program_of((1, 1, 0), term).eval(&costs, budget);
+    assert_eq!(bounded.result, Err(MachineError::OutOfBudget));
+
+    assert!(started.elapsed() < SHARING_TIME_BOUND);
+}
+
+#[test]
+fn a_builtin_charge_is_checked_on_both_counters_as_soon_as_it_is_made() {
+    // Charges its integer argument: as memory when positive, as CPU when negative.
+    fn charge(
+        ctx: &mut BuiltinContext<'_>,
+        mut args: Vec<CekValue>,
+    ) -> Result<CekValue, MachineError> {
+        let amount = match args[0].as_constant() {
+            Some(Constant::Integer(n)) => i64::try_from(n).expect("small integer"),
+            _ => return Err(MachineError::UnliftingError("expected integer".into())),
+        };
+        ctx.spend(if amount >= 0 {
+            ExBudget::new(0, amount)
+        } else {
+            ExBudget::new(-amount, 0)
+        })?;
+        Ok(args.swap_remove(0))
+    }
+
+    let mut table = BUILTIN_TABLE;
+    table[DefaultFunction::Sha2_256.tag() as usize] = charge;
+    let costs = CostModel::unit();
+    // The charge is the last thing the program does: 3 steps of 1 CPU, then the builtin.
+    let charging = |amount: i64| {
+        program_of(
+            (1, 0, 0),
+            app(builtin(DefaultFunction::Sha2_256), int_term(amount)),
+        )
+    };
+
+    for slippage in [1, DEFAULT_SLIPPAGE] {
+        let eval = |amount: i64, budget: ExBudget| {
+            eval_with_config(&charging(amount), &costs, budget, slippage, &table)
+        };
+
+        // Landing exactly on zero is within budget, for either counter.
+        let exact_mem = eval(10, ExBudget::new(1_000, 10));
+        assert_eq!(
+            exact_mem.result,
+            Ok(Term::Constant(Arc::new(int_constant(10)))),
+            "slippage {slippage}"
+        );
+        assert_eq!(exact_mem.spent, ExBudget::new(3, 10));
+        let exact_cpu = eval(-7, ExBudget::new(10, 0));
+        assert_eq!(
+            exact_cpu.result,
+            Ok(Term::Constant(Arc::new(int_constant(-7)))),
+            "slippage {slippage}"
+        );
+        assert_eq!(exact_cpu.spent, ExBudget::new(10, 0));
+
+        // One unit past either counter fails, though the other has plenty left.
+        assert_eq!(
+            eval(11, ExBudget::new(1_000, 10)).result,
+            Err(MachineError::OutOfBudget),
+            "slippage {slippage}"
+        );
+        assert_eq!(
+            eval(-8, ExBudget::new(10, 1_000)).result,
+            Err(MachineError::OutOfBudget),
+            "slippage {slippage}"
+        );
+    }
+}
+
+#[test]
+fn from_named_params_starts_under_the_semantics_of_its_costing_shapes() {
+    for (variant, semantics) in [
+        (CostModelVariant::A, SemanticsVariant::A),
+        (CostModelVariant::B, SemanticsVariant::B),
+        (CostModelVariant::C, SemanticsVariant::C),
+        (CostModelVariant::D, SemanticsVariant::D),
+        (CostModelVariant::E, SemanticsVariant::E),
+    ] {
+        let model = CostModel::from_named_params(variant, []).expect("no parameters");
+        assert_eq!(model.semantics, semantics);
+        assert_eq!(model.semantics.cost_model_variant(), variant);
+        assert_eq!(
+            model.with_semantics(SemanticsVariant::G).semantics,
+            SemanticsVariant::G
+        );
+    }
+    assert_eq!(CostModel::unit().semantics, SemanticsVariant::G);
+    assert_eq!(
+        CostModel::new(MachineCosts::unit(), BuiltinCosts::unit()).semantics,
+        SemanticsVariant::default()
     );
 }

@@ -364,7 +364,50 @@ mod tests {
         assert_send_sync::<BuiltinCostingFun>();
         assert_send_sync::<CostModel>();
         assert_send_sync::<CostModelVariant>();
+        assert_send_sync::<SemanticsVariant>();
         assert_send_sync::<CostModelError>();
+    }
+
+    #[test]
+    fn semantics_variant_follows_language_and_protocol_major() {
+        use crate::uplc::{Language, ProtocolVersion};
+        use SemanticsVariant::{A, B, C, D, E, F, G};
+
+        let table = [
+            (8, A, A, C),
+            (9, B, B, C),
+            (10, B, B, C),
+            (11, D, D, E),
+            (12, F, F, G),
+            (13, F, F, G),
+        ];
+        for (major, v1, v2, v3) in table {
+            for minor in [0, 1] {
+                let protocol = ProtocolVersion::new(major, minor);
+                let select =
+                    |language| SemanticsVariant::for_language_and_protocol(language, protocol);
+                assert_eq!(select(Language::V1), v1, "V1 at {protocol}");
+                assert_eq!(select(Language::V2), v2, "V2 at {protocol}");
+                assert_eq!(select(Language::V3), v3, "V3 at {protocol}");
+            }
+        }
+        assert_eq!(
+            SemanticsVariant::for_language_and_protocol(Language::V2, ProtocolVersion::new(2, 0)),
+            A
+        );
+        assert_eq!(SemanticsVariant::default(), G);
+
+        for (semantics, costing) in [
+            (A, CostModelVariant::A),
+            (B, CostModelVariant::B),
+            (C, CostModelVariant::C),
+            (D, CostModelVariant::D),
+            (E, CostModelVariant::E),
+            (F, CostModelVariant::D),
+            (G, CostModelVariant::E),
+        ] {
+            assert_eq!(semantics.cost_model_variant(), costing);
+        }
     }
 
     #[test]

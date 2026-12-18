@@ -633,7 +633,10 @@ fn constant_types_bls_and_header_size() {
         let empty_bls_list_cbor = wrap_cbor_bytes(&empty_bls_list);
         let expected_bls_list = Ok(Program {
             version: (1, 0, 0),
-            term: Term::Constant(Arc::new(Constant::List(Arc::new(bls_ty.clone()), vec![]))),
+            term: Term::Constant(Arc::new(Constant::List(
+                Arc::new(bls_ty.clone()),
+                vec![].into(),
+            ))),
         });
 
         for lang in [Language::V1, Language::V2, Language::V3] {
@@ -1254,7 +1257,8 @@ fn decodes_terms_and_constants_faithfully() {
                                 vec![
                                     Constant::Integer(IBig::from(1)),
                                     Constant::Integer(IBig::from(2)),
-                                ],
+                                ]
+                                .into(),
                             )))),
                         ],
                     }),
@@ -1321,8 +1325,9 @@ fn all_unit_pair_subtrees_are_shared_across_sequence_elements() {
         Term::Constant(c) => match c.as_ref() {
             Constant::List(_, items) => {
                 assert_eq!(items.len(), COUNT);
+                let items: Vec<&Constant> = items.iter().collect();
                 let (Constant::Pair(f0, s0), Constant::Pair(f1, s1), Constant::Pair(fl, sl)) =
-                    (&items[0], &items[1], &items[COUNT - 1])
+                    (items[0], items[1], items[COUNT - 1])
                 else {
                     panic!("expected Constant::Pair items");
                 };
@@ -1353,8 +1358,8 @@ fn all_unit_pair_subtrees_are_shared_across_sequence_elements() {
         Term::Constant(c) => match c.as_ref() {
             Constant::List(_, items) => {
                 assert_eq!(items.len(), 2);
-                let (Constant::Pair(f0, s0), Constant::Pair(f1, s1)) = (&items[0], &items[1])
-                else {
+                let items: Vec<&Constant> = items.iter().collect();
+                let (Constant::Pair(f0, s0), Constant::Pair(f1, s1)) = (items[0], items[1]) else {
                     panic!("expected Constant::Pair items");
                 };
                 assert!(Arc::ptr_eq(f0, f1));
@@ -1478,7 +1483,7 @@ fn unit_pairs_and_empty_sequences_decode_to_their_declared_shape() {
         decode_constant(&[7, 5, 7, 7, 6, 7, 7, 6, 3, 3, 3], two_elements),
         Constant::List(
             Arc::new(pair_ty(units_ty.clone(), Type::Unit)),
-            vec![left.clone(), left]
+            vec![left.clone(), left].into()
         )
     );
     let right = pair(Constant::Unit, units);
@@ -1486,7 +1491,7 @@ fn unit_pairs_and_empty_sequences_decode_to_their_declared_shape() {
         decode_constant(&[7, 5, 7, 7, 6, 3, 7, 7, 6, 3, 3], two_elements),
         Constant::List(
             Arc::new(pair_ty(Type::Unit, units_ty)),
-            vec![right.clone(), right]
+            vec![right.clone(), right].into()
         )
     );
 
@@ -1505,6 +1510,7 @@ fn unit_pairs_and_empty_sequences_decode_to_their_declared_shape() {
                 pair(Constant::Integer(IBig::from(5)), Constant::Unit),
                 pair(Constant::Integer(IBig::from(6)), Constant::Unit),
             ]
+            .into()
         )
     );
 
@@ -1514,7 +1520,7 @@ fn unit_pairs_and_empty_sequences_decode_to_their_declared_shape() {
     };
     assert_eq!(
         decode_constant(&[7, 5, 0], empty),
-        Constant::List(Arc::new(Type::Integer), vec![])
+        Constant::List(Arc::new(Type::Integer), vec![].into())
     );
     assert_eq!(
         decode_constant(&[7, 12, 0], empty),

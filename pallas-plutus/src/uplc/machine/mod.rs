@@ -2,9 +2,10 @@
 //!
 //! Implements the abstract machine of `untyped-cek-machine.tex` and
 //! `UntypedPlutusCore.Evaluation.Machine.Cek.Internal` (Plutus tag `1.73.0.0`):
-//! iterative compute/return transitions, persistent environments, restricting
-//! budget tracking with slippage batching, `constr`/`case` including casing on
-//! built-in constants, iterative discharging, and the built-in function seam.
+//! iterative compute/return transitions, persistent environments, values shared
+//! by reference count, restricting budget tracking with slippage batching,
+//! `constr`/`case` including casing on built-in constants, iterative discharging,
+//! and the built-in function seam.
 
 mod builtins;
 mod discharge;
@@ -19,7 +20,7 @@ use std::sync::Arc;
 use pallas_primitives::PlutusData;
 
 use crate::uplc::cost::{CostModel, ExBudget, MachineCosts, SemanticsVariant};
-use crate::uplc::{Constant, DefaultFunction, Program, Term, Type};
+use crate::uplc::{Constant, ConstantList, DefaultFunction, Program, Term, Type};
 
 use discharge::discharge;
 
@@ -110,7 +111,78 @@ pub enum MachineError {
     BuiltinNotImplemented(DefaultFunction),
 }
 
+/// Immutable sequence of machine values: the fields of a constructor value or the
+/// arguments a builtin has received.
+///
+/// Cloning shares the sequence, so a machine value is copied in constant time however
+/// deeply it nests.
+#[derive(Clone, Default)]
+pub struct CekValues(Option<Arc<[CekValue]>>);
+
+impl CekValues {
+    /// Creates an empty sequence.
+    pub const fn new() -> Self {
+        Self(None)
+    }
+
+    /// Returns `true` if no other clone shares this sequence's storage.
+    fn is_unshared(&mut self) -> bool {
+        self.0
+            .as_mut()
+            .is_some_and(|arc| Arc::get_mut(arc).is_some())
+    }
+
+    /// Borrows the values mutably if no other clone shares them.
+    fn unshared_mut(&mut self) -> Option<&mut [CekValue]> {
+        self.0.as_mut().and_then(Arc::get_mut)
+    }
+
+    /// Identifies the shared storage, or `0` for an empty sequence.
+    fn storage_id(&self) -> usize {
+        self.0
+            .as_ref()
+            .map_or(0, |arc| Arc::as_ptr(arc).cast::<CekValue>() as usize)
+    }
+}
+
+impl std::ops::Deref for CekValues {
+    type Target = [CekValue];
+
+    fn deref(&self) -> &[CekValue] {
+        self.0.as_deref().unwrap_or(&[])
+    }
+}
+
+impl From<Vec<CekValue>> for CekValues {
+    fn from(values: Vec<CekValue>) -> Self {
+        if values.is_empty() {
+            Self(None)
+        } else {
+            Self(Some(Arc::from(values)))
+        }
+    }
+}
+
+impl FromIterator<CekValue> for CekValues {
+    fn from_iter<I: IntoIterator<Item = CekValue>>(iter: I) -> Self {
+        let values: Arc<[CekValue]> = iter.into_iter().collect();
+        if values.is_empty() {
+            Self(None)
+        } else {
+            Self(Some(values))
+        }
+    }
+}
+
+impl fmt::Debug for CekValues {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_list().entries(self.iter()).finish()
+    }
+}
+
 /// Runtime value manipulated by the CEK machine (`CekValue`).
+///
+/// Cloning is constant-time: every variant shares what it holds.
 #[derive(Clone)]
 pub enum CekValue {
     /// Built-in constant (`VCon`).
@@ -134,7 +206,7 @@ pub enum CekValue {
         /// 0-based constructor tag.
         tag: u64,
         /// Evaluated field values in declaration order.
-        fields: Vec<CekValue>,
+        fields: CekValues,
     },
     /// Well-formed partial built-in function application (`VBuiltin`).
     Builtin {
@@ -143,7 +215,7 @@ pub enum CekValue {
         /// Number of `force` operations applied so far.
         forces: u8,
         /// Value arguments applied so far in application order.
-        args: Vec<CekValue>,
+        args: CekValues,
     },
 }
 
@@ -400,8 +472,8 @@ fn case_constant(
             Some((head, tail)) => Ok((
                 Arc::clone(&branches[0]),
                 CaseArgs::Two(
-                    CekValue::constant(head.clone()),
-                    CekValue::constant(Constant::List(Arc::clone(elem_ty), tail.to_vec())),
+                    CekValue::Constant(Arc::clone(head)),
+                    CekValue::constant(Constant::List(Arc::clone(elem_ty), tail.clone())),
                 ),
             )),
             None if len == 2 => Ok((Arc::clone(&branches[1]), CaseArgs::None)),
@@ -455,7 +527,8 @@ fn case_constant(
                     "case on Data.Constr {tag} is out of bounds for {len} branch(es)"
                 )));
             };
-            let fields = constr.fields.iter().cloned().map(Constant::Data).collect();
+            // `PlutusData` owns its children, so the field list is a copy of them.
+            let fields: ConstantList = constr.fields.iter().cloned().map(Constant::Data).collect();
             let list = CekValue::constant(Constant::List(Arc::new(Type::Data), fields));
             Ok((Arc::clone(&branches[idx]), CaseArgs::One(list)))
         }
@@ -508,7 +581,7 @@ fn eval_with_config(
         .and_then(|()| run_cek(root, case_mode, costs, &mut tracker, &mut logs, table))
     {
         Ok(value) => match tracker.flush() {
-            Ok(()) => Ok(discharge(value)),
+            Ok(()) => Ok(discharge(&value)),
             Err(err) => Err(err),
         },
         Err(MachineError::OutOfBudget) => Err(MachineError::OutOfBudget),
@@ -544,11 +617,10 @@ fn run_cek(
             State::Compute { term, env } => match &*term {
                 Term::Var(index) => {
                     budget.step(StepKind::Var)?;
-                    let val = env
+                    let value = env
                         .get(*index)
-                        .ok_or(MachineError::OpenTermEvaluated { index: *index })?
-                        .clone();
-                    State::Return(val)
+                        .ok_or(MachineError::OpenTermEvaluated { index: *index })?;
+                    State::Return(value.clone())
                 }
                 Term::Constant(constant) => {
                     budget.step(StepKind::Constant)?;
@@ -592,7 +664,7 @@ fn run_cek(
                     State::Return(CekValue::Builtin {
                         fun: *fun,
                         forces: 0,
-                        args: Vec::new(),
+                        args: CekValues::new(),
                     })
                 }
                 Term::Constr { tag, fields } => {
@@ -610,7 +682,7 @@ fn run_cek(
                     } else {
                         State::Return(CekValue::Constr {
                             tag: *tag,
-                            fields: Vec::new(),
+                            fields: CekValues::new(),
                         })
                     }
                 }
@@ -625,7 +697,7 @@ fn run_cek(
                 }
                 Term::Error => return Err(MachineError::EvaluationFailure),
             },
-            State::Return(mut value) => match stack.pop() {
+            State::Return(value) => match stack.pop() {
                 None => return Ok(value),
                 Some(Frame::Force) => force_value(value, costs, budget, logs, table)?,
                 Some(Frame::AwaitFunTerm { arg, env }) => {
@@ -662,7 +734,7 @@ fn run_cek(
                     } else {
                         State::Return(CekValue::Constr {
                             tag: *tag,
-                            fields: evaluated,
+                            fields: evaluated.into(),
                         })
                     }
                 }
@@ -670,7 +742,7 @@ fn run_cek(
                     let Term::Case { branches, .. } = &*term else {
                         unreachable!("Frame::Cases always holds Term::Case");
                     };
-                    match &mut value {
+                    match &value {
                         CekValue::Constr { tag, fields } => {
                             let tag = *tag;
                             let Some(branch) =
@@ -682,8 +754,8 @@ fn run_cek(
                                 });
                             };
                             let branch = Arc::clone(branch);
-                            for field in std::mem::take(fields).into_iter().rev() {
-                                stack.push(Frame::AwaitFunValue(field));
+                            for field in fields.iter().rev() {
+                                stack.push(Frame::AwaitFunValue(field.clone()));
                             }
                             State::Compute { term: branch, env }
                         }
@@ -724,7 +796,7 @@ fn force_value(
             if usize::from(*forces) < fun.force_count() {
                 *forces += 1;
                 if usize::from(*forces) == fun.force_count() && args.len() == fun.arity() {
-                    let args = std::mem::take(args);
+                    let args = args.to_vec();
                     let mut ctx = BuiltinContext::new(costs, budget, logs);
                     let res = table[fun.tag() as usize](&mut ctx, args)?;
                     Ok(State::Return(res))
@@ -740,14 +812,14 @@ fn force_value(
 }
 
 fn apply_value(
-    mut fun: CekValue,
+    fun: CekValue,
     arg: CekValue,
     costs: &CostModel,
     budget: &mut BudgetTracker,
     logs: &mut Vec<String>,
     table: &BuiltinTable,
 ) -> Result<State, MachineError> {
-    match &mut fun {
+    match &fun {
         CekValue::Lambda { body, env } => Ok(State::Compute {
             term: Arc::clone(body),
             env: env.cons(arg),
@@ -761,14 +833,17 @@ fn apply_value(
             if usize::from(*forces) < builtin.force_count() {
                 return Err(MachineError::UnexpectedBuiltinTermArgument(builtin));
             }
-            args.push(arg);
-            if args.len() == builtin.arity() {
-                let args = std::mem::take(args);
+            let applied = args.iter().cloned().chain(std::iter::once(arg));
+            if args.len() + 1 == builtin.arity() {
                 let mut ctx = BuiltinContext::new(costs, budget, logs);
-                let res = table[builtin.tag() as usize](&mut ctx, args)?;
+                let res = table[builtin.tag() as usize](&mut ctx, applied.collect())?;
                 Ok(State::Return(res))
             } else {
-                Ok(State::Return(fun))
+                Ok(State::Return(CekValue::Builtin {
+                    fun: builtin,
+                    forces: *forces,
+                    args: applied.collect(),
+                }))
             }
         }
         _ => Err(MachineError::NonFunctionalApplication),

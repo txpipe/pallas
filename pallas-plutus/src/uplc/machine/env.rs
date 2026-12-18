@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use super::CekValue;
+use super::{CekValue, CekValues};
 
 /// Complete binary tree node inside a skew-binary random-access [`Env`].
 struct EnvTree {
@@ -62,6 +62,11 @@ impl Env {
         })))
     }
 
+    /// Identifies this environment's bindings, or `0` for the empty environment.
+    pub(super) fn id(&self) -> usize {
+        self.0.as_ref().map_or(0, |node| Arc::as_ptr(node) as usize)
+    }
+
     /// Looks up a 1-based de Bruijn index in this environment.
     pub fn get(&self, index: usize) -> Option<&CekValue> {
         let mut offset = index.checked_sub(1)?;
@@ -96,27 +101,33 @@ fn lookup_tree(mut tree: &EnvTree, mut size: usize, mut offset: usize) -> Option
 }
 
 enum DropWork {
-    Value(CekValue),
+    Values(CekValues),
     Node(Arc<EnvNode>),
     Tree(Arc<EnvTree>),
 }
 
+/// Queues what `node` holds if this was its last reference.
+fn release_node(node: Arc<EnvNode>, work: &mut Vec<DropWork>) {
+    if let Some(EnvNode { tree, mut next, .. }) = Arc::into_inner(node) {
+        if let Some(next_node) = next.0.take() {
+            work.push(DropWork::Node(next_node));
+        }
+        work.push(DropWork::Tree(tree));
+    }
+}
+
+/// Moves what only `value` holds into `work`, leaving it trivial to drop.
 fn detach_value(value: &mut CekValue, work: &mut Vec<DropWork>) {
     match value {
         CekValue::Constant(_) => {}
         CekValue::Delay { env, .. } | CekValue::Lambda { env, .. } => {
             if let Some(node) = env.0.take() {
-                work.push(DropWork::Node(node));
+                release_node(node, work);
             }
         }
-        CekValue::Constr { fields, .. } => {
-            if !fields.is_empty() {
-                work.extend(std::mem::take(fields).into_iter().map(DropWork::Value));
-            }
-        }
-        CekValue::Builtin { args, .. } => {
-            if !args.is_empty() {
-                work.extend(std::mem::take(args).into_iter().map(DropWork::Value));
+        CekValue::Constr { fields: values, .. } | CekValue::Builtin { args: values, .. } => {
+            if values.is_unshared() {
+                work.push(DropWork::Values(std::mem::take(values)));
             }
         }
     }
@@ -125,22 +136,20 @@ fn detach_value(value: &mut CekValue, work: &mut Vec<DropWork>) {
 fn drain_work(mut work: Vec<DropWork>) {
     while let Some(item) = work.pop() {
         match item {
-            DropWork::Value(mut value) => detach_value(&mut value, &mut work),
-            DropWork::Node(arc) => {
-                if let Ok(node) = Arc::try_unwrap(arc) {
-                    let EnvNode { tree, mut next, .. } = node;
-                    if let Some(next_node) = next.0.take() {
-                        work.push(DropWork::Node(next_node));
+            DropWork::Values(mut values) => {
+                if let Some(values) = values.unshared_mut() {
+                    for value in values {
+                        detach_value(value, &mut work);
                     }
-                    work.push(DropWork::Tree(tree));
                 }
             }
-            DropWork::Tree(arc) => {
-                if let Ok(tree) = Arc::try_unwrap(arc) {
-                    let EnvTree {
-                        mut value,
-                        children,
-                    } = tree;
+            DropWork::Node(node) => release_node(node, &mut work),
+            DropWork::Tree(tree) => {
+                if let Some(EnvTree {
+                    mut value,
+                    children,
+                }) = Arc::into_inner(tree)
+                {
                     detach_value(&mut value, &mut work);
                     if let Some((left, right)) = children {
                         work.push(DropWork::Tree(right));
@@ -155,20 +164,15 @@ fn drain_work(mut work: Vec<DropWork>) {
 impl Drop for Env {
     fn drop(&mut self) {
         if let Some(node) = self.0.take() {
-            drain_work(vec![DropWork::Node(node)]);
+            let mut work = Vec::new();
+            release_node(node, &mut work);
+            drain_work(work);
         }
     }
 }
 
 impl Drop for CekValue {
     fn drop(&mut self) {
-        match self {
-            Self::Constant(_) => return,
-            Self::Delay { env, .. } | Self::Lambda { env, .. } if env.is_empty() => return,
-            Self::Constr { fields, .. } if fields.is_empty() => return,
-            Self::Builtin { args, .. } if args.is_empty() => return,
-            _ => {}
-        }
         let mut work = Vec::new();
         detach_value(self, &mut work);
         drain_work(work);

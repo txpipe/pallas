@@ -436,7 +436,8 @@ fn detach_constant_children(
     static DUMMY: LazyLock<Arc<Constant>> = LazyLock::new(|| Arc::new(Constant::Unit));
     let dummy = &*DUMMY;
     match constant {
-        Constant::List(_, items) | Constant::Array(_, items) => {
+        Constant::List(_, items) => items.detach_into(pending_arcs),
+        Constant::Array(_, items) => {
             if !items.is_empty() {
                 pending_owned.extend(std::mem::take(items));
             }
@@ -473,16 +474,24 @@ impl Drop for Constant {
         let mut pending_owned = Vec::new();
         let mut pending_arcs = Vec::new();
         detach_constant_children(self, &mut pending_owned, &mut pending_arcs);
-        loop {
-            if let Some(mut child) = pending_owned.pop() {
-                detach_constant_children(&mut child, &mut pending_owned, &mut pending_arcs);
-            } else if let Some(arc) = pending_arcs.pop() {
-                if let Ok(mut inner) = Arc::try_unwrap(arc) {
-                    detach_constant_children(&mut inner, &mut pending_owned, &mut pending_arcs);
-                }
-            } else {
-                break;
+        drop_constants(pending_owned, pending_arcs);
+    }
+}
+
+/// Drops constants and everything only they hold on an explicit heap stack.
+pub(super) fn drop_constants(
+    mut pending_owned: Vec<Constant>,
+    mut pending_arcs: Vec<Arc<Constant>>,
+) {
+    loop {
+        if let Some(mut child) = pending_owned.pop() {
+            detach_constant_children(&mut child, &mut pending_owned, &mut pending_arcs);
+        } else if let Some(arc) = pending_arcs.pop() {
+            if let Some(mut inner) = Arc::into_inner(arc) {
+                detach_constant_children(&mut inner, &mut pending_owned, &mut pending_arcs);
             }
+        } else {
+            break;
         }
     }
 }
@@ -490,7 +499,6 @@ impl Drop for Constant {
 impl Clone for Constant {
     fn clone(&self) -> Self {
         struct SeqFrame<'a> {
-            is_array: bool,
             ty: Arc<Type>,
             src: &'a [Constant],
             next: usize,
@@ -510,26 +518,13 @@ impl Clone for Constant {
                 Constant::Bls12_381MlResult(m) => Ok(Constant::Bls12_381MlResult(m.clone())),
                 Constant::Value(v) => Ok(Constant::Value(v.clone())),
                 Constant::Pair(fst, snd) => Ok(Constant::Pair(Arc::clone(fst), Arc::clone(snd))),
-                Constant::List(ty, items) if items.is_empty() => {
-                    Ok(Constant::List(Arc::clone(ty), Vec::new()))
-                }
-                Constant::List(ty, items) => Err((
-                    &items[0],
-                    SeqFrame {
-                        is_array: false,
-                        ty: Arc::clone(ty),
-                        src: items,
-                        next: 1,
-                        out: Vec::with_capacity(items.len()),
-                    },
-                )),
+                Constant::List(ty, items) => Ok(Constant::List(Arc::clone(ty), items.clone())),
                 Constant::Array(ty, items) if items.is_empty() => {
                     Ok(Constant::Array(Arc::clone(ty), Vec::new()))
                 }
                 Constant::Array(ty, items) => Err((
                     &items[0],
                     SeqFrame {
-                        is_array: true,
                         ty: Arc::clone(ty),
                         src: items,
                         next: 1,
@@ -561,17 +556,10 @@ impl Clone for Constant {
                             *next += 1;
                             break;
                         }
-                        let Some(SeqFrame {
-                            is_array, ty, out, ..
-                        }) = stack.pop()
-                        else {
+                        let Some(SeqFrame { ty, out, .. }) = stack.pop() else {
                             unreachable!()
                         };
-                        value = if is_array {
-                            Constant::Array(ty, out)
-                        } else {
-                            Constant::List(ty, out)
-                        };
+                        value = Constant::Array(ty, out);
                     }
                 }
             }
@@ -671,8 +659,30 @@ impl PartialEq for Constant {
                         return false;
                     }
                 }
-                (Self::List(lt, lx), Self::List(rt, rx))
-                | (Self::Array(lt, lx), Self::Array(rt, rx)) => {
+                (Self::List(lt, lx), Self::List(rt, rx)) => {
+                    if lx.len() != rx.len() {
+                        return false;
+                    }
+                    if !Arc::ptr_eq(lt, rt)
+                        && !type_eq_cache
+                            .get_or_insert_with(TypeEqCache::default)
+                            .eq(lt, rt)
+                    {
+                        return false;
+                    }
+                    // Cells both lists share are equal; compare the ones before them.
+                    let (mut left, mut right) = (lx, rx);
+                    while let (Some((l, left_tail)), Some((r, right_tail))) =
+                        (left.split_first(), right.split_first())
+                    {
+                        if left.ptr_eq(right) {
+                            break;
+                        }
+                        pending.push((l.as_ref(), r.as_ref()));
+                        (left, right) = (left_tail, right_tail);
+                    }
+                }
+                (Self::Array(lt, lx), Self::Array(rt, rx)) => {
                     if lx.len() != rx.len() {
                         return false;
                     }
@@ -782,12 +792,14 @@ impl Constant {
                         }
                         stack.push(Step::Str("])"));
                         let item_expected = Some(ty.as_ref());
-                        for (idx, item) in items.iter().enumerate().rev() {
-                            stack.push(Step::Constant(item, item_expected));
+                        let first = stack.len();
+                        for (idx, item) in items.iter().enumerate() {
                             if idx > 0 {
                                 stack.push(Step::Str(", "));
                             }
+                            stack.push(Step::Constant(item, item_expected));
                         }
+                        stack[first..].reverse();
                     }
                     Self::Pair(fst, snd) => {
                         let (exp_fst, exp_snd) = match expected {
@@ -1045,9 +1057,9 @@ mod tests {
         assert!(cache.eq(&dag_a, &dag_b));
         assert_eq!(cache.seen.len(), 40);
 
-        let list_a = Constant::List(Arc::clone(&dag_a), Vec::new());
-        let list_b = Constant::List(Arc::clone(&dag_b), Vec::new());
-        let list_diff = Constant::List(Arc::clone(&dag_diff), Vec::new());
+        let list_a = Constant::List(Arc::clone(&dag_a), Vec::new().into());
+        let list_b = Constant::List(Arc::clone(&dag_b), Vec::new().into());
+        let list_diff = Constant::List(Arc::clone(&dag_diff), Vec::new().into());
         assert_eq!(list_a, list_b);
         assert_ne!(list_a, list_diff);
 
