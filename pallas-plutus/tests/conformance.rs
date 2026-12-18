@@ -1,0 +1,335 @@
+mod common;
+
+use common::{ExpectedResult, load_conformance_cases};
+use pallas_plutus::uplc::flat::{ScopeCheckMode, check_scope, decode_program_unrestricted};
+use pallas_plutus::uplc::{
+    BuiltinCosts, CostModel, DefaultFunction, ExBudget, MachineCosts, MachineError, Program,
+};
+
+/// Case folders not yet expected to pass until their built-in functions are implemented.
+///
+/// Each entry matches either an exact case path or a directory prefix. A pending case
+/// that passes fails the test so this list only shrinks as builtin groups land.
+/// Budgets are not compared here yet.
+const PENDING: &[&str] = &[
+    // builtin/interleaving cases that saturate a built-in function
+    "builtin/interleaving/iteAtIntegerArrowIntegerApplied1",
+    "builtin/interleaving/iteAtIntegerArrowIntegerApplied2",
+    "builtin/interleaving/iteAtIntegerArrowIntegerAppliedApplied",
+    "builtin/interleaving/iteAtIntegerArrowIntegerWithCond",
+    "builtin/interleaving/iteForceAppForce",
+    "builtin/interleaving/iteForcedWithIntegerAndString",
+    "builtin/interleaving/iteStringInteger",
+    "builtin/interleaving/iteStringString",
+    "builtin/interleaving/iteUnforcedFullyApplied",
+    "builtin/interleaving/iteUnforcedWithCond",
+    "builtin/interleaving/iteWrongCondTypeFullyAppied",
+    "builtin/interleaving/multiplyIntegerForceError3",
+    // builtin/semantics folders
+    "builtin/semantics/addInteger",
+    "builtin/semantics/andByteString",
+    "builtin/semantics/appendByteString",
+    "builtin/semantics/appendString",
+    "builtin/semantics/assetCount",
+    "builtin/semantics/bData",
+    "builtin/semantics/blake2b_224",
+    "builtin/semantics/blake2b_256",
+    "builtin/semantics/bls12_381-cardano-crypto-tests",
+    "builtin/semantics/bls12_381_G1_add",
+    "builtin/semantics/bls12_381_G1_compress",
+    "builtin/semantics/bls12_381_G1_equal",
+    "builtin/semantics/bls12_381_G1_hashToGroup",
+    "builtin/semantics/bls12_381_G1_multiScalarMul",
+    "builtin/semantics/bls12_381_G1_neg",
+    "builtin/semantics/bls12_381_G1_scalarMul",
+    "builtin/semantics/bls12_381_G1_uncompress",
+    "builtin/semantics/bls12_381_G2_add",
+    "builtin/semantics/bls12_381_G2_compress",
+    "builtin/semantics/bls12_381_G2_equal",
+    "builtin/semantics/bls12_381_G2_hashToGroup",
+    "builtin/semantics/bls12_381_G2_multiScalarMul",
+    "builtin/semantics/bls12_381_G2_neg",
+    "builtin/semantics/bls12_381_G2_scalarMul",
+    "builtin/semantics/bls12_381_G2_uncompress",
+    "builtin/semantics/bls12_381_millerLoop",
+    "builtin/semantics/byteStringToInteger",
+    "builtin/semantics/chooseDataByteString",
+    "builtin/semantics/chooseDataConstr",
+    "builtin/semantics/chooseDataInteger",
+    "builtin/semantics/chooseDataList",
+    "builtin/semantics/chooseDataMap",
+    "builtin/semantics/chooseList",
+    "builtin/semantics/chooseUnit",
+    "builtin/semantics/complementByteString",
+    "builtin/semantics/consByteString",
+    "builtin/semantics/constrData",
+    "builtin/semantics/countSetBits",
+    "builtin/semantics/decodeUtf8",
+    "builtin/semantics/divideInteger",
+    "builtin/semantics/dropList",
+    "builtin/semantics/dropPolicies",
+    "builtin/semantics/encodeUtf8",
+    "builtin/semantics/equalsByteString",
+    "builtin/semantics/equalsData",
+    "builtin/semantics/equalsInteger",
+    "builtin/semantics/equalsString",
+    "builtin/semantics/expModInteger",
+    "builtin/semantics/findFirstSetBit",
+    "builtin/semantics/fstPair",
+    "builtin/semantics/headList",
+    "builtin/semantics/iData",
+    "builtin/semantics/ifThenElse/ifThenElse-01",
+    "builtin/semantics/ifThenElse/ifThenElse-02",
+    "builtin/semantics/ifThenElse/ifThenElse-03",
+    "builtin/semantics/ifThenElse/ifThenElse-bad-cond-01",
+    "builtin/semantics/ifThenElse/ifThenElse-bad-cond-02",
+    "builtin/semantics/indexArray",
+    "builtin/semantics/indexByteString",
+    "builtin/semantics/insertCoin",
+    "builtin/semantics/integerToByteString",
+    "builtin/semantics/keccak_256",
+    "builtin/semantics/keepPolicies",
+    "builtin/semantics/lengthOfArray",
+    "builtin/semantics/lengthOfByteString",
+    "builtin/semantics/lessThanByteString",
+    "builtin/semantics/lessThanEqualsByteString",
+    "builtin/semantics/lessThanEqualsInteger",
+    "builtin/semantics/lessThanInteger",
+    "builtin/semantics/listData",
+    "builtin/semantics/listToArray",
+    "builtin/semantics/lookupCoin",
+    "builtin/semantics/mapData",
+    "builtin/semantics/mkCons",
+    "builtin/semantics/mkNilData",
+    "builtin/semantics/mkNilPairData",
+    "builtin/semantics/mkPairData",
+    "builtin/semantics/modInteger",
+    "builtin/semantics/multiIndexArray",
+    "builtin/semantics/multiplyInteger",
+    "builtin/semantics/nullList",
+    "builtin/semantics/orByteString",
+    "builtin/semantics/policies",
+    "builtin/semantics/quotientInteger",
+    "builtin/semantics/readBit",
+    "builtin/semantics/remainderInteger",
+    "builtin/semantics/replicateByte",
+    "builtin/semantics/ripemd_160",
+    "builtin/semantics/rotateByteString",
+    "builtin/semantics/scaleValue",
+    "builtin/semantics/sha2_256",
+    "builtin/semantics/sha3_256",
+    "builtin/semantics/shiftByteString",
+    "builtin/semantics/sliceByteString",
+    "builtin/semantics/sndPair",
+    "builtin/semantics/subtractInteger",
+    "builtin/semantics/subtractInteger-non-iter",
+    "builtin/semantics/tailList",
+    "builtin/semantics/trace",
+    "builtin/semantics/unBData",
+    "builtin/semantics/unConstrData",
+    "builtin/semantics/unIData",
+    "builtin/semantics/unListData",
+    "builtin/semantics/unMapData",
+    "builtin/semantics/unValueData",
+    "builtin/semantics/unionValue",
+    "builtin/semantics/valueContains",
+    "builtin/semantics/valueData",
+    "builtin/semantics/verifyEcdsaSecp256k1Signature",
+    "builtin/semantics/verifyEd25519Signature",
+    "builtin/semantics/verifySchnorrSecp256k1Signature",
+    "builtin/semantics/writeBits",
+    "builtin/semantics/xorByteString",
+    // example cases that saturate a built-in function
+    "example/ApplyAdd1",
+    "example/ApplyAdd2",
+    "example/DivideByZero",
+    "example/DivideByZeroDrop",
+    "example/IfIntegers",
+    "example/NatRoundTrip",
+    "example/evenList",
+    "example/factorial",
+    "example/fibonacci",
+    "example/overapplication",
+    // term cases that saturate a built-in function
+    "term/case/case-03",
+    "term/case/case-04",
+    "term/unlifting-sat",
+];
+
+fn matches_pending_entry(case_name: &str, entry: &str) -> bool {
+    case_name == entry
+        || case_name
+            .strip_prefix(entry)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
+fn is_pending(case_name: &str) -> bool {
+    PENDING
+        .iter()
+        .any(|entry| matches_pending_entry(case_name, entry))
+}
+
+#[derive(Debug)]
+enum ActualOutcome {
+    ParseError,
+    EvaluationFailure,
+    BuiltinNotImplemented(DefaultFunction),
+    Program(Program),
+}
+
+fn evaluate_case(input_flat: &[u8]) -> ActualOutcome {
+    let program = match decode_program_unrestricted(input_flat)
+        .and_then(|prog| check_scope(&prog.term, ScopeCheckMode::Full).map(|()| prog))
+    {
+        Ok(program) => program,
+        Err(_) => return ActualOutcome::ParseError,
+    };
+
+    let outcome = program.eval(&CostModel::unit(), ExBudget::MAX);
+    match outcome.result {
+        Ok(value) => ActualOutcome::Program(Program {
+            version: program.version,
+            term: value.discharge(),
+        }),
+        Err(MachineError::BuiltinNotImplemented(fun)) => ActualOutcome::BuiltinNotImplemented(fun),
+        Err(_) => ActualOutcome::EvaluationFailure,
+    }
+}
+
+fn matches_expected(actual: &ActualOutcome, expected: &ExpectedResult) -> Result<(), String> {
+    match (actual, expected) {
+        (ActualOutcome::ParseError, ExpectedResult::ParseError) => Ok(()),
+        (ActualOutcome::EvaluationFailure, ExpectedResult::EvaluationFailure) => Ok(()),
+        (ActualOutcome::Program(actual_prog), ExpectedResult::ProgramFlat(expected_flat)) => {
+            let expected_prog = decode_program_unrestricted(expected_flat)
+                .and_then(|prog| check_scope(&prog.term, ScopeCheckMode::Full).map(|()| prog))
+                .map_err(|err| format!("failed to decode expected flat output: {err}"))?;
+            if *actual_prog == expected_prog {
+                Ok(())
+            } else {
+                Err(format!(
+                    "output mismatch:\n  actual:   {actual_prog:?}\n  expected: {expected_prog:?}"
+                ))
+            }
+        }
+        (ActualOutcome::BuiltinNotImplemented(fun), _) => {
+            Err(format!("builtin `{fun}` not implemented"))
+        }
+        (actual, expected) => Err(format!(
+            "outcome mismatch: actual={actual:?}, expected={expected:?}"
+        )),
+    }
+}
+
+#[test]
+fn uplc_conformance() {
+    let cases = load_conformance_cases();
+    assert!(
+        cases.len() >= 900,
+        "expected full conformance archive, got {} cases",
+        cases.len()
+    );
+
+    let mut unexpected_failures = Vec::new();
+    let mut unexpected_passes = Vec::new();
+
+    for case in &cases {
+        let actual = evaluate_case(&case.input_flat);
+        let verdict = matches_expected(&actual, &case.expected);
+        let pending = is_pending(&case.name);
+
+        match (pending, verdict) {
+            (false, Ok(())) | (true, Err(_)) => {}
+            (false, Err(reason)) => unexpected_failures.push(format!("{}: {reason}", case.name)),
+            (true, Ok(())) => unexpected_passes.push(case.name.clone()),
+        }
+    }
+
+    let stale_pending: Vec<&&str> = PENDING
+        .iter()
+        .filter(|entry| !cases.iter().any(|c| matches_pending_entry(&c.name, entry)))
+        .collect();
+
+    assert!(
+        stale_pending.is_empty() && unexpected_passes.is_empty() && unexpected_failures.is_empty(),
+        "conformance harness mismatch:\n\
+         stale PENDING entries ({}): {:?}\n\
+         unexpectedly passing PENDING cases ({}): {:?}\n\
+         unexpected failures ({}):\n{}",
+        stale_pending.len(),
+        stale_pending,
+        unexpected_passes.len(),
+        unexpected_passes,
+        unexpected_failures.len(),
+        unexpected_failures.join("\n"),
+    );
+}
+
+/// Parses a conformance `.budget.expected` file of the form `({cpu: <n>\n| mem: <m>})`.
+fn parse_expected_budget(text: &str) -> Option<ExBudget> {
+    let trimmed = text.trim();
+    if trimmed == "parse/decode error"
+        || trimmed == "parse error"
+        || trimmed == "evaluation failure"
+    {
+        return None;
+    }
+    let inner = trimmed.strip_prefix("({")?.strip_suffix("})")?;
+    let (cpu_part, mem_part) = inner.split_once('|')?;
+    let cpu = cpu_part.trim().strip_prefix("cpu:")?.trim().parse().ok()?;
+    let mem = mem_part.trim().strip_prefix("mem:")?.trim().parse().ok()?;
+    Some(ExBudget::new(cpu, mem))
+}
+
+#[test]
+fn non_pending_machine_step_budgets_match_golden() {
+    // Reference testing machine step costs (`cekMachineCostsE.json` at tag 1.73.0.0).
+    let step = ExBudget::new(16_000, 100);
+    let costs = CostModel::new(
+        MachineCosts {
+            startup: ExBudget::new(100, 100),
+            var: step,
+            constant: step,
+            lam: step,
+            delay: step,
+            force: step,
+            apply: step,
+            builtin: step,
+            constr: step,
+            case: step,
+        },
+        BuiltinCosts::unit(),
+    );
+
+    let cases = load_conformance_cases();
+    let mut checked = 0usize;
+    for case in &cases {
+        if is_pending(&case.name) {
+            continue;
+        }
+        let budget_text = case
+            .expected_budget
+            .as_deref()
+            .unwrap_or_else(|| panic!("case {} missing .budget.expected", case.name));
+        let Some(expected_budget) = parse_expected_budget(budget_text) else {
+            continue;
+        };
+        let program = decode_program_unrestricted(&case.input_flat)
+            .and_then(|prog| check_scope(&prog.term, ScopeCheckMode::Full).map(|()| prog))
+            .unwrap_or_else(|err| panic!("case {} failed to decode: {err}", case.name));
+        let outcome = program.eval(&costs, ExBudget::MAX);
+        assert!(
+            outcome.result.is_ok(),
+            "case {} unexpectedly failed: {:?}",
+            case.name,
+            outcome.result
+        );
+        assert_eq!(
+            outcome.spent, expected_budget,
+            "budget mismatch for {}",
+            case.name
+        );
+        checked += 1;
+    }
+    assert!(checked > 0, "expected succeeding non-pending cases");
+}

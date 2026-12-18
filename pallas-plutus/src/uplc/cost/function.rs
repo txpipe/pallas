@@ -2385,7 +2385,7 @@ mod tests {
         let s5 = "hello"; // reference Text chunks: [5] (single chunk)
         let i0 = PlutusData::BigInt(BigInt::Int(Int::from(0))); // [5]
         let data2 = PlutusData::Array(MaybeIndefArray::Def(vec![i0.clone()])); // [4, 5], nodes [1, 1]
-        let list101 = Constant::List(Arc::new(Type::Unit), vec![Constant::Unit; 101]); // [100, 1]
+        let list101 = Constant::List(Arc::new(Type::Unit), vec![Constant::Unit; 101].into()); // [100, 1]
         let mut outer = BTreeMap::new();
         outer.insert(
             b"p1".to_vec(),

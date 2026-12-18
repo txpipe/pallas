@@ -7,11 +7,15 @@
 mod builtin;
 pub mod cost;
 pub mod flat;
+mod list;
+pub mod machine;
 mod traits;
 
 pub use builtin::{DefaultFunction, UnknownBuiltinName, UnknownBuiltinTag};
-pub use cost::{BuiltinCosts, CostModel, ExBudget, MachineCosts};
+pub use cost::{BuiltinCosts, CostModel, ExBudget, MachineCosts, SemanticsVariant};
 pub use flat::{DecodeError, decode_program, decode_script};
+pub use list::{ConstantList, ConstantListIter};
+pub use machine::{CekValue, EvalOutcome, MachineError};
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -249,7 +253,7 @@ pub enum Constant {
     /// Boolean value.
     Bool(bool),
     /// Homogeneous list, tagged with its element type so empty lists stay typed.
-    List(Arc<Type>, Vec<Constant>),
+    List(Arc<Type>, ConstantList),
     /// Heterogeneous pair of constants.
     Pair(Arc<Constant>, Arc<Constant>),
     /// Homogeneous array, tagged with its element type so empty arrays stay typed.
@@ -363,7 +367,7 @@ mod tests {
         assert_eq!(Constant::Unit.ty(), Type::Unit);
         assert_eq!(Constant::Bool(true).ty(), Type::Bool);
         assert_eq!(
-            Constant::List(Arc::new(Type::Integer), vec![]).ty(),
+            Constant::List(Arc::new(Type::Integer), vec![].into()).ty(),
             Type::List(Arc::new(Type::Integer))
         );
         assert_eq!(
@@ -414,7 +418,7 @@ mod tests {
         let outer_list = Constant::List(
             Arc::clone(&inner_list_ty),
             (0..30_000)
-                .map(|_| Constant::List(Arc::clone(&tree), Vec::new()))
+                .map(|_| Constant::List(Arc::clone(&tree), Vec::new().into()))
                 .collect(),
         );
         match &outer_list.ty() {
@@ -469,7 +473,8 @@ mod tests {
             vec![
                 Constant::Integer(IBig::from(1)),
                 Constant::Integer(IBig::from(2)),
-            ],
+            ]
+            .into(),
         );
         assert_eq!(
             format!("{standalone_list:?}"),
@@ -490,9 +495,13 @@ mod tests {
         let nested_list = Constant::List(
             Arc::new(Type::List(Arc::clone(&int_ty))),
             vec![
-                Constant::List(Arc::clone(&int_ty), vec![Constant::Integer(IBig::from(1))]),
-                Constant::List(Arc::clone(&int_ty), vec![]),
-            ],
+                Constant::List(
+                    Arc::clone(&int_ty),
+                    vec![Constant::Integer(IBig::from(1))].into(),
+                ),
+                Constant::List(Arc::clone(&int_ty), vec![].into()),
+            ]
+            .into(),
         );
         assert_eq!(
             format!("{nested_list:?}"),
@@ -520,13 +529,14 @@ mod tests {
             vec![Constant::Pair(
                 Arc::new(Constant::List(
                     Arc::clone(&int_ty),
-                    vec![Constant::Integer(IBig::from(9))],
+                    vec![Constant::Integer(IBig::from(9))].into(),
                 )),
                 Arc::new(Constant::Array(
                     Arc::clone(&bool_ty),
                     vec![Constant::Bool(false)],
                 )),
-            )],
+            )]
+            .into(),
         );
         assert_eq!(
             format!("{list_of_pairs:?}"),
@@ -536,13 +546,13 @@ mod tests {
         // Ill-typed, mismatched, or wrong-container nested types stay explicit.
         let ill_typed = Constant::List(
             Arc::new(Type::Integer),
-            vec![Constant::List(Arc::new(Type::Bool), vec![])],
+            vec![Constant::List(Arc::new(Type::Bool), vec![].into())].into(),
         );
         assert_eq!(format!("{ill_typed:?}"), "List(Integer, [List(Bool, [])])");
 
         let mismatched_elem = Constant::List(
             Arc::new(Type::List(Arc::new(Type::Bool))),
-            vec![Constant::List(Arc::new(Type::Integer), vec![])],
+            vec![Constant::List(Arc::new(Type::Integer), vec![].into())].into(),
         );
         assert_eq!(
             format!("{mismatched_elem:?}"),
@@ -551,7 +561,7 @@ mod tests {
 
         let wrong_container = Constant::List(
             Arc::new(Type::List(Arc::clone(&int_ty))),
-            vec![Constant::Array(Arc::clone(&int_ty), vec![])],
+            vec![Constant::Array(Arc::clone(&int_ty), vec![])].into(),
         );
         assert_eq!(
             format!("{wrong_container:?}"),
@@ -560,7 +570,7 @@ mod tests {
 
         let wrong_container_in_arr = Constant::Array(
             Arc::new(Type::Array(Arc::clone(&int_ty))),
-            vec![Constant::List(Arc::clone(&int_ty), vec![])],
+            vec![Constant::List(Arc::clone(&int_ty), vec![].into())],
         );
         assert_eq!(
             format!("{wrong_container_in_arr:?}"),
@@ -579,11 +589,11 @@ mod tests {
         // Structurally equal unshared Arc<Type> is elided identically to shared Arc<Type>.
         let shared_inner = Constant::List(
             Arc::new(Type::List(Arc::clone(&int_ty))),
-            vec![Constant::List(Arc::clone(&int_ty), vec![])],
+            vec![Constant::List(Arc::clone(&int_ty), vec![].into())].into(),
         );
         let unshared_inner = Constant::List(
             Arc::new(Type::List(Arc::new(Type::Integer))),
-            vec![Constant::List(Arc::new(Type::Integer), vec![])],
+            vec![Constant::List(Arc::new(Type::Integer), vec![].into())].into(),
         );
         assert_eq!(shared_inner, unshared_inner);
         assert_eq!(
@@ -609,13 +619,14 @@ mod tests {
             vec![Constant::Pair(
                 Arc::new(Constant::List(
                     Arc::new(Type::Integer),
-                    vec![Constant::Integer(IBig::from(9))],
+                    vec![Constant::Integer(IBig::from(9))].into(),
                 )),
                 Arc::new(Constant::Array(
                     Arc::new(Type::Bool),
                     vec![Constant::Bool(false)],
                 )),
-            )],
+            )]
+            .into(),
         );
         assert_eq!(list_of_pairs, unshared_pair_list);
         assert_eq!(
@@ -641,11 +652,12 @@ mod tests {
         let consecutive_mismatched_lists = Constant::List(
             Arc::new(Type::List(Arc::clone(&expected_compound))),
             vec![
-                Constant::List(Arc::clone(&matching_compound), vec![]),
-                Constant::List(Arc::clone(&bad_compound), vec![]),
-                Constant::List(Arc::clone(&bad_compound), vec![]),
-                Constant::List(Arc::clone(&matching_compound), vec![]),
-            ],
+                Constant::List(Arc::clone(&matching_compound), vec![].into()),
+                Constant::List(Arc::clone(&bad_compound), vec![].into()),
+                Constant::List(Arc::clone(&bad_compound), vec![].into()),
+                Constant::List(Arc::clone(&matching_compound), vec![].into()),
+            ]
+            .into(),
         );
         assert_eq!(
             format!("{consecutive_mismatched_lists:?}"),
@@ -675,9 +687,10 @@ mod tests {
         let fst_mismatch_then_match_lists = Constant::List(
             Arc::new(Type::List(Arc::clone(&expected_compound))),
             vec![
-                Constant::List(Arc::clone(&bad_fst_compound), vec![]),
-                Constant::List(Arc::clone(&matching_compound), vec![]),
-            ],
+                Constant::List(Arc::clone(&bad_fst_compound), vec![].into()),
+                Constant::List(Arc::clone(&matching_compound), vec![].into()),
+            ]
+            .into(),
         );
         assert_eq!(
             format!("{fst_mismatch_then_match_lists:?}"),
@@ -697,7 +710,7 @@ mod tests {
         );
 
         let standalone_pair = Constant::Pair(
-            Arc::new(Constant::List(Arc::clone(&int_ty), vec![])),
+            Arc::new(Constant::List(Arc::clone(&int_ty), vec![].into())),
             Arc::new(Constant::Array(Arc::clone(&bool_ty), vec![])),
         );
         assert_eq!(
@@ -723,7 +736,7 @@ mod tests {
 
         let unshared_list = Constant::List(
             Arc::new(Type::List(Arc::clone(&outer_tree))),
-            vec![Constant::List(Arc::clone(&elem_tree), Vec::new()); 50_000],
+            vec![Constant::List(Arc::clone(&elem_tree), Vec::new().into()); 50_000].into(),
         );
         let unshared_list_debug = format!("{unshared_list:?}");
         assert!(unshared_list_debug.len() < 1024 * 1024);
@@ -732,7 +745,7 @@ mod tests {
 
         let shared_list = Constant::List(
             Arc::new(Type::List(Arc::clone(&outer_tree))),
-            vec![Constant::List(Arc::clone(&outer_tree), Vec::new()); 50_000],
+            vec![Constant::List(Arc::clone(&outer_tree), Vec::new().into()); 50_000].into(),
         );
         assert_eq!(unshared_list, shared_list);
         assert_eq!(unshared_list_debug, format!("{shared_list:?}"));
@@ -771,7 +784,7 @@ mod tests {
             Constant::List(
                 inner_list_ty,
                 (0..count)
-                    .map(|_| Constant::List(Arc::clone(&tree), Vec::new()))
+                    .map(|_| Constant::List(Arc::clone(&tree), Vec::new().into()))
                     .collect(),
             )
         }
@@ -814,8 +827,8 @@ mod tests {
         };
         for (i, ta) in all_types().into_iter().enumerate() {
             for (j, tb) in all_types().into_iter().enumerate() {
-                let ca = Constant::List(Arc::new(ta.clone()), Vec::new());
-                let cb = Constant::List(Arc::new(tb), Vec::new());
+                let ca = Constant::List(Arc::new(ta.clone()), Vec::new().into());
+                let cb = Constant::List(Arc::new(tb), Vec::new().into());
                 assert_eq!(ca == cb, i == j);
             }
         }
@@ -824,44 +837,58 @@ mod tests {
         assert_ne!(
             Constant::List(
                 Arc::new(Type::Pair(Arc::new(Type::Integer), Arc::new(Type::Bool))),
-                Vec::new(),
+                Vec::new().into(),
             ),
             Constant::List(
                 Arc::new(Type::Pair(Arc::new(Type::Integer), Arc::new(Type::Unit))),
-                Vec::new(),
+                Vec::new().into(),
             ),
         );
         assert_ne!(
             Constant::List(
                 Arc::new(Type::Pair(Arc::new(Type::Integer), Arc::new(Type::Bool))),
-                Vec::new(),
+                Vec::new().into(),
             ),
             Constant::List(
                 Arc::new(Type::Pair(Arc::new(Type::Unit), Arc::new(Type::Bool))),
-                Vec::new(),
+                Vec::new().into(),
             ),
         );
         assert_ne!(
-            Constant::List(Arc::new(Type::List(Arc::new(Type::Integer))), Vec::new()),
-            Constant::List(Arc::new(Type::List(Arc::new(Type::Bool))), Vec::new()),
+            Constant::List(
+                Arc::new(Type::List(Arc::new(Type::Integer))),
+                Vec::new().into()
+            ),
+            Constant::List(
+                Arc::new(Type::List(Arc::new(Type::Bool))),
+                Vec::new().into()
+            ),
         );
         assert_ne!(
-            Constant::List(Arc::new(Type::Array(Arc::new(Type::Integer))), Vec::new()),
-            Constant::List(Arc::new(Type::Array(Arc::new(Type::Bool))), Vec::new()),
+            Constant::List(
+                Arc::new(Type::Array(Arc::new(Type::Integer))),
+                Vec::new().into()
+            ),
+            Constant::List(
+                Arc::new(Type::Array(Arc::new(Type::Bool))),
+                Vec::new().into()
+            ),
         );
         let shared_inner = Constant::List(
             Arc::new(Type::List(Arc::new(Type::Integer))),
             vec![
-                Constant::List(Arc::new(Type::Integer), Vec::new()),
-                Constant::List(Arc::new(Type::Integer), Vec::new()),
-            ],
+                Constant::List(Arc::new(Type::Integer), Vec::new().into()),
+                Constant::List(Arc::new(Type::Integer), Vec::new().into()),
+            ]
+            .into(),
         );
         let mismatched_second_inner = Constant::List(
             Arc::new(Type::List(Arc::new(Type::Integer))),
             vec![
-                Constant::List(Arc::new(Type::Integer), Vec::new()),
-                Constant::List(Arc::new(Type::Bool), Vec::new()),
-            ],
+                Constant::List(Arc::new(Type::Integer), Vec::new().into()),
+                Constant::List(Arc::new(Type::Bool), Vec::new().into()),
+            ]
+            .into(),
         );
         assert_ne!(shared_inner, mismatched_second_inner);
     }
@@ -1047,7 +1074,8 @@ mod tests {
             vec![
                 Constant::Integer(IBig::from(1)),
                 Constant::Integer(IBig::from(2)),
-            ],
+            ]
+            .into(),
         );
         assert_eq!(
             list_12,
@@ -1056,7 +1084,8 @@ mod tests {
                 vec![
                     Constant::Integer(IBig::from(1)),
                     Constant::Integer(IBig::from(2)),
-                ],
+                ]
+                .into(),
             )
         );
         assert_ne!(
@@ -1066,19 +1095,20 @@ mod tests {
                 vec![
                     Constant::Integer(IBig::from(2)),
                     Constant::Integer(IBig::from(1)),
-                ],
+                ]
+                .into(),
             )
         );
         assert_ne!(
             list_12,
             Constant::List(
                 Arc::new(Type::Integer),
-                vec![Constant::Integer(IBig::from(1))],
+                vec![Constant::Integer(IBig::from(1))].into(),
             )
         );
         assert_ne!(
-            Constant::List(Arc::new(Type::Integer), vec![]),
-            Constant::List(Arc::new(Type::Bool), vec![]),
+            Constant::List(Arc::new(Type::Integer), vec![].into()),
+            Constant::List(Arc::new(Type::Bool), vec![].into()),
         );
 
         // Array: element type, length, and multi-element order.
@@ -1218,16 +1248,18 @@ mod tests {
                 Constant::Integer(IBig::from(1)),
                 Constant::Integer(IBig::from(2)),
                 Constant::Integer(IBig::from(3)),
-            ],
+            ]
+            .into(),
         );
         let cloned_list = list.clone();
         assert_eq!(cloned_list, list);
         match &cloned_list {
             Constant::List(_, items) => {
                 assert_eq!(items.len(), 3);
-                assert_eq!(items[0], Constant::Integer(IBig::from(1)));
-                assert_eq!(items[1], Constant::Integer(IBig::from(2)));
-                assert_eq!(items[2], Constant::Integer(IBig::from(3)));
+                let items: Vec<&Constant> = items.iter().collect();
+                assert_eq!(*items[0], Constant::Integer(IBig::from(1)));
+                assert_eq!(*items[1], Constant::Integer(IBig::from(2)));
+                assert_eq!(*items[2], Constant::Integer(IBig::from(3)));
             }
             other => panic!("expected Constant::List, got {other:?}"),
         }
@@ -1315,7 +1347,8 @@ mod tests {
                     Arc::new(Type::Data),
                     vec![Constant::Data(PlutusData::BigInt(BigInt::Int(Int::from(
                         3,
-                    ))))],
+                    ))))]
+                    .into(),
                 )),
             )),
         );
@@ -1529,9 +1562,9 @@ mod tests {
             let ty1_arc = Arc::new(ty1);
             let ty2_arc = Arc::new(ty2);
             let ty3_arc = Arc::new(ty3);
-            let ty_list1 = Constant::List(Arc::clone(&ty1_arc), Vec::new());
-            let ty_list2 = Constant::List(Arc::clone(&ty2_arc), Vec::new());
-            let ty_list3 = Constant::List(Arc::clone(&ty3_arc), Vec::new());
+            let ty_list1 = Constant::List(Arc::clone(&ty1_arc), Vec::new().into());
+            let ty_list2 = Constant::List(Arc::clone(&ty2_arc), Vec::new().into());
+            let ty_list3 = Constant::List(Arc::clone(&ty3_arc), Vec::new().into());
             assert_eq!(ty_list1, ty_list2);
             assert_ne!(ty_list1, ty_list3);
             let ty_arr1 = Constant::Array(Arc::clone(&ty1_arc), Vec::new());
@@ -1568,9 +1601,9 @@ mod tests {
             let rpair1_arc = Arc::new(rpair1);
             let rpair2_arc = Arc::new(rpair2);
             let rpair3_arc = Arc::new(rpair3);
-            let rpair_list1 = Constant::List(Arc::clone(&rpair1_arc), Vec::new());
-            let rpair_list2 = Constant::List(Arc::clone(&rpair2_arc), Vec::new());
-            let rpair_list3 = Constant::List(Arc::clone(&rpair3_arc), Vec::new());
+            let rpair_list1 = Constant::List(Arc::clone(&rpair1_arc), Vec::new().into());
+            let rpair_list2 = Constant::List(Arc::clone(&rpair2_arc), Vec::new().into());
+            let rpair_list3 = Constant::List(Arc::clone(&rpair3_arc), Vec::new().into());
             assert_eq!(rpair_list1, rpair_list2);
             assert_ne!(rpair_list1, rpair_list3);
             let rpair_arr1 = Constant::Array(Arc::clone(&rpair1_arc), Vec::new());
@@ -1580,7 +1613,7 @@ mod tests {
             assert_ne!(rpair_arr1, rpair_arr3);
             let nested_rpair_list = Constant::List(
                 Arc::new(Type::List(Arc::clone(&rpair1_arc))),
-                vec![Constant::List(Arc::clone(&rpair2_arc), Vec::new())],
+                vec![Constant::List(Arc::clone(&rpair2_arc), Vec::new().into())].into(),
             );
             assert!(format!("{nested_rpair_list:?}").ends_with(", [List([])])"));
             drop(nested_rpair_list);
@@ -1599,7 +1632,7 @@ mod tests {
                 let mut list_ty = Arc::new(leaf_ty);
                 let mut typed_list = leaf;
                 for _ in 0..depth {
-                    typed_list = Constant::List(Arc::clone(&list_ty), vec![typed_list]);
+                    typed_list = Constant::List(Arc::clone(&list_ty), vec![typed_list].into());
                     list_ty = Arc::new(Type::List(list_ty));
                 }
                 (typed_list, list_ty)
@@ -1635,8 +1668,8 @@ mod tests {
             let mut list1 = Constant::Integer(IBig::from(7));
             let mut list2 = Constant::Integer(IBig::from(8));
             for _ in 0..depth {
-                list1 = Constant::List(Arc::clone(&elem_ty), vec![list1]);
-                list2 = Constant::List(Arc::clone(&elem_ty), vec![list2]);
+                list1 = Constant::List(Arc::clone(&elem_ty), vec![list1].into());
+                list2 = Constant::List(Arc::clone(&elem_ty), vec![list2].into());
             }
             assert_eq!(list1, list1.clone());
             assert_ne!(list1, list2);

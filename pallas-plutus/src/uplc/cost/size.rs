@@ -373,12 +373,18 @@ impl<'a> SizeStream<'a> {
     /// final remainder chunk, matching `ExMemoryUsage [a]`.
     #[inline]
     pub fn list<T>(items: &[T]) -> Self {
-        if items.len() < 100 {
-            Self::single(usize_to_sat_i64(items.len()))
+        Self::list_of_len(items.len())
+    }
+
+    /// Creates the stream of [`SizeStream::list`] for a list of `len` elements.
+    #[inline]
+    pub fn list_of_len(len: usize) -> Self {
+        if len < 100 {
+            Self::single(usize_to_sat_i64(len))
         } else {
             Self {
                 inner: SizeStreamInner::List {
-                    remaining: items.len(),
+                    remaining: len,
                     done: false,
                 },
             }
@@ -704,7 +710,7 @@ pub fn constant_size(constant: &Constant) -> i64 {
         Constant::String(s) => string_size(s),
         Constant::Unit => UNIT_SIZE,
         Constant::Bool(_) => BOOL_SIZE,
-        Constant::List(_, items) => list_size(items),
+        Constant::List(_, items) => usize_to_sat_i64(items.len()),
         Constant::Pair(_, _) => PAIR_SIZE,
         Constant::Array(_, items) => array_size(items),
         Constant::Data(d) => data_size(d),
@@ -844,7 +850,7 @@ impl ExMemoryUsage for Constant {
         match self {
             Constant::Data(d) => SizeStream::data(d),
             Constant::String(s) => SizeStream::str(s),
-            Constant::List(_, items) => SizeStream::list(items),
+            Constant::List(_, items) => SizeStream::list_of_len(items.len()),
             Constant::Value(v) => SizeStream::value_total(v),
             other => SizeStream::single(constant_size(other)),
         }
@@ -1210,13 +1216,13 @@ mod tests {
         assert_eq!(Constant::Unit.memory_usage(), 1);
         assert_eq!(Constant::Bool(true).memory_usage(), 1);
         assert_eq!(
-            Constant::List(Arc::new(Type::Integer), vec![]).memory_usage(),
+            Constant::List(Arc::new(Type::Integer), vec![].into()).memory_usage(),
             0
         );
         assert_eq!(
             Constant::List(
                 Arc::new(Type::Integer),
-                vec![Constant::Integer(IBig::from(1)); 3]
+                vec![Constant::Integer(IBig::from(1)); 3].into()
             )
             .memory_usage(),
             3
@@ -1640,7 +1646,8 @@ mod tests {
         );
 
         // ExMemoryUsage [a]: dropN @100 yields [len] for <100, [100, ..., rem] (trailing 0 on multiples of 100).
-        let mk_list = |n: usize| Constant::List(Arc::new(Type::Unit), vec![Constant::Unit; n]);
+        let mk_list =
+            |n: usize| Constant::List(Arc::new(Type::Unit), vec![Constant::Unit; n].into());
         assert_eq!(
             mk_list(0).memory_usage_stream().collect::<Vec<_>>(),
             vec![0]

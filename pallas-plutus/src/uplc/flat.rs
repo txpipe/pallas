@@ -15,7 +15,9 @@ use pallas_codec::flat::de::{Decoder, Error as FlatError};
 use pallas_codec::minicbor::{self, data::Type as CborType};
 use pallas_primitives::PlutusData;
 
-use super::{Constant, DefaultFunction, Language, Program, ProtocolVersion, Term, Type, Value};
+use super::{
+    Constant, ConstantList, DefaultFunction, Language, Program, ProtocolVersion, Term, Type, Value,
+};
 
 /// Maximum number of 4-bit tags in a constant's type header accepted by ledger
 /// script decoding (`PlutusLedgerApi.Common.Versions.maxHeaderSize`).
@@ -770,8 +772,11 @@ impl DecodedConst {
 }
 
 enum ConstFrame<'a> {
-    Seq {
-        is_array: bool,
+    List {
+        elem_ty: &'a Arc<Type>,
+        items: Vec<Arc<Constant>>,
+    },
+    Array {
         elem_ty: &'a Arc<Type>,
         items: Vec<Constant>,
     },
@@ -812,10 +817,16 @@ fn decode_constant(d: &mut Decoder<'_>, root_ty: &Arc<Type>) -> Result<Constant,
                     if unit_cache.is_none() {
                         unit_cache = Some(collect_all_unit_subtrees(root_ty));
                     }
-                    frames.push(ConstFrame::Seq {
-                        is_array,
-                        elem_ty,
-                        items: Vec::new(),
+                    frames.push(if is_array {
+                        ConstFrame::Array {
+                            elem_ty,
+                            items: Vec::new(),
+                        }
+                    } else {
+                        ConstFrame::List {
+                            elem_ty,
+                            items: Vec::new(),
+                        }
                     });
                     cur_ty = elem_ty;
                     continue;
@@ -823,7 +834,7 @@ fn decode_constant(d: &mut Decoder<'_>, root_ty: &Arc<Type>) -> Result<Constant,
                 DecodedConst::Owned(if is_array {
                     Constant::Array(Arc::clone(elem_ty), Vec::new())
                 } else {
-                    Constant::List(Arc::clone(elem_ty), Vec::new())
+                    Constant::List(Arc::clone(elem_ty), ConstantList::new())
                 })
             }
             Type::Pair(fst_ty, snd_ty) => {
@@ -843,26 +854,24 @@ fn decode_constant(d: &mut Decoder<'_>, root_ty: &Arc<Type>) -> Result<Constant,
         loop {
             match frames.pop() {
                 None => return Ok(value.into_constant()),
-                Some(ConstFrame::Seq {
-                    is_array,
-                    elem_ty,
-                    mut items,
-                }) => {
-                    items.push(value.into_constant());
+                Some(ConstFrame::List { elem_ty, mut items }) => {
+                    items.push(value.into_arc());
                     if d.bit()? {
-                        frames.push(ConstFrame::Seq {
-                            is_array,
-                            elem_ty,
-                            items,
-                        });
+                        frames.push(ConstFrame::List { elem_ty, items });
                         cur_ty = elem_ty;
                         break;
                     }
-                    value = DecodedConst::Owned(if is_array {
-                        Constant::Array(Arc::clone(elem_ty), items)
-                    } else {
-                        Constant::List(Arc::clone(elem_ty), items)
-                    });
+                    let items = items.into_iter().collect();
+                    value = DecodedConst::Owned(Constant::List(Arc::clone(elem_ty), items));
+                }
+                Some(ConstFrame::Array { elem_ty, mut items }) => {
+                    items.push(value.into_constant());
+                    if d.bit()? {
+                        frames.push(ConstFrame::Array { elem_ty, items });
+                        cur_ty = elem_ty;
+                        break;
+                    }
+                    value = DecodedConst::Owned(Constant::Array(Arc::clone(elem_ty), items));
                 }
                 Some(ConstFrame::PairFst { snd_ty }) => {
                     frames.push(ConstFrame::PairSnd {

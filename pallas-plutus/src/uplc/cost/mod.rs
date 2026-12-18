@@ -1,7 +1,9 @@
-//! Execution budgeting, costing functions, value size measures, and cost models.
+//! Execution budgeting, costing functions, value size measures, semantics variants, and
+//! cost models.
 //!
 //! Models `ExBudget`, `CekMachineCosts`, `BuiltinCostModel`, `CostingFun.Core`,
-//! `ExMemoryUsage`, and `CostModel` from `IntersectMBO/plutus` at tag `1.73.0.0`.
+//! `ExMemoryUsage`, `BuiltinSemanticsVariant`, and `CostModel` from `IntersectMBO/plutus` at
+//! tag `1.73.0.0`.
 
 mod builtins;
 pub mod function;
@@ -9,7 +11,7 @@ pub mod size;
 
 pub use builtins::{BuiltinCostingFun, BuiltinCosts, CostModelVariant};
 
-use crate::uplc::DefaultFunction;
+use crate::uplc::{DefaultFunction, Language, ProtocolVersion};
 
 /// Prefix identifying CEK machine step cost parameters (`cekMachineCostsPrefix`).
 const MACHINE_COST_PREFIX: &str = "cek";
@@ -191,32 +193,112 @@ impl MachineCosts {
     }
 }
 
-/// Complete CEK machine and built-in function cost model (`CostModel`).
+/// Built-in function semantics variant (`BuiltinSemanticsVariant DefaultFun`).
+///
+/// Selects protocol-dependent builtin behaviour and whether `case` may scrutinise built-in
+/// constants, following `PlutusLedgerApi.MachineParameters`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum SemanticsVariant {
+    /// Plutus V1/V2 before protocol version 9 (`DefaultFunSemanticsVariantA`).
+    A,
+    /// Plutus V1/V2 at protocol versions 9 and 10 (`DefaultFunSemanticsVariantB`).
+    B,
+    /// Plutus V3 at protocol versions 9 and 10 (`DefaultFunSemanticsVariantC`).
+    C,
+    /// Plutus V1/V2 at protocol version 11 (`DefaultFunSemanticsVariantD`).
+    D,
+    /// Plutus V3 at protocol version 11 (`DefaultFunSemanticsVariantE`).
+    E,
+    /// Plutus V1/V2 at protocol version 12 and later (`DefaultFunSemanticsVariantF`).
+    F,
+    /// Plutus V3 at protocol version 12 and later (`DefaultFunSemanticsVariantG`); the
+    /// reference's default, which the conformance suite runs under.
+    #[default]
+    G,
+}
+
+impl SemanticsVariant {
+    /// Selects the semantics variant for a ledger language and protocol version
+    /// (`machineParametersFor` in `PlutusLedgerApi.MachineParameters`).
+    pub const fn for_language_and_protocol(language: Language, protocol: ProtocolVersion) -> Self {
+        match language {
+            Language::V1 | Language::V2 => {
+                if protocol.major < 9 {
+                    Self::A
+                } else if protocol.major < 11 {
+                    Self::B
+                } else if protocol.major < 12 {
+                    Self::D
+                } else {
+                    Self::F
+                }
+            }
+            Language::V3 => {
+                if protocol.major < 11 {
+                    Self::C
+                } else if protocol.major < 12 {
+                    Self::E
+                } else {
+                    Self::G
+                }
+            }
+        }
+    }
+
+    /// Returns the builtin costing shapes this variant is costed with
+    /// (`cekCostModelForVariant`): `F` reuses the shapes of `D`, and `G` those of `E`.
+    pub const fn cost_model_variant(self) -> CostModelVariant {
+        match self {
+            Self::A => CostModelVariant::A,
+            Self::B => CostModelVariant::B,
+            Self::C => CostModelVariant::C,
+            Self::D | Self::F => CostModelVariant::D,
+            Self::E | Self::G => CostModelVariant::E,
+        }
+    }
+}
+
+/// Complete CEK machine and built-in function cost model (`CostModel`), with the
+/// built-in semantics variant evaluation runs under.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CostModel {
     /// Per-step CEK machine costs.
     pub machine: MachineCosts,
     /// Built-in function costing table.
     pub builtins: BuiltinCosts,
+    /// Active built-in semantics variant.
+    pub semantics: SemanticsVariant,
 }
 
 impl CostModel {
-    /// Combines machine step costs and a builtin costing table into a [`CostModel`].
+    /// Combines machine step costs and a builtin costing table into a [`CostModel`] under
+    /// the default (latest) [`SemanticsVariant`].
     pub const fn new(machine: MachineCosts, builtins: BuiltinCosts) -> Self {
-        Self { machine, builtins }
+        Self {
+            machine,
+            builtins,
+            semantics: SemanticsVariant::G,
+        }
     }
 
-    /// Creates a unit cost model (`1` CPU and `0` memory per step and per builtin call).
+    /// Sets the active [`SemanticsVariant`] on this cost model.
+    pub const fn with_semantics(mut self, semantics: SemanticsVariant) -> Self {
+        self.semantics = semantics;
+        self
+    }
+
+    /// Creates a unit cost model (`1` CPU and `0` memory per step and per builtin call) under
+    /// the default (latest) [`SemanticsVariant`].
     pub fn unit() -> Self {
-        Self {
-            machine: MachineCosts::unit(),
-            builtins: BuiltinCosts::unit(),
-        }
+        Self::new(MachineCosts::unit(), BuiltinCosts::unit())
     }
 
     /// Builds a [`CostModel`] from combined named machine (`cek*`) and builtin parameters.
     ///
     /// Splits parameters on the `"cek"` prefix as `CostModelInterface.applyCostModelParams` does.
+    /// The model starts under the semantics variant of the same letter as `variant`, the
+    /// earliest one costed with those shapes; variants `F` and `G` share the shapes of `D`
+    /// and `E` and are selected with [`CostModel::with_semantics`].
     pub fn from_named_params<'a>(
         variant: CostModelVariant,
         params: impl IntoIterator<Item = (&'a str, i64)>,
@@ -232,7 +314,18 @@ impl CostModel {
         }
         let machine = MachineCosts::from_named_params(machine_params)?;
         let builtins = BuiltinCosts::from_named_params(variant, builtin_params)?;
-        Ok(Self { machine, builtins })
+        let semantics = match variant {
+            CostModelVariant::A => SemanticsVariant::A,
+            CostModelVariant::B => SemanticsVariant::B,
+            CostModelVariant::C => SemanticsVariant::C,
+            CostModelVariant::D => SemanticsVariant::D,
+            CostModelVariant::E => SemanticsVariant::E,
+        };
+        Ok(Self {
+            machine,
+            builtins,
+            semantics,
+        })
     }
 }
 
@@ -271,7 +364,50 @@ mod tests {
         assert_send_sync::<BuiltinCostingFun>();
         assert_send_sync::<CostModel>();
         assert_send_sync::<CostModelVariant>();
+        assert_send_sync::<SemanticsVariant>();
         assert_send_sync::<CostModelError>();
+    }
+
+    #[test]
+    fn semantics_variant_follows_language_and_protocol_major() {
+        use crate::uplc::{Language, ProtocolVersion};
+        use SemanticsVariant::{A, B, C, D, E, F, G};
+
+        let table = [
+            (8, A, A, C),
+            (9, B, B, C),
+            (10, B, B, C),
+            (11, D, D, E),
+            (12, F, F, G),
+            (13, F, F, G),
+        ];
+        for (major, v1, v2, v3) in table {
+            for minor in [0, 1] {
+                let protocol = ProtocolVersion::new(major, minor);
+                let select =
+                    |language| SemanticsVariant::for_language_and_protocol(language, protocol);
+                assert_eq!(select(Language::V1), v1, "V1 at {protocol}");
+                assert_eq!(select(Language::V2), v2, "V2 at {protocol}");
+                assert_eq!(select(Language::V3), v3, "V3 at {protocol}");
+            }
+        }
+        assert_eq!(
+            SemanticsVariant::for_language_and_protocol(Language::V2, ProtocolVersion::new(2, 0)),
+            A
+        );
+        assert_eq!(SemanticsVariant::default(), G);
+
+        for (semantics, costing) in [
+            (A, CostModelVariant::A),
+            (B, CostModelVariant::B),
+            (C, CostModelVariant::C),
+            (D, CostModelVariant::D),
+            (E, CostModelVariant::E),
+            (F, CostModelVariant::D),
+            (G, CostModelVariant::E),
+        ] {
+            assert_eq!(semantics.cost_model_variant(), costing);
+        }
     }
 
     #[test]

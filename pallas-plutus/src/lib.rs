@@ -11,8 +11,8 @@
 //!
 //! - [`uplc`] — Untyped Plutus Core syntax (`Program`, `Term`, `Constant`, `Type`,
 //!   `DefaultFunction`), ledger [`uplc::Language`], [`uplc::ProtocolVersion`], flat/script
-//!   deserialisation in [`uplc::flat`], and [`uplc::cost`] (costing functions, value size
-//!   measures, `BuiltinCosts`, and `CostModel`).
+//!   deserialisation in [`uplc::flat`], [`uplc::cost`] (costing functions, value size
+//!   measures, `BuiltinCosts`, and `CostModel`), and the CEK evaluator in [`uplc::machine`].
 
 /// Untyped Plutus Core syntax, constant universe, and built-in functions.
 pub mod uplc;
