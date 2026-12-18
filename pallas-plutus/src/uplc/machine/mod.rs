@@ -32,7 +32,10 @@ pub struct EvalOutcome {
     ///
     /// Evaluation builds no result term: [`CekValue::discharge`] does, when one is needed.
     pub result: Result<CekValue, MachineError>,
-    /// Total execution budget consumed during evaluation.
+    /// Execution budget charged during evaluation.
+    ///
+    /// Steps are charged in batches of [`DEFAULT_SLIPPAGE`]. A run that fails stops without
+    /// charging the batch it is in, so this leaves those steps out.
     pub spent: ExBudget,
     /// Messages emitted by `trace` during evaluation.
     pub logs: Vec<String>,
@@ -660,17 +663,11 @@ fn eval_with_config(
     let case_mode = case_constant_mode(costs.semantics, program.version);
     let root = Arc::new(program.term.clone());
 
-    let result = match tracker
+    // Only a run that returns a value is charged for the steps of its last, partial batch.
+    let result = tracker
         .spend(costs.machine.startup)
         .and_then(|()| run_cek(root, case_mode, costs, &mut tracker, &mut logs, table))
-    {
-        Ok(value) => tracker.flush().map(|()| value),
-        Err(MachineError::OutOfBudget) => Err(MachineError::OutOfBudget),
-        Err(err) => match tracker.flush() {
-            Ok(()) => Err(err),
-            Err(budget_err) => Err(budget_err),
-        },
-    };
+        .and_then(|value| tracker.flush().map(|()| value));
 
     EvalOutcome {
         result,

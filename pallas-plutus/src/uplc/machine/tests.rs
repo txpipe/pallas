@@ -721,21 +721,6 @@ fn slippage_batches_match_per_step_totals_and_out_of_budget_verdict() {
         );
     }
 
-    // Even when a short script hits `Term::Error`, tight budget yields OutOfBudget in both modes.
-    let short_err = prog(
-        (1, 0, 0),
-        Arc::try_unwrap(app(lam(Arc::new(Term::Error)), int_term(1))).unwrap(),
-    );
-    let tight = ExBudget::new(16_100, 10_000); // startup + 1 step, not enough for 3 steps
-    assert_eq!(
-        eval_with_config(&short_err, &costs, tight, 1, &BUILTIN_TABLE).term(),
-        Err(MachineError::OutOfBudget)
-    );
-    assert_eq!(
-        eval_with_config(&short_err, &costs, tight, DEFAULT_SLIPPAGE, &BUILTIN_TABLE).term(),
-        Err(MachineError::OutOfBudget)
-    );
-
     // Saturation check: two steps costing i64::MAX must exhaust ExBudget::MAX in both modes.
     let max_costs = CostModel::new(
         MachineCosts {
@@ -768,6 +753,56 @@ fn slippage_batches_match_per_step_totals_and_out_of_budget_verdict() {
     let outcome = prog((1, 0, 0), Term::Error).eval(&CostModel::unit(), ExBudget::new(-1, 0));
     assert_eq!(outcome.term(), Err(MachineError::OutOfBudget));
     assert_eq!(outcome.spent, ExBudget::ZERO);
+}
+
+#[test]
+fn a_failing_script_reports_its_own_error_and_is_not_charged_for_its_last_batch() {
+    let (costs, _) = ledger_sized_costs();
+    let startup = costs.machine.startup;
+    let step = costs.machine.apply;
+    let eval = |program: &Program, budget: ExBudget, slippage: u8| {
+        eval_with_config(program, &costs, budget, slippage, &BUILTIN_TABLE)
+    };
+
+    // Each takes three steps and then fails. The tight budget covers the first of them.
+    let tight = startup.saturating_add(step);
+    for (term, error) in [
+        (
+            app(lam(Arc::new(Term::Error)), int_term(1)),
+            MachineError::EvaluationFailure,
+        ),
+        (
+            app(int_term(1), int_term(2)),
+            MachineError::NonFunctionalApplication,
+        ),
+    ] {
+        let program = program_of((1, 0, 0), term);
+        for budget in [ExBudget::MAX, tight] {
+            let batched = eval(&program, budget, DEFAULT_SLIPPAGE);
+            assert_eq!(batched.term(), Err(error.clone()), "{budget:?}");
+            assert_eq!(batched.spent, startup, "{budget:?}");
+        }
+
+        // Charged a step at a time, the tight budget runs out before the failure.
+        let per_step = eval(&program, tight, 1);
+        assert_eq!(per_step.term(), Err(MachineError::OutOfBudget));
+        assert_eq!(
+            per_step.spent,
+            startup.saturating_add(step.saturating_mul(2))
+        );
+    }
+
+    // [(lam x x) [(lam x x) .. error]] fails 250 steps in: one whole batch is charged.
+    let mut term = Arc::new(Term::Error);
+    for _ in 0..125 {
+        term = app(lam(var(1)), term);
+    }
+    let late = eval(&program_of((1, 0, 0), term), ExBudget::MAX, DEFAULT_SLIPPAGE);
+    assert_eq!(late.term(), Err(MachineError::EvaluationFailure));
+    assert_eq!(
+        late.spent,
+        startup.saturating_add(step.saturating_mul(i64::from(DEFAULT_SLIPPAGE)))
+    );
 }
 
 #[test]
