@@ -40,7 +40,7 @@ impl BlockFetchBehavior {
     /// Adds a block range request to the pending queue.
     pub fn enqueue(&mut self, request: Request) {
         self.requests.push_back(request);
-        tracing::info!(total = self.requests.len(), "new request");
+        tracing::debug!(total = self.requests.len(), "new request");
     }
 
     /// Returns true if a block range request is queued.
