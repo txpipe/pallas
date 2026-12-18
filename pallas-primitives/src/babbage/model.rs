@@ -530,4 +530,27 @@ mod tests {
 
         // add any loose fragment tests here
     }
+
+    #[test]
+    fn reference_scripts_read_either_length_form() {
+        crate::flat_enum::assert_reads_either_length_form::<super::ScriptRef>(&[
+            "8200820500".to_string(),
+            "8201434e4d01".to_string(),
+            "8202434e4d01".to_string(),
+        ]);
+        let script: super::ScriptRef =
+            crate::flat_enum::decode_all(&[0x9f, 0x00, 0x9f, 0x05, 0x00, 0xff, 0xff]);
+        match script {
+            super::ScriptRef::NativeScript(script) => {
+                assert_eq!(script.raw_cbor(), [0x9f, 0x05, 0x00, 0xff])
+            }
+            other => panic!("expected a native script, got {other:?}"),
+        }
+        for refused in ["8203434e4d01", "9f03434e4d01ff", "9f00ff"] {
+            assert!(
+                minicbor::decode::<super::ScriptRef>(&hex::decode(refused).unwrap()).is_err(),
+                "{refused} must be refused"
+            );
+        }
+    }
 }

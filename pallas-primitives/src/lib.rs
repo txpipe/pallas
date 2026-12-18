@@ -588,7 +588,7 @@ pub type VrfKeyhash = Hash<32>;
 
 #[cfg(test)]
 mod tests {
-    use super::{PoolMetadata, RationalNumber, Relay};
+    use super::{PoolMetadata, RationalNumber, Relay, reduce};
     use pallas_codec::minicbor;
 
     const ABC: [&str; 2] = ["63616263", "7f6161626263ff"];
@@ -732,6 +732,66 @@ mod tests {
             assert!(minicbor::decode::<RationalNumber>(&cbor).is_err());
             assert!(started.elapsed() < std::time::Duration::from_secs(5));
         }
+    }
+
+    #[test]
+    fn rational_bignums_and_negative_integers_decode_and_reduce() {
+        let neg_two_70_over_71 = format!("82c3493f{}c3497f{}", "ff".repeat(8), "ff".repeat(8));
+        let cases = [
+            ("82c34102c34105", (1, 2)),
+            (&neg_two_70_over_71, (1, 2)),
+            ("82c25f41014100ff02", (256, 2)),
+            ("82c35f41014101ff21", (129, 1)),
+            ("82c24001", (0, 1)),
+            ("82c34021", (1, 2)),
+            ("823bffffffffffffffff21", (9_223_372_036_854_775_808, 1)),
+            ("820021", (0, 1)),
+        ];
+        for (pair, (numerator, denominator)) in cases {
+            let cbor = hex::decode(format!("d81e{pair}")).unwrap();
+            let rational: RationalNumber = minicbor::decode(&cbor).expect(pair);
+            assert_eq!(
+                rational,
+                RationalNumber {
+                    numerator,
+                    denominator
+                },
+                "{pair}"
+            );
+        }
+
+        for pair in ["820121", "80", "9fff"] {
+            let cbor = hex::decode(format!("d81e{pair}")).unwrap();
+            assert!(minicbor::decode::<RationalNumber>(&cbor).is_err(), "{pair}");
+        }
+    }
+
+    #[test]
+    fn reduce_stops_at_its_step_and_bit_difference_bounds() {
+        use num_bigint::BigInt;
+
+        let mut fibs = vec![BigInt::from(0u8), BigInt::from(1u8)];
+        while fibs.len() <= 131 {
+            let next = &fibs[fibs.len() - 1] + &fibs[fibs.len() - 2];
+            fibs.push(next);
+        }
+
+        assert_eq!(
+            reduce(fibs[130].clone(), fibs[129].clone()),
+            Some((fibs[130].clone(), fibs[129].clone()))
+        );
+        assert_eq!(reduce(fibs[131].clone(), fibs[130].clone()), None);
+        assert_eq!(reduce(BigInt::from(1u8) << 66, BigInt::from(1u8)), None);
+    }
+
+    #[test]
+    fn rational_with_maximum_valid_bit_difference_reduces() {
+        use num_bigint::BigUint;
+
+        let factor = (BigUint::from(1u8) << 65) - 1u8;
+        let cbor = big_rational(&(&factor * u64::MAX), &factor);
+        let rational: RationalNumber = minicbor::decode(&cbor).unwrap();
+        assert_eq!((rational.numerator, rational.denominator), (u64::MAX, 1));
     }
 
     #[test]

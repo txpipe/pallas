@@ -877,6 +877,7 @@ mod tests {
             use super::super::GovAction;
 
             let id = format!("825820{}00", "66".repeat(32));
+            let credential = format!("8200{HASH}");
             let account = format!("581de0{}", "77".repeat(28));
             let anchor = format!("826161 5820{}", "55".repeat(32)).replace(' ', "");
             assert_reads_either_length_form::<GovAction>(&[
@@ -884,9 +885,16 @@ mod tests {
                 format!("8301{id}820a00"),
                 format!("8302a1{account}01{HASH}"),
                 format!("8203{id}"),
+                format!("8504{id}d9010281{credential}a1{credential}01d81e820102"),
                 format!("8305{id}82{anchor}{HASH}"),
                 "8106".to_string(),
             ]);
+            for refused in ["8107", "9f07ff"] {
+                assert!(
+                    minicbor::decode::<GovAction>(&hex::decode(refused).unwrap()).is_err(),
+                    "{refused} must be refused"
+                );
+            }
             // The version of a hard fork is itself read in either length form.
             let definite: GovAction = decode_all(&hex::decode("8301f6820b01").unwrap());
             let indefinite: GovAction = decode_all(&hex::decode("9f01f69f0b01ffff").unwrap());

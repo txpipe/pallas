@@ -721,4 +721,29 @@ mod tests {
             assert_eq!(data.encode_fragment().unwrap(), data_bytes);
         }
     }
+
+    #[test]
+    fn certificates_read_either_length_form() {
+        let hash = format!("581c{}", "11".repeat(28));
+        let credential = format!("8200{hash}");
+        let vrf = "99".repeat(32);
+        let account = "77".repeat(28);
+        let delegate = "22".repeat(28);
+        let metadata = format!("8261615820{}", "55".repeat(32));
+        crate::flat_enum::assert_reads_either_length_form::<super::Certificate>(&[
+            format!("8200{credential}"),
+            format!("8201{credential}"),
+            format!("8302{credential}{hash}"),
+            format!("8a03{hash}5820{vrf}0001d81e820102581de0{account}81{hash}80{metadata}"),
+            format!("8304{hash}1903e8"),
+            format!("8405{hash}581c{delegate}5820{vrf}"),
+            "8206820007".to_string(),
+        ]);
+        for refused in ["8107", "9f07ff", "9f00ff"] {
+            assert!(
+                minicbor::decode::<super::Certificate>(&hex::decode(refused).unwrap()).is_err(),
+                "{refused} must be refused"
+            );
+        }
+    }
 }
