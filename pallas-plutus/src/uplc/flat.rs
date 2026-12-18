@@ -150,19 +150,6 @@ pub enum DecodeError {
         max: usize,
     },
 
-    /// A constant's type is not available for `(language, protocol)`.
-    #[error(
-        "constant type `{ty:?}` is not available in {language:?} at protocol version {protocol}"
-    )]
-    UnavailableConstantType {
-        /// The unavailable constant type.
-        ty: Type,
-        /// Target Plutus ledger language.
-        language: Language,
-        /// Target Cardano protocol version.
-        protocol: ProtocolVersion,
-    },
-
     /// A constant value of a BLS12-381 type has no flat serialisation format.
     #[error("constant of type `{0:?}` cannot be deserialised from flat")]
     UnserialisableConstantType(Type),
@@ -351,44 +338,6 @@ fn is_builtin_available(
     }
 }
 
-fn check_type_available(ty: &Type, policy: LedgerPolicy) -> Result<(), DecodeError> {
-    let unavailable = |node: &Type| DecodeError::UnavailableConstantType {
-        ty: node.clone(),
-        language: policy.language,
-        protocol: policy.protocol,
-    };
-    let mut pending = vec![ty];
-    while let Some(node) = pending.pop() {
-        match node {
-            Type::Integer
-            | Type::ByteString
-            | Type::String
-            | Type::Unit
-            | Type::Bool
-            | Type::Data => {}
-            Type::List(elem) => pending.push(elem),
-            Type::Pair(fst, snd) => {
-                pending.push(snd);
-                pending.push(fst);
-            }
-            Type::Bls12_381G1Element | Type::Bls12_381G2Element | Type::Bls12_381MlResult => {
-                if !matches!(policy.language, Language::V3) && policy.protocol.major < 11 {
-                    return Err(unavailable(node));
-                }
-            }
-            Type::Array(elem) => {
-                if policy.protocol.major < 11 {
-                    return Err(unavailable(node));
-                }
-                pending.push(elem);
-            }
-            Type::Value if policy.protocol.major < 11 => return Err(unavailable(node)),
-            Type::Value => {}
-        }
-    }
-    Ok(())
-}
-
 fn decode_program_inner(flat: &[u8], policy: Option<LedgerPolicy>) -> Result<Program, DecodeError> {
     let mut d = Decoder::new(flat);
     let version = (
@@ -490,7 +439,7 @@ fn decode_term(
                 continue;
             }
             4 => {
-                let ty = decode_type(d, policy)?;
+                let ty = decode_type(d, policy.is_some())?;
                 let constant = decode_constant(d, &ty)?;
                 Term::Constant(Arc::new(constant))
             }
@@ -653,10 +602,7 @@ fn apply_kinded(fun: KindedType, arg: KindedType) -> Option<KindedType> {
     }
 }
 
-fn decode_type(
-    d: &mut Decoder<'_>,
-    policy: Option<LedgerPolicy>,
-) -> Result<Arc<Type>, DecodeError> {
+fn decode_type(d: &mut Decoder<'_>, enforce_limits: bool) -> Result<Arc<Type>, DecodeError> {
     let mut tags = Vec::new();
     while d.bit()? {
         tags.push(d.bits8(4)?);
@@ -664,14 +610,11 @@ fn decode_type(
 
     let ty = parse_type_tags(&tags)?;
 
-    if let Some(policy) = policy {
-        if tags.len() > MAX_TYPE_HEADER_SIZE {
-            return Err(DecodeError::TypeHeaderTooLarge {
-                size: tags.len(),
-                max: MAX_TYPE_HEADER_SIZE,
-            });
-        }
-        check_type_available(&ty, policy)?;
+    if enforce_limits && tags.len() > MAX_TYPE_HEADER_SIZE {
+        return Err(DecodeError::TypeHeaderTooLarge {
+            size: tags.len(),
+            max: MAX_TYPE_HEADER_SIZE,
+        });
     }
 
     Ok(ty)
