@@ -34,8 +34,9 @@ pub struct EvalOutcome {
     pub result: Result<CekValue, MachineError>,
     /// Execution budget charged during evaluation.
     ///
-    /// Steps are charged in batches of [`DEFAULT_SLIPPAGE`]. A run that fails stops without
-    /// charging the batch it is in, so this leaves those steps out.
+    /// Steps are charged in batches of [`DEFAULT_SLIPPAGE`]. A run that stops on an error
+    /// other than [`MachineError::OutOfBudget`] is not charged for the batch it is in, so this
+    /// leaves those steps out.
     pub spent: ExBudget,
     /// Messages emitted by `trace` during evaluation.
     pub logs: Vec<String>,
