@@ -1886,7 +1886,7 @@ fn case_shares_the_fields_it_is_still_to_pass_with_the_constructor_value() {
         };
         let references = fields.0.as_ref().map_or(0, Arc::strong_count);
         ctx.log(references.to_string());
-        // (lam a (lam b ())), for the two fields.
+        // (lam a (lam b ())), for the fields still to pass.
         Ok(CekValue::Lambda {
             body: lam(unit_term()),
             env: Env::empty(),
@@ -1896,9 +1896,9 @@ fn case_shares_the_fields_it_is_still_to_pass_with_the_constructor_value() {
     let mut table = BUILTIN_TABLE;
     table[DefaultFunction::Sha2_256.tag() as usize] = count_field_references;
 
-    // [(lam x <body>) (constr 0 () ())], returning what the builtin logged.
-    let references = |body: Arc<Term>| {
-        let term = app(lam(body), constr(0, vec![unit_term(), unit_term()]));
+    // [(lam x <body>) (constr 0 () .. ())], returning what the builtin logged.
+    let references = |fields: usize, body: Arc<Term>| {
+        let term = app(lam(body), constr(0, vec![unit_term(); fields]));
         let outcome = eval_with_config(
             &program_of((1, 1, 0), term),
             &CostModel::unit(),
@@ -1912,10 +1912,25 @@ fn case_shares_the_fields_it_is_still_to_pass_with_the_constructor_value() {
     let probe = || app(builtin(DefaultFunction::Sha2_256), var(1));
 
     // [(builtin sha2_256) x]: the binding of `x` is gone, and the argument is the only one.
-    assert_eq!(references(probe()), ["1"]);
+    assert_eq!(references(2, probe()), ["1"]);
     // (case x [[(builtin sha2_256) x]]): the branch is computed while the fields of `x` wait
     // to be passed to it, and they wait in the storage the value has.
-    assert_eq!(references(case(var(1), vec![probe()])), ["2"]);
+    assert_eq!(references(2, case(var(1), vec![probe()])), ["2"]);
+
+    // (case x [(lam a .. [(builtin sha2_256) x])]): the builtin is called once the branch has
+    // been passed that many of the three fields of `x`.
+    let probe_after = |passed: usize| {
+        let mut branch = app(builtin(DefaultFunction::Sha2_256), var(passed + 1));
+        for _ in 0..passed {
+            branch = lam(branch);
+        }
+        case(var(1), vec![branch])
+    };
+    // The fields still to pass wait in the storage the value has.
+    assert_eq!(references(3, probe_after(1)), ["2"]);
+    assert_eq!(references(3, probe_after(2)), ["2"]);
+    // After the last one nothing waits.
+    assert_eq!(references(3, probe_after(3)), ["1"]);
 }
 
 #[test]
