@@ -15,7 +15,7 @@ pub use builtin::{DefaultFunction, UnknownBuiltinName, UnknownBuiltinTag};
 pub use cost::{BuiltinCosts, CostModel, ExBudget, MachineCosts, SemanticsVariant};
 pub use flat::{DecodeError, decode_program, decode_script};
 pub use list::{ConstantList, ConstantListIter};
-pub use machine::{EvalOutcome, MachineError};
+pub use machine::{CekValue, EvalOutcome, MachineError};
 
 use std::collections::BTreeMap;
 use std::fmt;

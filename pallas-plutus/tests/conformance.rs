@@ -187,9 +187,9 @@ fn evaluate_case(input_flat: &[u8]) -> ActualOutcome {
 
     let outcome = program.eval(&CostModel::unit(), ExBudget::MAX);
     match outcome.result {
-        Ok(term) => ActualOutcome::Program(Program {
+        Ok(value) => ActualOutcome::Program(Program {
             version: program.version,
-            term,
+            term: value.discharge(),
         }),
         Err(MachineError::BuiltinNotImplemented(fun)) => ActualOutcome::BuiltinNotImplemented(fun),
         Err(_) => ActualOutcome::EvaluationFailure,

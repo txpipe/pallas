@@ -22,16 +22,16 @@ use pallas_primitives::PlutusData;
 use crate::uplc::cost::{CostModel, ExBudget, MachineCosts, SemanticsVariant};
 use crate::uplc::{Constant, ConstantList, DefaultFunction, Program, Term, Type};
 
-use discharge::discharge;
-
 /// Default step slippage batch size (`defaultSlippage` in `Cek.Internal`).
 pub const DEFAULT_SLIPPAGE: u8 = 200;
 
 /// Result of evaluating a UPLC [`Program`] on the CEK machine.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct EvalOutcome {
-    /// Discharged result term on success, or the machine error on failure.
-    pub result: Result<Term, MachineError>,
+    /// Final machine value on success, or the machine error on failure.
+    ///
+    /// Evaluation builds no result term: [`CekValue::discharge`] does, when one is needed.
+    pub result: Result<CekValue, MachineError>,
     /// Total execution budget consumed during evaluation.
     pub spent: ExBudget,
     /// Messages emitted by `trace` during evaluation.
@@ -431,6 +431,10 @@ enum CaseArgs {
     Two(CekValue, CekValue),
 }
 
+/// Selects the branch and its arguments for `case` on a built-in constant.
+///
+/// A list's tail and a pair's parts are shared with the constant, but the fields of a
+/// `Data` constructor are copied, so that step takes time proportional to their size.
 fn case_constant(
     mode: CaseConstantMode,
     constant: &Constant,
@@ -580,10 +584,7 @@ fn eval_with_config(
         .spend(costs.machine.startup)
         .and_then(|()| run_cek(root, case_mode, costs, &mut tracker, &mut logs, table))
     {
-        Ok(value) => match tracker.flush() {
-            Ok(()) => Ok(discharge(&value)),
-            Err(err) => Err(err),
-        },
+        Ok(value) => tracker.flush().map(|()| value),
         Err(MachineError::OutOfBudget) => Err(MachineError::OutOfBudget),
         Err(err) => match tracker.flush() {
             Ok(()) => Err(err),
@@ -852,6 +853,8 @@ fn apply_value(
 
 impl Program {
     /// Evaluates this program on the CEK machine under `costs` and a restricting `budget`.
+    ///
+    /// A successful outcome holds the final machine value, not a term.
     pub fn eval(&self, costs: &CostModel, budget: ExBudget) -> EvalOutcome {
         eval_with_config(self, costs, budget, DEFAULT_SLIPPAGE, &BUILTIN_TABLE)
     }

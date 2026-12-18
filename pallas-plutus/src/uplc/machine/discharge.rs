@@ -63,13 +63,20 @@ fn builtin_term(fun: DefaultFunction, forces: u8, args: Vec<Arc<Term>>) -> Arc<T
     acc
 }
 
-/// Converts a [`CekValue`] back into a UPLC [`Term`] by substituting captured
-/// environments iteratively.
-///
-/// The term is a tree whose repeated subterms are shared `Arc`s: its size in memory is
-/// bounded by the values and closure bodies reachable from `value`, while its size as a
-/// tree can be exponentially larger.
-pub(crate) fn discharge(value: &CekValue) -> Term {
+impl CekValue {
+    /// Builds the term this value stands for, substituting what its closures captured
+    /// (`dischargeCekValue`).
+    ///
+    /// Evaluation is not charged for this term, which can be far larger than the budget
+    /// spent: each closure over captured variables gets its own copy of its body. Terms
+    /// built from one shared value are the same `Arc`, so walking the result as a tree
+    /// (`==`, `Debug`) can take exponentially longer than building it.
+    pub fn discharge(&self) -> Term {
+        discharge(self)
+    }
+}
+
+fn discharge(value: &CekValue) -> Term {
     if let CekValue::Constant(constant) = value {
         return Term::Constant(Arc::clone(constant));
     }

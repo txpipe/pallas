@@ -84,6 +84,28 @@ fn program_of(version: (u32, u32, u32), term: Arc<Term>) -> Program {
     prog(version, Arc::unwrap_or_clone(term))
 }
 
+/// What the tests compare outcomes by. Machine values have no equality of their own.
+trait Observed {
+    /// The result, with a value discharged to its term.
+    fn term(&self) -> Result<Term, MachineError>;
+
+    /// The discharged result, the spend and the logs.
+    fn observed(&self) -> (Result<Term, MachineError>, ExBudget, &[String]);
+}
+
+impl Observed for EvalOutcome {
+    fn term(&self) -> Result<Term, MachineError> {
+        match &self.result {
+            Ok(value) => Ok(value.discharge()),
+            Err(err) => Err(err.clone()),
+        }
+    }
+
+    fn observed(&self) -> (Result<Term, MachineError>, ExBudget, &[String]) {
+        (self.term(), self.spent, &self.logs)
+    }
+}
+
 /// Call-by-value fixed-point combinator: `\f. (\x. f (\v. x x v)) (\x. f (\v. x x v))`.
 fn fix() -> Arc<Term> {
     let half = lam(app(var(2), lam(app(app(var(2), var(2)), var(1)))));
@@ -178,7 +200,7 @@ fn million_deep_application_chains_evaluate_on_2mib_stack() {
         let program = prog((1, 0, 0), Arc::try_unwrap(term).unwrap());
         let outcome = program.eval(&CostModel::unit(), ExBudget::MAX);
         assert_eq!(
-            outcome.result,
+            outcome.term(),
             Ok(Term::Constant(Arc::new(Constant::Integer(IBig::from(42)))))
         );
         // Per layer: 1 Apply + 1 Lam + 1 Var = 3 steps, plus 1 Const at the bottom.
@@ -219,7 +241,7 @@ fn deep_discharge_and_deep_value_drop_succeed_on_2mib_stack() {
         let term = app(lam(body), int_term(99));
         let program = prog((1, 0, 0), Arc::try_unwrap(term).unwrap());
         let outcome = program.eval(&CostModel::unit(), ExBudget::MAX);
-        let discharged = outcome.result.expect("deep discharge succeeds");
+        let discharged = outcome.term().expect("deep discharge succeeds");
 
         // Verify the innermost node is Constant(Integer(99)) iteratively.
         let mut cursor = &discharged;
@@ -321,7 +343,7 @@ fn discharge_substitutes_all_term_forms_and_preserves_bound_shadowing() {
             }),
         ],
     })));
-    assert_eq!(outcome.result, Ok(expected));
+    assert_eq!(outcome.term(), Ok(expected));
 
     // Partial polymorphic builtin discharge keeps forces and discharges captured closure args.
     let partial = app(
@@ -334,7 +356,7 @@ fn discharge_substitutes_all_term_forms_and_preserves_bound_shadowing() {
     let partial_outcome =
         prog((1, 0, 0), Arc::try_unwrap(partial).unwrap()).eval(&costs, ExBudget::MAX);
     assert_eq!(
-        partial_outcome.result,
+        partial_outcome.term(),
         Ok(Term::Apply {
             function: force(Arc::new(Term::Builtin(DefaultFunction::IfThenElse))),
             argument: lam(int_term(9)),
@@ -350,13 +372,13 @@ fn machine_error_variants_and_strict_evaluation_order() {
     assert_eq!(
         prog((1, 0, 0), Term::Force(int_term(1)))
             .eval(&costs, ExBudget::MAX)
-            .result,
+            .term(),
         Err(MachineError::NonPolymorphicInstantiation)
     );
     assert_eq!(
         prog((1, 0, 0), Term::Force(lam(var(1))))
             .eval(&costs, ExBudget::MAX)
-            .result,
+            .term(),
         Err(MachineError::NonPolymorphicInstantiation)
     );
 
@@ -367,7 +389,7 @@ fn machine_error_variants_and_strict_evaluation_order() {
             Arc::try_unwrap(app(int_term(1), int_term(2))).unwrap()
         )
         .eval(&costs, ExBudget::MAX)
-        .result,
+        .term(),
         Err(MachineError::NonFunctionalApplication)
     );
     // Strict CBV: argument evaluates to Error before NonFunctionalApplication is raised.
@@ -377,7 +399,7 @@ fn machine_error_variants_and_strict_evaluation_order() {
             Arc::try_unwrap(app(int_term(1), Arc::new(Term::Error))).unwrap()
         )
         .eval(&costs, ExBudget::MAX)
-        .result,
+        .term(),
         Err(MachineError::EvaluationFailure)
     );
 
@@ -388,7 +410,7 @@ fn machine_error_variants_and_strict_evaluation_order() {
             Term::Force(Arc::new(Term::Builtin(DefaultFunction::AddInteger)))
         )
         .eval(&costs, ExBudget::MAX)
-        .result,
+        .term(),
         Err(MachineError::BuiltinTermArgumentExpected(
             DefaultFunction::AddInteger
         ))
@@ -403,7 +425,7 @@ fn machine_error_variants_and_strict_evaluation_order() {
             .unwrap()
         )
         .eval(&costs, ExBudget::MAX)
-        .result,
+        .term(),
         Err(MachineError::UnexpectedBuiltinTermArgument(
             DefaultFunction::IfThenElse
         ))
@@ -419,7 +441,7 @@ fn machine_error_variants_and_strict_evaluation_order() {
             }
         )
         .eval(&costs, ExBudget::MAX)
-        .result,
+        .term(),
         Err(MachineError::NonConstrScrutinized)
     );
     assert_eq!(
@@ -434,7 +456,7 @@ fn machine_error_variants_and_strict_evaluation_order() {
             }
         )
         .eval(&costs, ExBudget::MAX)
-        .result,
+        .term(),
         Err(MachineError::MissingCaseBranch {
             tag: u64::MAX,
             branch_count: 1,
@@ -463,7 +485,7 @@ fn machine_error_variants_and_strict_evaluation_order() {
             },
         );
         assert_eq!(
-            p.eval(&costs, ExBudget::MAX).result,
+            p.eval(&costs, ExBudget::MAX).term(),
             Ok(Term::Constant(Arc::new(Constant::Integer(IBig::from(
                 expected_idx
             )))))
@@ -545,11 +567,11 @@ fn exact_per_step_machine_costs_charge_each_step_kind() {
         .saturating_add(machine_costs.builtin);
 
     assert_eq!(
-        outcome_batched.result,
+        outcome_batched.term(),
         Ok(Term::Builtin(DefaultFunction::AddInteger))
     );
     assert_eq!(outcome_batched.spent, expected_spent);
-    assert_eq!(outcome_batched, outcome_per_step);
+    assert_eq!(outcome_batched.observed(), outcome_per_step.observed());
 
     // Every step kind occurs a different number of times, so charging one kind at another
     // kind's cost changes the total. Fields of one `constr`, with the steps each adds:
@@ -629,20 +651,20 @@ fn slippage_batches_match_per_step_totals_and_out_of_budget_verdict() {
             DEFAULT_SLIPPAGE,
             &BUILTIN_TABLE,
         );
-        assert_eq!(full_batched, full_per_step);
+        assert_eq!(full_batched.observed(), full_per_step.observed());
         let exact = full_per_step.spent;
 
         // Exact budget succeeds identically in both modes.
         let exact_per_step = eval_with_config(&program, &costs, exact, 1, &BUILTIN_TABLE);
         let exact_batched =
             eval_with_config(&program, &costs, exact, DEFAULT_SLIPPAGE, &BUILTIN_TABLE);
-        assert_eq!(exact_batched, exact_per_step);
+        assert_eq!(exact_batched.observed(), exact_per_step.observed());
         assert!(exact_batched.result.is_ok());
 
         // 1 CPU short fails with OutOfBudget in both modes.
         let short_cpu = ExBudget::new(exact.cpu - 1, exact.mem);
         assert_eq!(
-            eval_with_config(&program, &costs, short_cpu, 1, &BUILTIN_TABLE).result,
+            eval_with_config(&program, &costs, short_cpu, 1, &BUILTIN_TABLE).term(),
             Err(MachineError::OutOfBudget)
         );
         assert_eq!(
@@ -653,14 +675,14 @@ fn slippage_batches_match_per_step_totals_and_out_of_budget_verdict() {
                 DEFAULT_SLIPPAGE,
                 &BUILTIN_TABLE
             )
-            .result,
+            .term(),
             Err(MachineError::OutOfBudget)
         );
 
         // 1 memory unit short fails with OutOfBudget in both modes.
         let short_mem = ExBudget::new(exact.cpu, exact.mem - 1);
         assert_eq!(
-            eval_with_config(&program, &costs, short_mem, 1, &BUILTIN_TABLE).result,
+            eval_with_config(&program, &costs, short_mem, 1, &BUILTIN_TABLE).term(),
             Err(MachineError::OutOfBudget)
         );
         assert_eq!(
@@ -671,7 +693,7 @@ fn slippage_batches_match_per_step_totals_and_out_of_budget_verdict() {
                 DEFAULT_SLIPPAGE,
                 &BUILTIN_TABLE
             )
-            .result,
+            .term(),
             Err(MachineError::OutOfBudget)
         );
     }
@@ -683,11 +705,11 @@ fn slippage_batches_match_per_step_totals_and_out_of_budget_verdict() {
     );
     let tight = ExBudget::new(16_100, 10_000); // startup + 1 step, not enough for 3 steps
     assert_eq!(
-        eval_with_config(&short_err, &costs, tight, 1, &BUILTIN_TABLE).result,
+        eval_with_config(&short_err, &costs, tight, 1, &BUILTIN_TABLE).term(),
         Err(MachineError::OutOfBudget)
     );
     assert_eq!(
-        eval_with_config(&short_err, &costs, tight, DEFAULT_SLIPPAGE, &BUILTIN_TABLE).result,
+        eval_with_config(&short_err, &costs, tight, DEFAULT_SLIPPAGE, &BUILTIN_TABLE).term(),
         Err(MachineError::OutOfBudget)
     );
 
@@ -704,7 +726,7 @@ fn slippage_batches_match_per_step_totals_and_out_of_budget_verdict() {
         Arc::try_unwrap(force(delay(int_term(1)))).unwrap(),
     );
     assert_eq!(
-        eval_with_config(&two_steps, &max_costs, ExBudget::MAX, 1, &BUILTIN_TABLE).result,
+        eval_with_config(&two_steps, &max_costs, ExBudget::MAX, 1, &BUILTIN_TABLE).term(),
         Err(MachineError::OutOfBudget)
     );
     assert_eq!(
@@ -715,13 +737,13 @@ fn slippage_batches_match_per_step_totals_and_out_of_budget_verdict() {
             DEFAULT_SLIPPAGE,
             &BUILTIN_TABLE
         )
-        .result,
+        .term(),
         Err(MachineError::OutOfBudget)
     );
 
     // Negative initial budget fails immediately on startup even with zero startup cost.
     let outcome = prog((1, 0, 0), Term::Error).eval(&CostModel::unit(), ExBudget::new(-1, 0));
-    assert_eq!(outcome.result, Err(MachineError::OutOfBudget));
+    assert_eq!(outcome.term(), Err(MachineError::OutOfBudget));
     assert_eq!(outcome.spent, ExBudget::ZERO);
 }
 
@@ -780,7 +802,7 @@ fn case_on_constants_respects_protocol_version_and_plc_version() {
     ] {
         let costs = CostModel::unit().with_semantics(sem);
         assert_eq!(
-            bool_case.eval(&costs, ExBudget::MAX).result,
+            bool_case.eval(&costs, ExBudget::MAX).term(),
             Ok(Term::Constant(Arc::new(Constant::Integer(IBig::from(20)))))
         );
         assert!(matches!(
@@ -800,7 +822,7 @@ fn case_on_constants_respects_protocol_version_and_plc_version() {
     ] {
         let costs = CostModel::unit().with_semantics(sem);
         assert_eq!(
-            bool_case.eval(&costs, ExBudget::MAX).result,
+            bool_case.eval(&costs, ExBudget::MAX).term(),
             Ok(Term::Constant(Arc::new(Constant::Integer(IBig::from(20)))))
         );
         assert!(matches!(
@@ -808,7 +830,7 @@ fn case_on_constants_respects_protocol_version_and_plc_version() {
             Err(MachineError::CaseBuiltinError(_))
         ));
         assert_eq!(
-            data_case_120.eval(&costs, ExBudget::MAX).result,
+            data_case_120.eval(&costs, ExBudget::MAX).term(),
             Ok(Term::Constant(Arc::new(Constant::List(
                 Arc::new(Type::Data),
                 vec![Constant::Data(PlutusData::BigInt(BigInt::Int(Int::from(
@@ -862,7 +884,7 @@ fn apply_data_wraps_program_in_left_associative_applications() {
 
     let outcome = applied.eval(&CostModel::unit(), ExBudget::MAX);
     assert_eq!(
-        outcome.result,
+        outcome.term(),
         Ok(Term::Constant(Arc::new(Constant::Data(d1))))
     );
 }
@@ -924,7 +946,7 @@ fn builtin_table_covers_every_default_function_and_seam_supports_costs_logs_and_
         &table,
     );
     assert_eq!(
-        ok_outcome.result,
+        ok_outcome.term(),
         Ok(Term::Constant(Arc::new(Constant::Integer(IBig::from(42)))))
     );
     assert_eq!(ok_outcome.logs, vec!["hello:E".to_owned()]);
@@ -939,7 +961,7 @@ fn builtin_table_covers_every_default_function_and_seam_supports_costs_logs_and_
         DEFAULT_SLIPPAGE,
         &table,
     );
-    assert_eq!(oob_outcome.result, Err(MachineError::OutOfBudget));
+    assert_eq!(oob_outcome.term(), Err(MachineError::OutOfBudget));
     assert!(oob_outcome.logs.is_empty());
 
     // Logs emitted before a subsequent `error` are preserved in EvalOutcome::logs.
@@ -966,7 +988,7 @@ fn builtin_table_covers_every_default_function_and_seam_supports_costs_logs_and_
         DEFAULT_SLIPPAGE,
         &table,
     );
-    assert_eq!(err_outcome.result, Err(MachineError::EvaluationFailure));
+    assert_eq!(err_outcome.term(), Err(MachineError::EvaluationFailure));
     assert_eq!(err_outcome.logs, vec!["before-err:E".to_owned()]);
 }
 
@@ -976,20 +998,20 @@ fn open_term_errors_on_zero_and_out_of_range_de_bruijn_indices() {
     assert_eq!(
         prog((1, 0, 0), Term::Var(0))
             .eval(&costs, ExBudget::MAX)
-            .result,
+            .term(),
         Err(MachineError::OpenTermEvaluated { index: 0 })
     );
     assert_eq!(
         prog((1, 0, 0), Term::Var(1))
             .eval(&costs, ExBudget::MAX)
-            .result,
+            .term(),
         Err(MachineError::OpenTermEvaluated { index: 1 })
     );
     let body = app(lam(var(2)), int_term(1));
     assert_eq!(
         prog((1, 0, 0), Arc::try_unwrap(body).unwrap())
             .eval(&costs, ExBudget::MAX)
-            .result,
+            .term(),
         Err(MachineError::OpenTermEvaluated { index: 2 })
     );
 }
@@ -1055,7 +1077,7 @@ fn deeply_nested_values_are_cloned_looked_up_and_discharged_on_2mib_stack() {
             nested = constr(0, vec![nested]);
         }
         let outcome = program_of((1, 1, 0), twice(nested)).eval(&CostModel::unit(), ExBudget::MAX);
-        let result = outcome.result.expect("nested constructor evaluates");
+        let result = outcome.term().expect("nested constructor evaluates");
         let mut cursor = &result;
         let mut depth = 0usize;
         while let Term::Constr { tag: 0, fields } = cursor {
@@ -1074,7 +1096,7 @@ fn deeply_nested_values_are_cloned_looked_up_and_discharged_on_2mib_stack() {
         }
         let outcome = program_of((1, 0, 0), twice(nested)).eval(&CostModel::unit(), ExBudget::MAX);
         let result = outcome
-            .result
+            .term()
             .expect("nested partial application evaluates");
         let mut cursor = &result;
         let mut depth = 0usize;
@@ -1094,7 +1116,7 @@ fn deeply_nested_values_are_cloned_looked_up_and_discharged_on_2mib_stack() {
         let term = app(app(fix(), step), constr(0, vec![]));
         let outcome =
             program_of((1, 1, 0), term).eval(&CostModel::unit(), ExBudget::new(2_000_000, 0));
-        assert_eq!(outcome.result, Err(MachineError::OutOfBudget));
+        assert_eq!(outcome.term(), Err(MachineError::OutOfBudget));
     });
 }
 
@@ -1119,7 +1141,7 @@ fn values_used_twice_are_shared_instead_of_copied() {
         Arc::clone(&double_constr),
     );
     let outcome = program_of((1, 1, 0), discarded).eval(&costs, budget);
-    assert_eq!(outcome.result, Ok(Term::Constant(Arc::new(Constant::Unit))));
+    assert_eq!(outcome.term(), Ok(Term::Constant(Arc::new(Constant::Unit))));
     // 5 steps per level, 7 around them.
     let steps = 5 * LEVELS as i64 + 7;
     assert_eq!(
@@ -1137,12 +1159,12 @@ fn values_used_twice_are_shared_instead_of_copied() {
         double_partial,
     );
     let outcome = program_of((1, 0, 0), discarded).eval(&costs, budget);
-    assert_eq!(outcome.result, Ok(Term::Constant(Arc::new(Constant::Unit))));
+    assert_eq!(outcome.term(), Ok(Term::Constant(Arc::new(Constant::Unit))));
 
     // Returned instead of discarded, the value discharges to a term that shares each level.
     let returned = app(lam(chain(constr(0, vec![]))), double_constr);
     let outcome = program_of((1, 1, 0), returned).eval(&costs, budget);
-    let result = outcome.result.expect("doubling evaluates");
+    let result = outcome.term().expect("doubling evaluates");
     let mut cursor = &result;
     for level in 0..LEVELS {
         let Term::Constr { tag: 0, fields } = cursor else {
@@ -1187,7 +1209,7 @@ fn closures_captured_twice_discharge_to_shared_subterms() {
         // 3 steps per level, 4 around them.
         assert_eq!(outcome.spent, ExBudget::new(3 * LEVELS as i64 + 4, 0));
 
-        let result = outcome.result.expect("doubling closure evaluates");
+        let result = outcome.term().expect("doubling closure evaluates");
         let mut cursor = &result;
         for level in 0..LEVELS {
             let body = match cursor {
@@ -1211,6 +1233,47 @@ fn closures_captured_twice_discharge_to_shared_subterms() {
 }
 
 #[test]
+fn evaluation_returns_the_value_it_holds_and_builds_no_term() {
+    // go l acc = case l [(\h. \t. go t (\z. [acc [acc ... acc]])), acc], over `rounds` units
+    // and with `uses` of `acc`: a chain of closures over one body, each capturing the last.
+    let run = |rounds: usize, uses: usize| {
+        let mut body = var(4);
+        for _ in 1..uses {
+            body = app(var(4), body);
+        }
+        let next = lam(lam(app(app(var(5), var(1)), lam(Arc::clone(&body)))));
+        let go = lam(lam(lam(case(var(2), vec![next, var(1)]))));
+        let units: ConstantList = (0..rounds).map(|_| Constant::Unit).collect();
+        let list = Arc::new(Term::Constant(Arc::new(Constant::List(
+            Arc::new(Type::Unit),
+            units,
+        ))));
+        let term = app(app(app(fix(), go), list), lam(var(1)));
+        let outcome = program_of((1, 1, 0), term).eval(&CostModel::unit(), ExBudget::MAX);
+        (outcome.result.expect("the walk evaluates"), body)
+    };
+
+    // Discharged, these closures are 2,000 copies of a body that uses `acc` 4,000 times. The
+    // value is the last closure alone, over the program's own body.
+    let (value, body) = run(2_000, 4_000);
+    let CekValue::Lambda { body: held, env } = &value else {
+        panic!("expected a closure, got {value:?}");
+    };
+    assert!(Arc::ptr_eq(held, &body));
+    // Its `acc` is the closure of the round before, still a value.
+    assert!(matches!(env.get(3), Some(CekValue::Lambda { .. })));
+
+    // Asked for, the term has each closure's body with its `acc` filled in.
+    let (value, _) = run(2, 2);
+    let identity = lam(var(1));
+    let first = lam(app(Arc::clone(&identity), identity));
+    assert_eq!(
+        value.discharge(),
+        Term::Lambda(app(Arc::clone(&first), first))
+    );
+}
+
+#[test]
 fn discharge_substitutes_each_captured_variable_under_inner_binders() {
     // [[(lam a (lam b (lam c (constr 0 a b c (lam d (constr 0 a b c d)))))) 1] 2]: the result
     // closure captures `a` and `b`, used under one and under two binders.
@@ -1228,7 +1291,7 @@ fn discharge_substitutes_each_captured_variable_under_inner_binders() {
             lam(constr(0, vec![int_term(1), int_term(2), var(2), var(1)])),
         ],
     ));
-    assert_eq!(outcome.result, Ok(expected));
+    assert_eq!(outcome.term(), Ok(expected));
 }
 
 #[test]
@@ -1244,7 +1307,7 @@ fn discharge_tells_apart_values_that_share_storage() {
     );
     let outcome = program_of((1, 1, 0), term).eval(&CostModel::unit(), ExBudget::MAX);
     assert_eq!(
-        outcome.result,
+        outcome.term(),
         Ok(Term::Constr {
             tag: 0,
             fields: vec![lam(int_term(1)), lam(int_term(2))],
@@ -1297,7 +1360,7 @@ fn discharge_tells_apart_values_that_share_storage() {
     let five = int_term(5);
     let applied = |function: Arc<Term>| app(function, Arc::clone(&five));
     assert_eq!(
-        discharge(&CekValue::Constr { tag: 0, fields }),
+        CekValue::Constr { tag: 0, fields }.discharge(),
         Term::Constr {
             tag: 0,
             fields: vec![
@@ -1323,7 +1386,7 @@ fn case_applies_constructor_fields_in_declaration_order() {
         let outcome = program_of((1, 1, 0), case(scrutinee, branches))
             .eval(&CostModel::unit(), ExBudget::MAX);
         assert_eq!(
-            outcome.result,
+            outcome.term(),
             Ok(Term::Constant(Arc::new(int_constant(expected)))),
             "variable {picked}"
         );
@@ -1342,7 +1405,7 @@ fn case_on_a_list_passes_its_head_and_its_tail() {
     let eval = |term: Arc<Term>| {
         program_of((1, 1, 0), term)
             .eval(&costs, ExBudget::MAX)
-            .result
+            .term()
     };
 
     let take_head = lam(lam(var(2)));
@@ -1430,12 +1493,12 @@ fn walking_a_long_list_with_case_does_not_copy_it_at_each_step() {
     let term = app(app(fix(), walk), list);
 
     let whole = program_of((1, 1, 0), Arc::clone(&term)).eval(&CostModel::unit(), ExBudget::MAX);
-    assert_eq!(whole.result, Ok(Term::Constant(Arc::new(Constant::Unit))));
+    assert_eq!(whole.term(), Ok(Term::Constant(Arc::new(Constant::Unit))));
 
     // Under ledger-sized costs the walk runs out of budget part of the way through.
     let (costs, budget) = ledger_sized_costs();
     let bounded = program_of((1, 1, 0), term).eval(&costs, budget);
-    assert_eq!(bounded.result, Err(MachineError::OutOfBudget));
+    assert_eq!(bounded.term(), Err(MachineError::OutOfBudget));
 
     assert!(started.elapsed() < SHARING_TIME_BOUND);
 }
@@ -1478,14 +1541,14 @@ fn a_builtin_charge_is_checked_on_both_counters_as_soon_as_it_is_made() {
         // Landing exactly on zero is within budget, for either counter.
         let exact_mem = eval(10, ExBudget::new(1_000, 10));
         assert_eq!(
-            exact_mem.result,
+            exact_mem.term(),
             Ok(Term::Constant(Arc::new(int_constant(10)))),
             "slippage {slippage}"
         );
         assert_eq!(exact_mem.spent, ExBudget::new(3, 10));
         let exact_cpu = eval(-7, ExBudget::new(10, 0));
         assert_eq!(
-            exact_cpu.result,
+            exact_cpu.term(),
             Ok(Term::Constant(Arc::new(int_constant(-7)))),
             "slippage {slippage}"
         );
@@ -1493,12 +1556,12 @@ fn a_builtin_charge_is_checked_on_both_counters_as_soon_as_it_is_made() {
 
         // One unit past either counter fails, though the other has plenty left.
         assert_eq!(
-            eval(11, ExBudget::new(1_000, 10)).result,
+            eval(11, ExBudget::new(1_000, 10)).term(),
             Err(MachineError::OutOfBudget),
             "slippage {slippage}"
         );
         assert_eq!(
-            eval(-8, ExBudget::new(10, 1_000)).result,
+            eval(-8, ExBudget::new(10, 1_000)).term(),
             Err(MachineError::OutOfBudget),
             "slippage {slippage}"
         );
