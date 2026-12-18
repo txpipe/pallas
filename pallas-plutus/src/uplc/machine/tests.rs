@@ -797,7 +797,11 @@ fn a_failing_script_reports_its_own_error_and_is_not_charged_for_its_last_batch(
     for _ in 0..125 {
         term = app(lam(var(1)), term);
     }
-    let late = eval(&program_of((1, 0, 0), term), ExBudget::MAX, DEFAULT_SLIPPAGE);
+    let late = eval(
+        &program_of((1, 0, 0), term),
+        ExBudget::MAX,
+        DEFAULT_SLIPPAGE,
+    );
     assert_eq!(late.term(), Err(MachineError::EvaluationFailure));
     assert_eq!(
         late.spent,
