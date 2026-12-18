@@ -117,7 +117,7 @@ pub enum MachineError {
 /// Cloning shares the sequence, so a machine value is copied in constant time however
 /// deeply it nests.
 #[derive(Clone, Default)]
-pub struct CekValues(Option<Arc<[CekValue]>>);
+pub struct CekValues(Option<Arc<Vec<CekValue>>>);
 
 impl CekValues {
     /// Creates an empty sequence.
@@ -125,23 +125,17 @@ impl CekValues {
         Self(None)
     }
 
-    /// Returns `true` if no other clone shares this sequence's storage.
-    fn is_unshared(&mut self) -> bool {
-        self.0
-            .as_mut()
-            .is_some_and(|arc| Arc::get_mut(arc).is_some())
-    }
-
-    /// Borrows the values mutably if no other clone shares them.
-    fn unshared_mut(&mut self) -> Option<&mut [CekValue]> {
-        self.0.as_mut().and_then(Arc::get_mut)
+    /// Empties this sequence, returning its values if no other clone shares them.
+    ///
+    /// The reference is given up and tested in one step, so of all the clones of one
+    /// storage exactly one gets the values, on whichever threads they are dropped.
+    fn take_unshared(&mut self) -> Option<Vec<CekValue>> {
+        self.0.take().and_then(Arc::into_inner)
     }
 
     /// Identifies the shared storage, or `0` for an empty sequence.
     fn storage_id(&self) -> usize {
-        self.0
-            .as_ref()
-            .map_or(0, |arc| Arc::as_ptr(arc).cast::<CekValue>() as usize)
+        self.0.as_ref().map_or(0, |arc| Arc::as_ptr(arc) as usize)
     }
 }
 
@@ -149,7 +143,10 @@ impl std::ops::Deref for CekValues {
     type Target = [CekValue];
 
     fn deref(&self) -> &[CekValue] {
-        self.0.as_deref().unwrap_or(&[])
+        match &self.0 {
+            Some(values) => values,
+            None => &[],
+        }
     }
 }
 
@@ -158,25 +155,29 @@ impl From<Vec<CekValue>> for CekValues {
         if values.is_empty() {
             Self(None)
         } else {
-            Self(Some(Arc::from(values)))
+            Self(Some(Arc::new(values)))
         }
     }
 }
 
 impl FromIterator<CekValue> for CekValues {
     fn from_iter<I: IntoIterator<Item = CekValue>>(iter: I) -> Self {
-        let values: Arc<[CekValue]> = iter.into_iter().collect();
-        if values.is_empty() {
-            Self(None)
-        } else {
-            Self(Some(values))
-        }
+        iter.into_iter().collect::<Vec<_>>().into()
     }
 }
 
+/// Writes the values in full up to `DEBUG_LIMIT` bytes, and `..` for the rest.
 impl fmt::Debug for CekValues {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_list().entries(self.iter()).finish()
+        let steps = vec![
+            DebugStep::Text("]"),
+            DebugStep::Values {
+                values: self,
+                first: true,
+            },
+            DebugStep::Text("["),
+        ];
+        DebugOutput::new(f).write(steps)
     }
 }
 
@@ -252,48 +253,121 @@ impl fmt::Debug for Env {
     }
 }
 
-impl fmt::Debug for CekValue {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        enum Step<'a> {
-            Val(&'a CekValue),
-            Str(&'static str),
+/// Longest `Debug` text of a machine value, in bytes.
+const DEBUG_LIMIT: usize = 64 * 1024;
+
+enum DebugStep<'a> {
+    /// The values of a sequence still to write, with a comma before each but the first.
+    Values {
+        values: &'a [CekValue],
+        first: bool,
+    },
+    Text(&'static str),
+}
+
+/// `Debug` text of machine values, which ends in `..` if it would pass [`DEBUG_LIMIT`].
+struct DebugOutput<'a, 'b> {
+    f: &'a mut fmt::Formatter<'b>,
+    /// Bytes that may still be written.
+    left: usize,
+    /// Whether text was left out.
+    cut: bool,
+}
+
+impl<'a, 'b> DebugOutput<'a, 'b> {
+    fn new(f: &'a mut fmt::Formatter<'b>) -> Self {
+        Self {
+            f,
+            left: DEBUG_LIMIT,
+            cut: false,
         }
-        let mut stack = vec![Step::Val(self)];
+    }
+
+    /// Writes `steps` from the last to the first, stopping where the text is cut.
+    fn write(mut self, steps: Vec<DebugStep<'_>>) -> fmt::Result {
+        match self.write_steps(steps) {
+            Err(fmt::Error) if self.cut => self.f.write_str(".."),
+            result => result,
+        }
+    }
+
+    fn write_steps(&mut self, mut stack: Vec<DebugStep<'_>>) -> fmt::Result {
+        use fmt::Write;
+
         while let Some(step) = stack.pop() {
-            match step {
-                Step::Str(s) => f.write_str(s)?,
-                Step::Val(val) => match val {
-                    Self::Constant(c) => write!(f, "Constant({c:?})")?,
-                    Self::Delay { body, env } => {
-                        write!(f, "Delay {{ body: {body:?}, env: {env:?} }}")?
-                    }
-                    Self::Lambda { body, env } => {
-                        write!(f, "Lambda {{ body: {body:?}, env: {env:?} }}")?
-                    }
-                    Self::Constr { tag, fields } => {
-                        write!(f, "Constr {{ tag: {tag}, fields: [")?;
-                        stack.push(Step::Str("] }"));
-                        for (idx, field) in fields.iter().enumerate().rev() {
-                            stack.push(Step::Val(field));
-                            if idx > 0 {
-                                stack.push(Step::Str(", "));
-                            }
-                        }
-                    }
-                    Self::Builtin { fun, forces, args } => {
-                        write!(f, "Builtin {{ fun: {fun:?}, forces: {forces}, args: [")?;
-                        stack.push(Step::Str("] }"));
-                        for (idx, arg) in args.iter().enumerate().rev() {
-                            stack.push(Step::Val(arg));
-                            if idx > 0 {
-                                stack.push(Step::Str(", "));
-                            }
-                        }
-                    }
-                },
+            let (values, first) = match step {
+                DebugStep::Text(text) => {
+                    self.write_str(text)?;
+                    continue;
+                }
+                DebugStep::Values { values, first } => (values, first),
+            };
+            let Some((value, rest)) = values.split_first() else {
+                continue;
+            };
+            if !first {
+                self.write_str(", ")?;
+            }
+            stack.push(DebugStep::Values {
+                values: rest,
+                first: false,
+            });
+            match value {
+                CekValue::Constant(c) => write!(self, "Constant({c:?})")?,
+                CekValue::Delay { body, env } => {
+                    write!(self, "Delay {{ body: {body:?}, env: {env:?} }}")?
+                }
+                CekValue::Lambda { body, env } => {
+                    write!(self, "Lambda {{ body: {body:?}, env: {env:?} }}")?
+                }
+                CekValue::Constr { tag, fields } => {
+                    write!(self, "Constr {{ tag: {tag}, fields: [")?;
+                    stack.push(DebugStep::Text("] }"));
+                    stack.push(DebugStep::Values {
+                        values: fields,
+                        first: true,
+                    });
+                }
+                CekValue::Builtin { fun, forces, args } => {
+                    write!(self, "Builtin {{ fun: {fun:?}, forces: {forces}, args: [")?;
+                    stack.push(DebugStep::Text("] }"));
+                    stack.push(DebugStep::Values {
+                        values: args,
+                        first: true,
+                    });
+                }
             }
         }
         Ok(())
+    }
+}
+
+impl fmt::Write for DebugOutput<'_, '_> {
+    fn write_str(&mut self, text: &str) -> fmt::Result {
+        if text.len() <= self.left {
+            self.left -= text.len();
+            return self.f.write_str(text);
+        }
+        // The error stops whatever is formatting; `write` tells it from a real one.
+        let mut end = std::mem::take(&mut self.left);
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        self.cut = true;
+        self.f.write_str(&text[..end])?;
+        Err(fmt::Error)
+    }
+}
+
+/// Writes the value in full up to `DEBUG_LIMIT` bytes, and `..` for the rest: as text, a
+/// value that holds another more than once is far larger than it is in memory.
+impl fmt::Debug for CekValue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let steps = vec![DebugStep::Values {
+            values: std::slice::from_ref(self),
+            first: true,
+        }];
+        DebugOutput::new(f).write(steps)
     }
 }
 

@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use super::{CekValue, CekValues};
+use super::CekValue;
 
 /// Complete binary tree node inside a skew-binary random-access [`Env`].
 struct EnvTree {
@@ -101,7 +101,7 @@ fn lookup_tree(mut tree: &EnvTree, mut size: usize, mut offset: usize) -> Option
 }
 
 enum DropWork {
-    Values(CekValues),
+    Values(Vec<CekValue>),
     Node(Arc<EnvNode>),
     Tree(Arc<EnvTree>),
 }
@@ -126,8 +126,8 @@ fn detach_value(value: &mut CekValue, work: &mut Vec<DropWork>) {
             }
         }
         CekValue::Constr { fields: values, .. } | CekValue::Builtin { args: values, .. } => {
-            if values.is_unshared() {
-                work.push(DropWork::Values(std::mem::take(values)));
+            if let Some(values) = values.take_unshared() {
+                work.push(DropWork::Values(values));
             }
         }
     }
@@ -137,10 +137,8 @@ fn drain_work(mut work: Vec<DropWork>) {
     while let Some(item) = work.pop() {
         match item {
             DropWork::Values(mut values) => {
-                if let Some(values) = values.unshared_mut() {
-                    for value in values {
-                        detach_value(value, &mut work);
-                    }
+                for value in &mut values {
+                    detach_value(value, &mut work);
                 }
             }
             DropWork::Node(node) => release_node(node, &mut work),

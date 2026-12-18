@@ -76,7 +76,16 @@ impl CekValue {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Number of discharges this thread has started.
+    pub(super) static DISCHARGES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn discharge(value: &CekValue) -> Term {
+    #[cfg(test)]
+    DISCHARGES.set(DISCHARGES.get() + 1);
+
     if let CekValue::Constant(constant) = value {
         return Term::Constant(Arc::clone(constant));
     }

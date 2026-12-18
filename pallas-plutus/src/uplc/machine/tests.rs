@@ -133,6 +133,29 @@ fn ledger_sized_costs() -> (CostModel, ExBudget) {
     )
 }
 
+/// Church numeral `n`: `\f. \x. f (f ... (f x))`.
+fn church(n: usize) -> Arc<Term> {
+    let mut body = var(1);
+    for _ in 0..n {
+        body = app(var(2), body);
+    }
+    lam(lam(body))
+}
+
+/// `\x. constr 0 x x`: a constructor value that holds its argument twice.
+fn double_constr() -> Arc<Term> {
+    lam(constr(0, vec![var(1), var(1)]))
+}
+
+/// `\x. [[(force (builtin ifThenElse)) x] x]`: a partial builtin application that holds
+/// its argument twice.
+fn double_partial() -> Arc<Term> {
+    lam(app(
+        app(force(builtin(DefaultFunction::IfThenElse)), var(1)),
+        var(1),
+    ))
+}
+
 #[test]
 fn env_skew_binary_cons_lookup_and_persistence() {
     let mut env = Env::empty();
@@ -1045,6 +1068,111 @@ fn cek_values_share_their_storage() {
 }
 
 #[test]
+fn debug_text_of_machine_values_is_cut_at_a_size_limit() {
+    // Under the limit a value prints in full, and so does what it holds twice.
+    let held: CekValues = vec![CekValue::constant(int_constant(5))].into();
+    let value = CekValue::Constr {
+        tag: 0,
+        fields: vec![
+            CekValue::Constr {
+                tag: 1,
+                fields: held.clone(),
+            },
+            CekValue::Builtin {
+                fun: DefaultFunction::AddInteger,
+                forces: 0,
+                args: held,
+            },
+            CekValue::Builtin {
+                fun: DefaultFunction::IfThenElse,
+                forces: 1,
+                args: CekValues::new(),
+            },
+            CekValue::Lambda {
+                body: var(1),
+                env: Env::empty(),
+            },
+            CekValue::Delay {
+                body: unit_term(),
+                env: Env::empty().cons(CekValue::constant(Constant::Unit)),
+            },
+        ]
+        .into(),
+    };
+    assert_eq!(
+        format!("{value:?}"),
+        "Constr { tag: 0, fields: [Constr { tag: 1, fields: [Constant(Integer(5))] }, \
+         Builtin { fun: AddInteger, forces: 0, args: [Constant(Integer(5))] }, \
+         Builtin { fun: IfThenElse, forces: 1, args: [] }, \
+         Lambda { body: Var(1), env: Env([]) }, \
+         Delay { body: Constant(Unit), env: Env(..) }] }"
+    );
+
+    // `Constant(String("..."))` is 20 bytes around the string. Text of exactly the limit
+    // is whole, and a byte more is cut back to the limit.
+    let text_of = |string: String| format!("{:?}", CekValue::constant(Constant::String(string)));
+    let whole = text_of("a".repeat(DEBUG_LIMIT - 20));
+    assert_eq!(whole.len(), DEBUG_LIMIT);
+    assert!(whole.ends_with("a\"))"));
+    let cut = text_of("a".repeat(DEBUG_LIMIT - 19));
+    assert_eq!(cut.len(), DEBUG_LIMIT + 2);
+    assert!(cut.ends_with("a\").."));
+    // The limit falls inside a two-byte character, which is left out whole.
+    let cut = text_of("é".repeat(DEBUG_LIMIT));
+    assert_eq!(cut.len(), DEBUG_LIMIT - 1 + 2);
+    assert!(cut.ends_with("é.."));
+
+    // Once cut, the output takes nothing more, whatever goes on writing to it.
+    struct WritesOn;
+    impl fmt::Debug for WritesOn {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            use fmt::Write;
+            let mut out = DebugOutput::new(f);
+            assert!(out.write_str(&"a".repeat(DEBUG_LIMIT + 1)).is_err());
+            assert!(out.write_str("b").is_err());
+            out.write(Vec::new())
+        }
+    }
+    assert_eq!(format!("{WritesOn:?}"), "a".repeat(DEBUG_LIMIT));
+
+    // A value the machine returns that holds another twice at each of 40 levels: 2^40
+    // leaves as text.
+    let started = Instant::now();
+    for (double, start) in [
+        (double_constr(), constr(0, vec![])),
+        (double_partial(), unit_term()),
+    ] {
+        let mut nested = start;
+        for _ in 0..40 {
+            nested = app(var(1), nested);
+        }
+        let outcome =
+            program_of((1, 1, 0), app(lam(nested), double)).eval(&CostModel::unit(), ExBudget::MAX);
+        let value = outcome.result.as_ref().expect("doubling evaluates");
+        let text = format!("{value:?}");
+        assert_eq!(text.len(), DEBUG_LIMIT + 2);
+        assert!(text.ends_with(".."));
+        assert_eq!(
+            format!("{outcome:?}"),
+            format!(
+                "EvalOutcome {{ result: Ok({text}), spent: {:?}, logs: [] }}",
+                outcome.spent
+            )
+        );
+
+        let (CekValue::Constr { fields: held, .. } | CekValue::Builtin { args: held, .. }) = value
+        else {
+            panic!("expected a value that holds others");
+        };
+        let text = format!("{held:?}");
+        assert!(text.starts_with('['));
+        assert_eq!(text.len(), DEBUG_LIMIT + 2);
+        assert!(text.ends_with(".."));
+    }
+    assert!(started.elapsed() < SHARING_TIME_BOUND);
+}
+
+#[test]
 fn deeply_nested_values_are_cloned_looked_up_and_discharged_on_2mib_stack() {
     const DEPTH: usize = 100_000;
 
@@ -1121,6 +1249,75 @@ fn deeply_nested_values_are_cloned_looked_up_and_discharged_on_2mib_stack() {
 }
 
 #[test]
+fn values_held_twice_at_every_level_are_dropped_on_2mib_stack() {
+    const DEPTH: usize = 100_000;
+
+    // Built directly: each level holds the one below twice, as one shared sequence.
+    let wraps: [fn(CekValues) -> CekValue; 2] = [
+        |fields| CekValue::Constr { tag: 0, fields },
+        |args| CekValue::Builtin {
+            fun: DefaultFunction::IfThenElse,
+            forces: 1,
+            args,
+        },
+    ];
+    for wrap in wraps {
+        run_on_2mib_stack(move || {
+            let mut value = CekValue::constant(Constant::Unit);
+            for _ in 0..DEPTH {
+                value = wrap(vec![value.clone(), value].into());
+            }
+            let copy = value.clone();
+            drop(value);
+            drop(copy);
+        });
+    }
+
+    // Built by a script: [[cN [cN double]] start] doubles `start` N * N times, which for
+    // these N takes most of a transaction's budget.
+    for (double, start, n) in [
+        (double_constr(), constr(0, vec![]), 166),
+        (double_partial(), unit_term(), 132),
+    ] {
+        run_on_2mib_stack(move || {
+            let (costs, budget) = ledger_sized_costs();
+            let doubled = |n: usize| {
+                app(
+                    app(church(n), app(church(n), Arc::clone(&double))),
+                    Arc::clone(&start),
+                )
+            };
+
+            // Returned: the outcome holds the value.
+            let outcome = program_of((1, 1, 0), doubled(n)).eval(&costs, budget);
+            let mut cursor = outcome
+                .result
+                .as_ref()
+                .expect("the doubling fits the budget");
+            let mut depth = 0usize;
+            while let CekValue::Constr { fields: held, .. } | CekValue::Builtin { args: held, .. } =
+                cursor
+            {
+                let [left, _] = &**held else { break };
+                depth += 1;
+                cursor = left;
+            }
+            assert_eq!(depth, n * n);
+            drop(outcome);
+
+            // Bound and never used: evaluation drops it.
+            let unused = app(lam(unit_term()), doubled(n));
+            let outcome = program_of((1, 1, 0), unused).eval(&costs, budget);
+            assert_eq!(outcome.term(), Ok(Term::Constant(Arc::new(Constant::Unit))));
+
+            // Twice as deep, it is still being built when the budget runs out.
+            let outcome = program_of((1, 1, 0), doubled(2 * n)).eval(&costs, budget);
+            assert_eq!(outcome.term(), Err(MachineError::OutOfBudget));
+        });
+    }
+}
+
+#[test]
 fn values_used_twice_are_shared_instead_of_copied() {
     const LEVELS: usize = 40;
     let (costs, budget) = ledger_sized_costs();
@@ -1128,17 +1325,16 @@ fn values_used_twice_are_shared_instead_of_copied() {
 
     // [(lam d [(lam v ()) [d [d ... (constr 0)]]]) (lam x (constr 0 x x))]: a value that
     // would have 2^LEVELS leaves if each use of `x` copied it.
-    let chain = |innermost: Arc<Term>| {
+    let chain = |levels: usize, innermost: Arc<Term>| {
         let mut nested = innermost;
-        for _ in 0..LEVELS {
+        for _ in 0..levels {
             nested = app(var(1), nested);
         }
         nested
     };
-    let double_constr = lam(constr(0, vec![var(1), var(1)]));
     let discarded = app(
-        lam(app(lam(unit_term()), chain(constr(0, vec![])))),
-        Arc::clone(&double_constr),
+        lam(app(lam(unit_term()), chain(LEVELS, constr(0, vec![])))),
+        double_constr(),
     );
     let outcome = program_of((1, 1, 0), discarded).eval(&costs, budget);
     assert_eq!(outcome.term(), Ok(Term::Constant(Arc::new(Constant::Unit))));
@@ -1150,39 +1346,62 @@ fn values_used_twice_are_shared_instead_of_copied() {
     );
 
     // The same with a partial builtin application holding the value twice.
-    let double_partial = lam(app(
-        app(force(builtin(DefaultFunction::IfThenElse)), var(1)),
-        var(1),
-    ));
     let discarded = app(
-        lam(app(lam(unit_term()), chain(unit_term()))),
-        double_partial,
+        lam(app(lam(unit_term()), chain(LEVELS, unit_term()))),
+        double_partial(),
     );
     let outcome = program_of((1, 0, 0), discarded).eval(&costs, budget);
     assert_eq!(outcome.term(), Ok(Term::Constant(Arc::new(Constant::Unit))));
 
-    // Returned instead of discarded, the value discharges to a term that shares each level.
-    let returned = app(lam(chain(constr(0, vec![]))), double_constr);
-    let outcome = program_of((1, 1, 0), returned).eval(&costs, budget);
-    let result = outcome.term().expect("doubling evaluates");
-    let mut cursor = &result;
-    for level in 0..LEVELS {
-        let Term::Constr { tag: 0, fields } = cursor else {
-            panic!("level {level}: expected a constructor");
-        };
-        let [left, right] = fields.as_slice() else {
-            panic!("level {level}: expected two fields");
-        };
-        // The innermost level holds two empty constructors, which have nothing to share.
-        assert!(
-            level + 1 == LEVELS || Arc::ptr_eq(left, right),
-            "level {level} is not shared"
-        );
-        assert_eq!(**right, **left);
-        cursor = left;
+    // Returned instead of discarded, each value discharges to a term that shares each
+    // level. A few levels come first, so that a discharge that copies fails on them.
+    for levels in [3, LEVELS] {
+        let returned = app(lam(chain(levels, constr(0, vec![]))), double_constr());
+        let outcome = program_of((1, 1, 0), returned).eval(&costs, budget);
+        let result = outcome.term().expect("doubling evaluates");
+        let mut cursor = &result;
+        for level in 0..levels {
+            let Term::Constr { tag: 0, fields } = cursor else {
+                panic!("level {level}: expected a constructor");
+            };
+            let [left, right] = fields.as_slice() else {
+                panic!("level {level}: expected two fields");
+            };
+            // The innermost level holds two empty constructors, which have nothing to share.
+            assert!(
+                level + 1 == levels || Arc::ptr_eq(left, right),
+                "level {level} is not shared"
+            );
+            assert_eq!(**right, **left);
+            cursor = left;
+        }
+        assert_eq!(*cursor, *constr(0, vec![]));
+
+        let returned = app(lam(chain(levels, unit_term())), double_partial());
+        let outcome = program_of((1, 0, 0), returned).eval(&costs, budget);
+        let result = outcome.term().expect("doubling evaluates");
+        let if_then_else = force(builtin(DefaultFunction::IfThenElse));
+        let mut cursor = &result;
+        for level in 0..levels {
+            let Term::Apply { function, argument } = cursor else {
+                panic!("level {level}: expected an application");
+            };
+            let right = argument;
+            let Term::Apply { function, argument } = &**function else {
+                panic!("level {level}: expected two arguments");
+            };
+            let left = argument;
+            assert_eq!(*function, if_then_else);
+            // The innermost level holds two unit constants, which have nothing to share.
+            assert!(
+                level + 1 == levels || Arc::ptr_eq(left, right),
+                "level {level} is not shared"
+            );
+            assert_eq!(**right, **left);
+            cursor = left;
+        }
+        assert_eq!(*cursor, *unit_term());
     }
-    assert_eq!(*cursor, *constr(0, vec![]));
-    drop(result);
 
     assert!(started.elapsed() < SHARING_TIME_BOUND);
 }
@@ -1249,7 +1468,13 @@ fn evaluation_returns_the_value_it_holds_and_builds_no_term() {
             units,
         ))));
         let term = app(app(app(fix(), go), list), lam(var(1)));
+        let discharges = discharge::DISCHARGES.get();
         let outcome = program_of((1, 1, 0), term).eval(&CostModel::unit(), ExBudget::MAX);
+        assert_eq!(
+            discharge::DISCHARGES.get(),
+            discharges,
+            "evaluation built a term"
+        );
         (outcome.result.expect("the walk evaluates"), body)
     };
 
@@ -1267,10 +1492,12 @@ fn evaluation_returns_the_value_it_holds_and_builds_no_term() {
     let (value, _) = run(2, 2);
     let identity = lam(var(1));
     let first = lam(app(Arc::clone(&identity), identity));
+    let discharges = discharge::DISCHARGES.get();
     assert_eq!(
         value.discharge(),
         Term::Lambda(app(Arc::clone(&first), first))
     );
+    assert_eq!(discharge::DISCHARGES.get(), discharges + 1);
 }
 
 #[test]
@@ -1313,6 +1540,29 @@ fn discharge_tells_apart_values_that_share_storage() {
             fields: vec![lam(int_term(1)), lam(int_term(2))],
         })
     );
+
+    // [(lam x (constr 0 (lam y x) (lam y y))) 1], and the same with `delay`: two closures
+    // over one environment, each with its own body.
+    for (term, expected) in [
+        (
+            constr(0, vec![lam(var(2)), lam(var(1))]),
+            vec![lam(int_term(1)), lam(var(1))],
+        ),
+        (
+            constr(0, vec![delay(var(1)), delay(constr(1, vec![var(1)]))]),
+            vec![delay(int_term(1)), delay(constr(1, vec![int_term(1)]))],
+        ),
+    ] {
+        let outcome = program_of((1, 1, 0), app(lam(term), int_term(1)))
+            .eval(&CostModel::unit(), ExBudget::MAX);
+        assert_eq!(
+            outcome.term(),
+            Ok(Term::Constr {
+                tag: 0,
+                fields: expected,
+            })
+        );
+    }
 
     // Values built over the same fields, arguments, body and environment that differ only
     // in tag, function, forces or kind.
@@ -1420,6 +1670,17 @@ fn case_on_a_list_passes_its_head_and_its_tail() {
         );
     }
 
+    // The head is the list's own first element, not a copy of it.
+    let outcome = program_of(
+        (1, 1, 0),
+        case(Arc::clone(&list), vec![Arc::clone(&take_head)]),
+    )
+    .eval(&costs, ExBudget::MAX);
+    let Ok(CekValue::Constant(head)) = &outcome.result else {
+        panic!("expected a constant, got {:?}", outcome.result);
+    };
+    assert!(Arc::ptr_eq(head, items.first().unwrap()));
+
     let tail = eval(case(
         Arc::clone(&list),
         vec![Arc::clone(&take_tail), unit_term()],
@@ -1471,6 +1732,39 @@ fn case_on_a_list_passes_its_head_and_its_tail() {
     ));
     assert!(matches!(
         eval(case(empty, vec![take_head, take_tail, unit_term()])),
+        Err(MachineError::CaseBuiltinError(_))
+    ));
+}
+
+#[test]
+fn case_on_a_pair_passes_its_two_parts() {
+    let costs = CostModel::unit();
+    let parts = [Arc::new(int_constant(1)), Arc::new(Constant::Bool(true))];
+    let pair = Arc::new(Term::Constant(Arc::new(Constant::Pair(
+        Arc::clone(&parts[0]),
+        Arc::clone(&parts[1]),
+    ))));
+
+    // case (con (pair integer bool) (1, True)) [(lam a (lam b <one of them>))]
+    for (picked, part) in [(2usize, &parts[0]), (1, &parts[1])] {
+        let branches = vec![lam(lam(var(picked)))];
+        let outcome =
+            program_of((1, 1, 0), case(Arc::clone(&pair), branches)).eval(&costs, ExBudget::MAX);
+        let Ok(CekValue::Constant(received)) = &outcome.result else {
+            panic!(
+                "variable {picked}: expected a constant, got {:?}",
+                outcome.result
+            );
+        };
+        // The part itself, not a copy of it.
+        assert!(Arc::ptr_eq(received, part), "variable {picked}");
+    }
+
+    // A pair has one constructor, so a second branch is an error.
+    let outcome = program_of((1, 1, 0), case(pair, vec![lam(lam(var(1))), unit_term()]))
+        .eval(&costs, ExBudget::MAX);
+    assert!(matches!(
+        outcome.result,
         Err(MachineError::CaseBuiltinError(_))
     ));
 }
