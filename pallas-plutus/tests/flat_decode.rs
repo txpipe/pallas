@@ -12,7 +12,7 @@ use pallas_plutus::uplc::flat::{
     decode_program, decode_program_unrestricted, decode_script,
 };
 use pallas_plutus::uplc::{
-    Constant, DefaultFunction, Language, Program, ProtocolVersion, Term, Type,
+    Constant, DefaultFunction, Language, Program, ProtocolVersion, Term, Type, Value,
 };
 use pallas_primitives::{BigInt, BoundedBytes, Constr, Int, PlutusData};
 
@@ -543,7 +543,7 @@ fn builtin_availability_matrix_matches_versions_table() {
 }
 
 #[test]
-fn constant_type_availability_bls_and_header_size() {
+fn constant_types_bls_and_header_size() {
     // Empty `array integer` constant: [7, 12, 0] + bit(false).
     let mut empty_array = FlatWriter::new();
     empty_array
@@ -562,30 +562,31 @@ fn constant_type_availability_bls_and_header_size() {
         .bit(false);
     let empty_value = empty_value.finish();
 
+    // SerialisedScript.hs (`checkConstant`) enforces only `maxHeaderSize`, with no
+    // per-(language, protocol) constant-type availability check.
     for lang in [Language::V1, Language::V2, Language::V3] {
-        for pv in [PV9, PV10] {
+        for pv in [PV9, PV10, PV11] {
             assert_eq!(
                 decode_program(&empty_array, lang, pv),
-                Err(DecodeError::UnavailableConstantType {
-                    ty: Type::Array(Arc::new(Type::Integer)),
-                    language: lang,
-                    protocol: pv,
+                Ok(Program {
+                    version: (1, 0, 0),
+                    term: Term::Constant(Arc::new(Constant::Array(
+                        Arc::new(Type::Integer),
+                        vec![]
+                    ))),
                 })
             );
             assert_eq!(
                 decode_program(&empty_value, lang, pv),
-                Err(DecodeError::UnavailableConstantType {
-                    ty: Type::Value,
-                    language: lang,
-                    protocol: pv,
+                Ok(Program {
+                    version: (1, 0, 0),
+                    term: Term::Constant(Arc::new(Constant::Value(Value::empty()))),
                 })
             );
         }
-        assert!(decode_program(&empty_array, lang, PV11).is_ok());
-        assert!(decode_program(&empty_value, lang, PV11).is_ok());
     }
 
-    // Type availability inside both halves of `pair`: `pair integer value` and `pair value integer`.
+    // `pair integer value` and `pair value integer` decode across all Conway PVs.
     let mut pair_int_val = FlatWriter::new();
     pair_int_val
         .version(1, 0, 0)
@@ -605,19 +606,18 @@ fn constant_type_availability_bls_and_header_size() {
     let pair_val_int = pair_val_int.finish();
 
     for flat in [&pair_int_val, &pair_val_int] {
-        assert_eq!(
-            decode_program(flat, Language::V3, PV10),
-            Err(DecodeError::UnavailableConstantType {
-                ty: Type::Value,
-                language: Language::V3,
-                protocol: PV10,
-            })
-        );
-        assert!(decode_program(flat, Language::V3, PV11).is_ok());
+        for lang in [Language::V1, Language::V2, Language::V3] {
+            for pv in [PV9, PV10, PV11] {
+                assert!(
+                    decode_program(flat, lang, pv).is_ok(),
+                    "pair with value should decode in {lang:?} @ {pv}"
+                );
+            }
+        }
     }
 
-    // Empty list of BLS12-381 G1/G2/MlResult:
-    // allowed in V3@PV9..=11 and V1/V2@PV11, rejected in V1/V2@PV9..=10.
+    // Empty list of BLS12-381 G1/G2/MlResult decodes cleanly in V1/V2/V3 at PV9, PV10, and PV11
+    // (both via `decode_program` and CBOR-wrapped `decode_script`).
     for (bls_tag, bls_ty) in [
         (9u8, Type::Bls12_381G1Element),
         (10u8, Type::Bls12_381G2Element),
@@ -630,42 +630,26 @@ fn constant_type_availability_bls_and_header_size() {
             .type_tags(&[7, 5, bls_tag])
             .bit(false);
         let empty_bls_list = empty_bls_list.finish();
+        let empty_bls_list_cbor = wrap_cbor_bytes(&empty_bls_list);
+        let expected_bls_list = Ok(Program {
+            version: (1, 0, 0),
+            term: Term::Constant(Arc::new(Constant::List(Arc::new(bls_ty.clone()), vec![]))),
+        });
 
         for lang in [Language::V1, Language::V2, Language::V3] {
             for pv in [PV9, PV10, PV11] {
-                let allowed = matches!(lang, Language::V3) || pv.major >= 11;
-                let res = decode_program(&empty_bls_list, lang, pv);
-                if allowed {
-                    assert_eq!(
-                        res,
-                        Ok(Program {
-                            version: (1, 0, 0),
-                            term: Term::Constant(Arc::new(Constant::List(
-                                Arc::new(bls_ty.clone()),
-                                vec![]
-                            ))),
-                        })
-                    );
-                } else {
-                    assert_eq!(
-                        res,
-                        Err(DecodeError::UnavailableConstantType {
-                            ty: bls_ty.clone(),
-                            language: lang,
-                            protocol: pv,
-                        })
-                    );
-                }
+                assert_eq!(decode_program(&empty_bls_list, lang, pv), expected_bls_list);
+                assert_eq!(
+                    decode_script(&empty_bls_list_cbor, lang, pv),
+                    expected_bls_list
+                );
             }
         }
 
         // Bare BLS constant and non-empty list of BLS are always unserialisable.
         let mut bare_bls = FlatWriter::new();
         bare_bls.version(1, 0, 0).bits(4, 4).type_tags(&[bls_tag]);
-        assert_eq!(
-            decode_program(&bare_bls.finish(), Language::V3, PV11),
-            Err(DecodeError::UnserialisableConstantType(bls_ty.clone()))
-        );
+        let bare_bls = bare_bls.finish();
 
         let mut nonempty_bls_list = FlatWriter::new();
         nonempty_bls_list
@@ -673,10 +657,20 @@ fn constant_type_availability_bls_and_header_size() {
             .bits(4, 4)
             .type_tags(&[7, 5, bls_tag])
             .bit(true);
-        assert_eq!(
-            decode_program(&nonempty_bls_list.finish(), Language::V3, PV11),
-            Err(DecodeError::UnserialisableConstantType(bls_ty.clone()))
-        );
+        let nonempty_bls_list = nonempty_bls_list.finish();
+
+        for lang in [Language::V1, Language::V2, Language::V3] {
+            for pv in [PV9, PV10, PV11] {
+                assert_eq!(
+                    decode_program(&bare_bls, lang, pv),
+                    Err(DecodeError::UnserialisableConstantType(bls_ty.clone()))
+                );
+                assert_eq!(
+                    decode_program(&nonempty_bls_list, lang, pv),
+                    Err(DecodeError::UnserialisableConstantType(bls_ty.clone()))
+                );
+            }
+        }
     }
 
     // Type header size limit (`MAX_TYPE_HEADER_SIZE = 32`). A well-formed header has
@@ -693,7 +687,7 @@ fn constant_type_availability_bls_and_header_size() {
         .bits(4, 4)
         .type_tags(&tags_31)
         .bit(false);
-    assert!(decode_program(&w31.finish(), Language::V3, PV11).is_ok());
+    let flat_31 = w31.finish();
 
     let mut tags_33 = Vec::new();
     for _ in 0..16 {
@@ -706,13 +700,20 @@ fn constant_type_availability_bls_and_header_size() {
         .bits(4, 4)
         .type_tags(&tags_33)
         .bit(false);
-    assert_eq!(
-        decode_program(&w33.finish(), Language::V3, PV11),
-        Err(DecodeError::TypeHeaderTooLarge {
-            size: 33,
-            max: MAX_TYPE_HEADER_SIZE,
-        })
-    );
+    let flat_33 = w33.finish();
+
+    for lang in [Language::V1, Language::V2, Language::V3] {
+        for pv in [PV9, PV10, PV11] {
+            assert!(decode_program(&flat_31, lang, pv).is_ok());
+            assert_eq!(
+                decode_program(&flat_33, lang, pv),
+                Err(DecodeError::TypeHeaderTooLarge {
+                    size: 33,
+                    max: MAX_TYPE_HEADER_SIZE,
+                })
+            );
+        }
+    }
 
     // Invalid type tag sequences.
     for bad_tags in [
