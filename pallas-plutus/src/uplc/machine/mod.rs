@@ -624,6 +624,12 @@ enum Frame {
     },
     AwaitArg(CekValue),
     AwaitFunValue(CekValue),
+    /// The fields of a constructor value from `next` on, still to be passed to a `case`
+    /// branch. They are shared with the value, so the frame is the same size for any count.
+    AwaitFunFields {
+        fields: CekValues,
+        next: usize,
+    },
     Force,
     Constr {
         term: Arc<Term>,
@@ -673,6 +679,12 @@ fn eval_with_config(
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Most frames the stack has held between two transitions on this thread.
+    static PEAK_FRAMES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn run_cek(
     root: Arc<Term>,
     case_mode: CaseConstantMode,
@@ -688,6 +700,9 @@ fn run_cek(
     };
 
     loop {
+        #[cfg(test)]
+        PEAK_FRAMES.set(PEAK_FRAMES.get().max(stack.len()));
+
         state = match state {
             State::Compute { term, env } => match &*term {
                 Term::Var(index) => {
@@ -783,6 +798,16 @@ fn run_cek(
                 Some(Frame::AwaitFunValue(arg)) => {
                     apply_value(value, arg, costs, budget, logs, table)?
                 }
+                Some(Frame::AwaitFunFields { fields, next }) => {
+                    let arg = fields[next].clone();
+                    if next + 1 < fields.len() {
+                        stack.push(Frame::AwaitFunFields {
+                            fields,
+                            next: next + 1,
+                        });
+                    }
+                    apply_value(value, arg, costs, budget, logs, table)?
+                }
                 Some(Frame::Constr {
                     term,
                     env,
@@ -829,8 +854,11 @@ fn run_cek(
                                 });
                             };
                             let branch = Arc::clone(branch);
-                            for field in fields.iter().rev() {
-                                stack.push(Frame::AwaitFunValue(field.clone()));
+                            if !fields.is_empty() {
+                                stack.push(Frame::AwaitFunFields {
+                                    fields: fields.clone(),
+                                    next: 0,
+                                });
                             }
                             State::Compute { term: branch, env }
                         }

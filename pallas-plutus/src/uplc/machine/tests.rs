@@ -1798,6 +1798,88 @@ fn case_applies_constructor_fields_in_declaration_order() {
 }
 
 #[test]
+fn case_on_a_constructor_holds_its_fields_in_one_frame() {
+    let (costs, _) = ledger_sized_costs();
+    // The outcome, and the most frames the machine's stack held.
+    let eval = |term: Arc<Term>, budget: ExBudget| {
+        PEAK_FRAMES.set(0);
+        let outcome = program_of((1, 1, 0), term).eval(&costs, budget);
+        (outcome, PEAK_FRAMES.get())
+    };
+
+    // case (constr 0 () .. ()) [(lam .. (lam ()))]
+    for fields in [1usize, 2, 1_000] {
+        let mut branch = unit_term();
+        for _ in 0..fields {
+            branch = lam(branch);
+        }
+        let term = case(constr(0, vec![unit_term(); fields]), vec![branch]);
+        let (outcome, peak) = eval(term, ExBudget::MAX);
+        assert_eq!(outcome.term(), Ok(Term::Constant(Arc::new(Constant::Unit))));
+        // The `case` with the `constr` under it, and after them the fields alone.
+        assert_eq!(peak, 2, "{fields} fields");
+    }
+
+    // [(lam x [(lam s [s s]) (lam s (case x [[s s]]))]) (constr 0 () .. ())] never returns:
+    // each round takes five steps and leaves the fields of `x` waiting for their branch.
+    let round = || app(var(1), var(1));
+    let term = app(
+        lam(app(lam(round()), lam(case(var(2), vec![round()])))),
+        constr(0, vec![unit_term(); 1_000]),
+    );
+    let step = costs.machine.case;
+    let (outcome, peak) = eval(term, step.saturating_mul(5_000));
+    assert_eq!(outcome.term(), Err(MachineError::OutOfBudget));
+    let rounds = usize::try_from(outcome.spent.mem / step.mem / 5).unwrap();
+    // One frame for each round, and the one of the `case` being evaluated.
+    assert!(peak <= rounds + 1, "{peak} frames in {rounds} rounds");
+}
+
+#[test]
+fn case_shares_the_fields_it_is_still_to_pass_with_the_constructor_value() {
+    // Logs how many references there are to the storage of its argument's fields.
+    fn count_field_references(
+        ctx: &mut BuiltinContext<'_>,
+        args: Vec<CekValue>,
+    ) -> Result<CekValue, MachineError> {
+        let CekValue::Constr { fields, .. } = &args[0] else {
+            return Err(MachineError::UnliftingError("expected constr".into()));
+        };
+        let references = fields.0.as_ref().map_or(0, Arc::strong_count);
+        ctx.log(references.to_string());
+        // (lam a (lam b ())), for the two fields.
+        Ok(CekValue::Lambda {
+            body: lam(unit_term()),
+            env: Env::empty(),
+        })
+    }
+
+    let mut table = BUILTIN_TABLE;
+    table[DefaultFunction::Sha2_256.tag() as usize] = count_field_references;
+
+    // [(lam x <body>) (constr 0 () ())], returning what the builtin logged.
+    let references = |body: Arc<Term>| {
+        let term = app(lam(body), constr(0, vec![unit_term(), unit_term()]));
+        let outcome = eval_with_config(
+            &program_of((1, 1, 0), term),
+            &CostModel::unit(),
+            ExBudget::MAX,
+            DEFAULT_SLIPPAGE,
+            &table,
+        );
+        assert!(outcome.result.is_ok(), "{:?}", outcome.result);
+        outcome.logs
+    };
+    let probe = || app(builtin(DefaultFunction::Sha2_256), var(1));
+
+    // [(builtin sha2_256) x]: the binding of `x` is gone, and the argument is the only one.
+    assert_eq!(references(probe()), ["1"]);
+    // (case x [[(builtin sha2_256) x]]): the branch is computed while the fields of `x` wait
+    // to be passed to it, and they wait in the storage the value has.
+    assert_eq!(references(case(var(1), vec![probe()])), ["2"]);
+}
+
+#[test]
 fn case_on_a_list_passes_its_head_and_its_tail() {
     let costs = CostModel::unit();
     let integers = Arc::new(Type::Integer);
