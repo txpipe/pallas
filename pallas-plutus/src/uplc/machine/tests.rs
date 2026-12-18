@@ -1189,21 +1189,21 @@ fn debug_text_of_closures_is_cut_at_the_size_limit() {
             env: Env::empty(),
         },
     ];
-    for closure in &closures {
+    for closure in closures {
         let text = format!("{closure:?}");
         assert_eq!(text.len(), DEBUG_LIMIT + 2);
         assert!(text.ends_with(".."));
-    }
 
-    // Closures held by another value are cut by that value's limit.
-    let holder = CekValue::Constr {
-        tag: 0,
-        fields: closures.to_vec().into(),
-    };
-    let text = format!("{holder:?}");
-    assert!(text.starts_with("Constr { tag: 0, fields: [Delay { body: Force(Force("));
-    assert_eq!(text.len(), DEBUG_LIMIT + 2);
-    assert!(text.ends_with(".."));
+        // Held by another value, the closure is cut by that value's limit.
+        let holder = CekValue::Constr {
+            tag: 0,
+            fields: vec![closure].into(),
+        };
+        let text = format!("{holder:?}");
+        assert!(text.starts_with("Constr { tag: 0, fields: ["));
+        assert_eq!(text.len(), DEBUG_LIMIT + 2);
+        assert!(text.ends_with(".."));
+    }
 }
 
 #[test]
@@ -1409,6 +1409,56 @@ fn closures_over_one_environment_at_every_level_are_dropped_on_2mib_stack() {
 
         // Bound and never used: evaluation drops it.
         let unused = app(lam(unit_term()), doubled);
+        let outcome = program_of((1, 1, 0), unused).eval(&costs, budget);
+        assert_eq!(outcome.term(), Ok(Term::Constant(Arc::new(Constant::Unit))));
+    });
+}
+
+#[test]
+fn values_bound_behind_newer_bindings_at_every_level_are_dropped_on_2mib_stack() {
+    const DEPTH: usize = 100_000;
+
+    // Built directly: each level is a closure over four bindings, the oldest of them the
+    // level below, which the environment holds in a child of the tree of its second node.
+    run_on_2mib_stack(|| {
+        let mut value = CekValue::constant(Constant::Unit);
+        for _ in 0..DEPTH {
+            let mut env = Env::empty().cons(value);
+            for _ in 0..3 {
+                env = env.cons(CekValue::constant(Constant::Unit));
+            }
+            value = CekValue::Lambda { body: var(4), env };
+        }
+        let copy = value.clone();
+        drop(value);
+        drop(copy);
+    });
+
+    // Built by a script: [[cN [cN (lam x [(lam a [(lam b [(lam c (delay x)) ()]) ()]) ()])]]
+    // (constr 0)], which for this N takes most of a transaction's budget.
+    run_on_2mib_stack(|| {
+        const N: usize = 100;
+        let (costs, budget) = ledger_sized_costs();
+        let bind = |body: Arc<Term>| app(lam(body), unit_term());
+        let wrap = lam(bind(bind(bind(delay(var(4))))));
+        let wrapped = app(app(church(N), app(church(N), wrap)), constr(0, vec![]));
+
+        // Returned: the outcome holds the value.
+        let outcome = program_of((1, 1, 0), Arc::clone(&wrapped)).eval(&costs, budget);
+        let mut cursor = outcome
+            .result
+            .as_ref()
+            .expect("the wrapping fits the budget");
+        let mut depth = 0usize;
+        while let CekValue::Delay { env, .. } = cursor {
+            depth += 1;
+            cursor = env.get(4).expect("the closure binds the level below");
+        }
+        assert_eq!(depth, N * N);
+        drop(outcome);
+
+        // Bound and never used: evaluation drops it.
+        let unused = app(lam(unit_term()), wrapped);
         let outcome = program_of((1, 1, 0), unused).eval(&costs, budget);
         assert_eq!(outcome.term(), Ok(Term::Constant(Arc::new(Constant::Unit))));
     });
