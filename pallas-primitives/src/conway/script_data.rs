@@ -63,6 +63,14 @@ pub struct ScriptData<'b> {
 }
 
 impl ScriptData<'_> {
+    /// Hash the script data, encoding the redeemers with Pallas' encoder.
+    ///
+    /// `redeemers` holds decoded values, so this hash only matches a tx whose
+    /// redeemers were encoded the way Pallas encodes them, as in a tx Pallas
+    /// built. A map of redeemers, for example, is encoded sorted by key. To
+    /// check the `script_data_hash` of a tx that was decoded, use
+    /// [`ScriptData::hash_for`], which hashes the redeemers as they appear in
+    /// the tx.
     pub fn hash(&self) -> pallas_crypto::hash::Hash<32> {
         let mut buf = vec![];
 
@@ -109,6 +117,50 @@ impl<'b> ScriptData<'b> {
             datums,
             language_views,
         })
+    }
+
+    /// Compute the script data hash of `witness` over its redeemers and datums
+    /// as they appear in the tx.
+    ///
+    /// The ledger hashes the bytes of the redeemers and datums in the witness
+    /// set, not a re-encoding of them, so this is the hash to compare with the
+    /// `script_data_hash` of a decoded tx. A redeemer or datum built in code
+    /// rather than decoded is encoded with Pallas' encoder.
+    ///
+    /// It returns `None`, and uses the language views, under the same rules as
+    /// [`ScriptData::build_for`].
+    pub fn hash_for(
+        witness: &WitnessSet<'b>,
+        language_views_opt: &Option<LanguageViews>,
+    ) -> Option<pallas_crypto::hash::Hash<32>> {
+        let redeemers = witness.redeemer.as_ref();
+        let datums = witness.plutus_data.as_ref();
+
+        if redeemers.is_none() && datums.is_none() {
+            return None;
+        }
+
+        // `KeepRaw` encodes as the bytes it was decoded from.
+        let mut buf = vec![];
+
+        if let Some(redeemers) = redeemers {
+            minicbor::encode(redeemers, &mut buf).unwrap(); // infallible
+        } else {
+            buf.push(0xa0);
+        }
+
+        if let Some(datums) = datums {
+            minicbor::encode(datums, &mut buf).unwrap(); // infallible
+        }
+
+        match (redeemers, language_views_opt) {
+            (Some(_), Some(language_views)) => {
+                minicbor::encode(language_views, &mut buf).unwrap(); // infallible
+            }
+            _ => buf.push(0xa0),
+        }
+
+        Some(pallas_crypto::hash::Hasher::<256>::hash(&buf))
     }
 }
 
@@ -227,6 +279,9 @@ mod tests {
         let expected = tx.transaction_body.script_data_hash.unwrap();
 
         assert_eq!(obtained, expected);
+
+        let from_tx_bytes = ScriptData::hash_for(&witness, language_views_opt);
+        assert_eq!(from_tx_bytes, Some(expected));
     }
 
     #[test]
@@ -234,5 +289,71 @@ mod tests {
         for (bytes, language_views_opt) in TEST_VECTORS.iter() {
             assert_script_data_hash_matches(bytes, language_views_opt);
         }
+    }
+
+    /// The PlutusV3 cost model of preprod in epoch 313, which holds block
+    /// 5183974.
+    static PREPROD_313_COST_MODEL_PLUTUS_V3: LazyLock<Vec<i64>> = LazyLock::new(|| {
+        include_str!("../../../test_data/preprod-epoch-313-cost-model-plutus-v3.txt")
+            .trim()
+            .split(',')
+            .map(|x| x.trim().parse().unwrap())
+            .collect()
+    });
+
+    /// The txs of preprod block 5183974 that run a PlutusV3 script, by index.
+    /// The redeemers of 17, 19 and 22 are a map whose keys are not in the
+    /// order Pallas encodes them in; the redeemers of 6 are.
+    const PREPROD_5183974_PLUTUS_V3_TXS: [usize; 4] = [6, 17, 19, 22];
+
+    #[test]
+    fn hash_for_uses_the_redeemers_as_they_appear_in_the_tx() {
+        let bytes =
+            hex::decode(include_str!("../../../test_data/preprod-5183974.block").trim()).unwrap();
+        let (_, block): (u16, crate::conway::Block) =
+            pallas_codec::minicbor::decode(&bytes).unwrap();
+
+        let language_views = Some(LanguageViews::from_iter([(
+            2,
+            PREPROD_313_COST_MODEL_PLUTUS_V3.clone(),
+        )]));
+
+        for index in PREPROD_5183974_PLUTUS_V3_TXS {
+            let witness = &block.transaction_witness_sets[index];
+            let expected = block.transaction_bodies[index].script_data_hash;
+            assert!(expected.is_some(), "tx {index} has no script_data_hash");
+
+            assert_eq!(
+                ScriptData::hash_for(witness, &language_views),
+                expected,
+                "tx {index}",
+            );
+        }
+    }
+
+    #[test]
+    fn hash_re_encodes_the_redeemers() {
+        let bytes =
+            hex::decode(include_str!("../../../test_data/preprod-5183974.block").trim()).unwrap();
+        let (_, block): (u16, crate::conway::Block) =
+            pallas_codec::minicbor::decode(&bytes).unwrap();
+
+        let language_views = Some(LanguageViews::from_iter([(
+            2,
+            PREPROD_313_COST_MODEL_PLUTUS_V3.clone(),
+        )]));
+
+        // Tx 17 is on chain with this hash, but `hash` re-encodes its
+        // redeemers in a different order, so it misses it.
+        let witness = &block.transaction_witness_sets[17];
+        let redeemers = witness.redeemer.as_ref().unwrap();
+        let re_encoded = pallas_codec::minicbor::to_vec(redeemers.clone().unwrap()).unwrap();
+        assert_ne!(redeemers.raw_cbor(), re_encoded.as_slice());
+
+        let built = ScriptData::build_for(witness, &language_views).unwrap();
+        assert_ne!(
+            Some(built.hash()),
+            block.transaction_bodies[17].script_data_hash
+        );
     }
 }
