@@ -955,17 +955,43 @@ fn apply_data_wraps_program_in_left_associative_applications() {
 fn builtin_table_covers_every_default_function_and_seam_supports_costs_logs_and_variants() {
     assert_eq!(BUILTIN_TABLE.len(), DefaultFunction::ALL.len());
 
-    // Every default entry reports BuiltinNotImplemented for its exact DefaultFunction.
+    // Implemented slots reject ill-typed dummy arguments with UnliftingError; remaining
+    // entries still report BuiltinNotImplemented for their exact DefaultFunction.
     let costs = CostModel::unit();
     for &fun in DefaultFunction::ALL {
         let mut tracker = BudgetTracker::new(&costs.machine, ExBudget::MAX, DEFAULT_SLIPPAGE);
         let mut logs = Vec::new();
         let mut ctx = BuiltinContext::new(&costs, &mut tracker, &mut logs);
-        assert_eq!(
-            lookup_builtin(fun)(&mut ctx, Vec::new()).unwrap_err(),
-            MachineError::BuiltinNotImplemented(fun),
-            "slot mismatch for {fun}"
-        );
+        let args = vec![CekValue::constant(Constant::Unit); fun.arity()];
+        let err = lookup_builtin(fun)(&mut ctx, args).unwrap_err();
+        match fun {
+            DefaultFunction::IntegerToByteString
+            | DefaultFunction::ByteStringToInteger
+            | DefaultFunction::AndByteString
+            | DefaultFunction::OrByteString
+            | DefaultFunction::XorByteString
+            | DefaultFunction::ComplementByteString
+            | DefaultFunction::ReadBit
+            | DefaultFunction::WriteBits
+            | DefaultFunction::ReplicateByte
+            | DefaultFunction::ShiftByteString
+            | DefaultFunction::RotateByteString
+            | DefaultFunction::CountSetBits
+            | DefaultFunction::FindFirstSetBit
+            | DefaultFunction::ExpModInteger => {
+                assert!(
+                    matches!(err, MachineError::UnliftingError(_)),
+                    "expected UnliftingError for implemented builtin {fun}, got {err:?}"
+                );
+            }
+            _ => {
+                assert_eq!(
+                    err,
+                    MachineError::BuiltinNotImplemented(fun),
+                    "slot mismatch for {fun}"
+                );
+            }
+        }
     }
 
     // Exercise the seam with custom mock implementations (logging, costing, semantics, out-of-budget).
