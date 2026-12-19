@@ -72,7 +72,8 @@ fn assert_value_invariants(v: &Value) {
     let mut negs = 0usize;
     let mut prev_c: Option<&[u8]> = None;
 
-    for (c, inner) in v.as_map() {
+    let map = v.to_map();
+    for (c, inner) in &map {
         assert!(c.len() <= Value::MAX_KEY_LEN);
         if let Some(prev) = prev_c {
             assert!(prev < c.as_slice());
@@ -95,6 +96,7 @@ fn assert_value_invariants(v: &Value) {
             }
         }
     }
+    assert_eq!(v.outer_size(), map.len());
     assert_eq!(v.total_size(), total);
     assert_eq!(v.max_inner_size(), max_inner);
     assert_eq!(v.negative_count(), negs);
@@ -326,7 +328,7 @@ proptest! {
         assert_eq!(count, Constant::Integer(IBig::from(v.total_size())));
 
         let pols = eval_ok(&costs, DefaultFunction::Policies, vec![Constant::Value(v.clone())]);
-        let expected_pols = bytes_list(v.as_map().keys().cloned().collect());
+        let expected_pols = bytes_list(v.to_map().into_keys().collect());
         assert_eq!(pols, expected_pols);
     }
 
@@ -492,7 +494,7 @@ fn scale_value_handles_two_pow_127_and_empty_value() {
         DefaultFunction::ScaleValue,
         vec![Constant::Integer(pow127.clone()), Constant::Value(neg_one)],
     ));
-    assert_eq!(scaled.as_map()[b"p".as_slice()][b"t".as_slice()], i128::MIN);
+    assert_eq!(scaled.get(b"p", b"t"), Some(i128::MIN));
     assert_eq!(scaled.negative_count(), 1);
 
     let pos_one = build_value(&[(b"p", &[(b"t", 1)])]);
@@ -636,7 +638,7 @@ fn un_value_data_edge_cases() {
             PlutusData::BigInt(BigInt::BigNInt(BoundedBytes::from(vec![]))),
         ))],
     ));
-    assert_eq!(v_neg1.as_map()[b"p".as_slice()][b"t".as_slice()], -1);
+    assert_eq!(v_neg1.get(b"p", b"t"), Some(-1));
 
     let v_pos1 = expect_value(eval_ok(
         &costs,
@@ -647,7 +649,7 @@ fn un_value_data_edge_cases() {
             PlutusData::BigInt(BigInt::BigUInt(BoundedBytes::from(vec![0, 0, 1]))),
         ))],
     ));
-    assert_eq!(v_pos1.as_map()[b"p".as_slice()][b"t".as_slice()], 1);
+    assert_eq!(v_pos1.get(b"p", b"t"), Some(1));
 
     let bad_cases = vec![
         PlutusData::Array(MaybeIndefArray::Def(vec![])),

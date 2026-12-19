@@ -675,7 +675,7 @@ pub fn value_total_size(value: &Value) -> i64 {
 /// Number of currency policies in a `Value` (`ValueOuterSize`).
 #[inline]
 pub fn value_outer_size(value: &Value) -> i64 {
-    usize_to_sat_i64(value.as_map().len())
+    usize_to_sat_i64(value.outer_size())
 }
 
 /// Depth of the outer policy map of a `Value` (`ValueOuterDepth`).
@@ -683,7 +683,7 @@ pub fn value_outer_size(value: &Value) -> i64 {
 /// Empty values measure `1`, non-empty values measure `floor(log2(outer_size)) + 1`.
 #[inline]
 pub fn value_outer_depth(value: &Value) -> i64 {
-    let outer = value.as_map().len();
+    let outer = value.outer_size();
     if outer > 0 { log2_plus_one(outer) } else { 1 }
 }
 
@@ -693,7 +693,7 @@ pub fn value_outer_depth(value: &Value) -> i64 {
 /// `log(n) = floor(log2(n)) + 1` for `n > 0` and `0` for `n == 0`.
 #[inline]
 pub fn value_max_depth(value: &Value) -> i64 {
-    let outer = value.as_map().len();
+    let outer = value.outer_size();
     let max_inner = value.max_inner_size();
     let log_outer = if outer > 0 { log2_plus_one(outer) } else { 0 };
     let log_inner = if max_inner > 0 {
