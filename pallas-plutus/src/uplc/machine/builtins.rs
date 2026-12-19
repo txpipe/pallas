@@ -3,6 +3,8 @@
 //! Each [`DefaultFunction`] maps to one [`BuiltinFn`] entry in [`BUILTIN_TABLE`]
 //! indexed by its 7-bit flat tag (`DefaultFunction::tag`).
 
+mod value;
+
 use crate::uplc::DefaultFunction;
 use crate::uplc::cost::{BuiltinCosts, CostModel, ExBudget, SemanticsVariant};
 
@@ -184,19 +186,19 @@ pub const BUILTIN_TABLE: BuiltinTable = [
     unimplemented_builtin::<{ DefaultFunction::IndexArray as u8 }>,
     unimplemented_builtin::<{ DefaultFunction::Bls12_381G1MultiScalarMul as u8 }>,
     unimplemented_builtin::<{ DefaultFunction::Bls12_381G2MultiScalarMul as u8 }>,
-    unimplemented_builtin::<{ DefaultFunction::InsertCoin as u8 }>,
-    unimplemented_builtin::<{ DefaultFunction::LookupCoin as u8 }>,
-    unimplemented_builtin::<{ DefaultFunction::UnionValue as u8 }>,
-    unimplemented_builtin::<{ DefaultFunction::ValueContains as u8 }>,
-    unimplemented_builtin::<{ DefaultFunction::ValueData as u8 }>,
-    unimplemented_builtin::<{ DefaultFunction::UnValueData as u8 }>,
-    unimplemented_builtin::<{ DefaultFunction::ScaleValue as u8 }>,
+    value::insert_coin,
+    value::lookup_coin,
+    value::union_value,
+    value::value_contains,
+    value::value_data,
+    value::un_value_data,
+    value::scale_value,
     // Batch 7: MultiIndexArray and Value policy operations (101..=105)
     unimplemented_builtin::<{ DefaultFunction::MultiIndexArray as u8 }>,
-    unimplemented_builtin::<{ DefaultFunction::Policies as u8 }>,
-    unimplemented_builtin::<{ DefaultFunction::AssetCount as u8 }>,
-    unimplemented_builtin::<{ DefaultFunction::KeepPolicies as u8 }>,
-    unimplemented_builtin::<{ DefaultFunction::DropPolicies as u8 }>,
+    value::policies,
+    value::asset_count,
+    value::keep_policies,
+    value::drop_policies,
 ];
 
 /// Looks up the runtime function for `fun` in [`BUILTIN_TABLE`].
