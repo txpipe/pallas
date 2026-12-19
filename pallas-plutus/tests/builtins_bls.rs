@@ -743,6 +743,149 @@ fn multi_scalar_mul_matches_conformance_vectors_and_bounds() {
 }
 
 #[test]
+fn g2_multi_scalar_mul_nonempty_expected_values_and_mismatched_lengths() {
+    let base_costs = default_cost_model_for_testing();
+    let g2 = Bls12_381G2Element::generator();
+    let g2_2 = Bls12_381G2Element::from(g2.as_point().scalar_mul(&[2]));
+    let g2_4 = Bls12_381G2Element::from(g2.as_point().scalar_mul(&[4]));
+
+    // Nonempty identity/generator regression.
+    let out_id = expect_g2(eval_builtin(
+        &base_costs,
+        ExBudget::MAX,
+        DefaultFunction::Bls12_381G2MultiScalarMul,
+        vec![
+            list_int_con(vec![IBig::from(1i64)]),
+            list_g2_con(vec![g2.clone()]),
+        ],
+    ));
+    assert_eq!(out_id, g2);
+    assert_ne!(out_id, Bls12_381G2Element::zero());
+
+    // Nonempty signed-scalar regression: 2*G2 - 5*(2*G2) + 3*(4*G2) = 4*G2.
+    let signed_scalars = vec![IBig::from(2i64), IBig::from(-5i64), IBig::from(3i64)];
+    let signed_points = vec![g2.clone(), g2_2.clone(), g2_4.clone()];
+    let out_signed = expect_g2(eval_builtin(
+        &base_costs,
+        ExBudget::MAX,
+        DefaultFunction::Bls12_381G2MultiScalarMul,
+        vec![
+            list_int_con(signed_scalars.clone()),
+            list_g2_con(signed_points.clone()),
+        ],
+    ));
+    assert_eq!(out_signed, g2_4);
+    let mut naive_signed = Bls12_381G2Element::zero();
+    for (sc, pt) in signed_scalars.into_iter().zip(signed_points) {
+        let term = expect_g2(eval_builtin(
+            &base_costs,
+            ExBudget::MAX,
+            DefaultFunction::Bls12_381G2ScalarMul,
+            vec![int_con(sc), g2_con(pt)],
+        ));
+        naive_signed = expect_g2(eval_builtin(
+            &base_costs,
+            ExBudget::MAX,
+            DefaultFunction::Bls12_381G2Add,
+            vec![g2_con(naive_signed), g2_con(term)],
+        ));
+    }
+    assert_eq!(out_signed, naive_signed);
+
+    // Nonempty signed 512-byte boundary scalars.
+    let bound_scalars = vec![msm_ub(), msm_lb()];
+    let bound_points = vec![g2.clone(), g2_2.clone()];
+    let out_bound = expect_g2(eval_builtin(
+        &base_costs,
+        ExBudget::MAX,
+        DefaultFunction::Bls12_381G2MultiScalarMul,
+        vec![
+            list_int_con(bound_scalars.clone()),
+            list_g2_con(bound_points.clone()),
+        ],
+    ));
+    let mut naive_bound = Bls12_381G2Element::zero();
+    for (sc, pt) in bound_scalars.into_iter().zip(bound_points) {
+        let term = expect_g2(eval_builtin(
+            &base_costs,
+            ExBudget::MAX,
+            DefaultFunction::Bls12_381G2ScalarMul,
+            vec![int_con(sc), g2_con(pt)],
+        ));
+        naive_bound = expect_g2(eval_builtin(
+            &base_costs,
+            ExBudget::MAX,
+            DefaultFunction::Bls12_381G2Add,
+            vec![g2_con(naive_bound), g2_con(term)],
+        ));
+    }
+    assert_eq!(out_bound, naive_bound);
+    assert_ne!(out_bound, Bls12_381G2Element::zero());
+
+    // Differing list lengths: scalars.len() < points.len(); extra points are ignored.
+    let res_fewer_scalars = eval_builtin(
+        &base_costs,
+        ExBudget::MAX,
+        DefaultFunction::Bls12_381G2MultiScalarMul,
+        vec![
+            list_int_con(vec![IBig::from(2i64)]),
+            list_g2_con(vec![g2.clone(), g2.clone(), g2.clone(), g2.clone()]),
+        ],
+    );
+    let expected_spent_fewer =
+        machine_overhead_for_builtin(&base_costs, 2).saturating_add(expected_builtin_cost(
+            &base_costs,
+            DefaultFunction::Bls12_381G2MultiScalarMul,
+            &[1, 4],
+        ));
+    assert_eq!(res_fewer_scalars.spent, expected_spent_fewer);
+    assert_eq!(
+        expect_g2(res_fewer_scalars).as_point(),
+        &g2.as_point().scalar_mul(&[2])
+    );
+
+    // Differing list lengths: scalars.len() > points.len() with signed scalars; extra scalars are ignored.
+    let res_more_scalars = eval_builtin(
+        &base_costs,
+        ExBudget::MAX,
+        DefaultFunction::Bls12_381G2MultiScalarMul,
+        vec![
+            list_int_con(vec![IBig::from(-3i64), IBig::from(7i64), IBig::from(11i64)]),
+            list_g2_con(vec![g2.clone(), g2_2]),
+        ],
+    );
+    let expected_spent_more =
+        machine_overhead_for_builtin(&base_costs, 2).saturating_add(expected_builtin_cost(
+            &base_costs,
+            DefaultFunction::Bls12_381G2MultiScalarMul,
+            &[3, 2],
+        ));
+    assert_eq!(res_more_scalars.spent, expected_spent_more);
+    assert_eq!(
+        expect_g2(res_more_scalars).as_point(),
+        &g2.as_point().scalar_mul(&[11])
+    );
+
+    // Malformed point element past `min(scalars.len(), points.len())` is ignored.
+    let bad_tail = Constant::List(
+        Arc::new(Type::Bls12_381G2Element),
+        ConstantList::from(vec![
+            Constant::Bls12_381G2Element(g2.clone()),
+            Constant::Integer(IBig::from(99i64)),
+        ]),
+    );
+    assert_eq!(
+        expect_g2(eval_builtin(
+            &base_costs,
+            ExBudget::MAX,
+            DefaultFunction::Bls12_381G2MultiScalarMul,
+            vec![list_int_con(vec![IBig::from(1i64)]), con(bad_tail)],
+        )),
+        g2
+    );
+}
+
+#[test]
 fn unlifting_and_out_of_budget_errors() {
     let costs = default_cost_model_for_testing();
     let wrong_const = con(Constant::Unit);
@@ -1032,6 +1175,8 @@ proptest! {
         k in -100i64..=100i64,
         scalars in prop::collection::vec(-1000i64..=1000i64, 0..5),
         pts in prop::collection::vec(arb_g1(), 0..5),
+        scalars_g2 in prop::collection::vec(-1000i64..=1000i64, 0..5),
+        pts_g2 in prop::collection::vec(arb_g2(), 0..5),
     ) {
         let costs = default_cost_model_for_testing();
         let r = scalar_period();
@@ -1080,6 +1225,21 @@ proptest! {
             naive = expect_g1(eval_builtin(&costs, ExBudget::MAX, DefaultFunction::Bls12_381G1Add, vec![g1_con(naive), g1_con(term)]));
         }
         prop_assert_eq!(msm, naive);
+
+        // G2 multi-scalar multiplication equals naive sum (including differing lengths and signed scalars).
+        let ss_g2: Vec<IBig> = scalars_g2.iter().copied().map(IBig::from).collect();
+        let msm_g2 = expect_g2(eval_builtin(
+            &costs,
+            ExBudget::MAX,
+            DefaultFunction::Bls12_381G2MultiScalarMul,
+            vec![list_int_con(ss_g2.clone()), list_g2_con(pts_g2.clone())],
+        ));
+        let mut naive_g2 = Bls12_381G2Element::zero();
+        for (sc, pt) in ss_g2.into_iter().zip(pts_g2.into_iter()) {
+            let term = expect_g2(eval_builtin(&costs, ExBudget::MAX, DefaultFunction::Bls12_381G2ScalarMul, vec![int_con(sc), g2_con(pt)]));
+            naive_g2 = expect_g2(eval_builtin(&costs, ExBudget::MAX, DefaultFunction::Bls12_381G2Add, vec![g2_con(naive_g2), g2_con(term)]));
+        }
+        prop_assert_eq!(msm_g2, naive_g2);
 
         // G2 commutativity check.
         let q_ab = expect_g2(eval_builtin(&costs, ExBudget::MAX, DefaultFunction::Bls12_381G2Add, vec![g2_con(g2b.clone()), g2_con(Bls12_381G2Element::zero())]));
