@@ -10,14 +10,15 @@ pub mod flat;
 mod list;
 pub mod machine;
 mod traits;
+mod value;
 
 pub use builtin::{DefaultFunction, UnknownBuiltinName, UnknownBuiltinTag};
 pub use cost::{BuiltinCosts, CostModel, ExBudget, MachineCosts, SemanticsVariant};
 pub use flat::{DecodeError, decode_program, decode_script};
 pub use list::{ConstantList, ConstantListIter};
 pub use machine::{CekValue, EvalOutcome, MachineError};
+pub use value::Value;
 
-use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
 
@@ -197,45 +198,6 @@ impl Bls12_381MlResult {
     /// Returns the underlying opaque bytes.
     pub fn as_bytes(&self) -> &[u8] {
         &self.0
-    }
-}
-
-/// Built-in multi-asset `value` constant (CIP-153).
-///
-/// Maps currency identifiers (`<= 32` bytes) to maps of token identifiers
-/// (`<= 32` bytes) to non-zero signed 128-bit quantities, with no empty inner
-/// maps.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Value(BTreeMap<Vec<u8>, BTreeMap<Vec<u8>, i128>>);
-
-impl Value {
-    /// Maximum byte length of a currency or token identifier in a `Value`.
-    pub const MAX_KEY_LEN: usize = 32;
-
-    /// Creates an empty value (all quantities zero).
-    pub fn empty() -> Self {
-        Self(BTreeMap::new())
-    }
-
-    /// Returns `true` if the value contains no non-zero quantities.
-    pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
-
-    /// Returns the canonical nested map representation.
-    pub fn as_map(&self) -> &BTreeMap<Vec<u8>, BTreeMap<Vec<u8>, i128>> {
-        &self.0
-    }
-
-    pub(crate) fn from_validated_map(map: BTreeMap<Vec<u8>, BTreeMap<Vec<u8>, i128>>) -> Self {
-        debug_assert!(map.iter().all(|(currency, tokens)| {
-            currency.len() <= Self::MAX_KEY_LEN
-                && !tokens.is_empty()
-                && tokens
-                    .iter()
-                    .all(|(token, &qty)| token.len() <= Self::MAX_KEY_LEN && qty != 0)
-        }));
-        Self(map)
     }
 }
 
@@ -1230,12 +1192,12 @@ mod tests {
             Constant::Bls12_381MlResult(Bls12_381MlResult::from_bytes(vec![1, 3])),
         );
 
-        let mut tokens1 = BTreeMap::new();
+        let mut tokens1 = std::collections::BTreeMap::new();
         tokens1.insert(b"tok".to_vec(), 5);
-        let mut map1 = BTreeMap::new();
+        let mut map1 = std::collections::BTreeMap::new();
         map1.insert(b"pol".to_vec(), tokens1);
-        let val1 = Constant::Value(Value(map1.clone()));
-        let val1_copy = Constant::Value(Value(map1));
+        let val1 = Constant::Value(Value::from_validated_map(map1.clone()));
+        let val1_copy = Constant::Value(Value::from_validated_map(map1));
         assert_eq!(val1, val1_copy);
         assert_ne!(val1, Constant::Value(Value::empty()));
     }

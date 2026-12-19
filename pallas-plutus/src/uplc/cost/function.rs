@@ -2392,7 +2392,7 @@ mod tests {
             BTreeMap::from([(b"a".to_vec(), 1), (b"b".to_vec(), 2)]),
         );
         outer.insert(b"p2".to_vec(), BTreeMap::from([(b"c".to_vec(), 3)]));
-        let multi_policy_val = Value(outer); // reference ValueTotalSize: single chunk [3]
+        let multi_policy_val = Value::from_validated_map(outer); // reference ValueTotalSize: single chunk [3]
 
         let lin_sat = OneVariableLinear {
             intercept: -1,
