@@ -8,10 +8,12 @@
 //! and the built-in function seam.
 
 mod builtins;
+mod collections;
 mod discharge;
 mod env;
 
 pub use builtins::{BUILTIN_TABLE, BuiltinContext, BuiltinFn, BuiltinTable, lookup_builtin};
+pub(crate) use collections::plutus_data_eq;
 pub use env::Env;
 
 use std::fmt;
@@ -394,6 +396,7 @@ const STEP_KIND_COUNT: usize = 9;
 /// Restricting-mode budget tracker with slippage batching (`ExBudgetMode.restricting`
 /// and `StepCounter`).
 pub(super) struct BudgetTracker {
+    restricting: bool,
     initial_cpu: i128,
     initial_mem: i128,
     remaining_cpu: i128,
@@ -409,6 +412,7 @@ impl BudgetTracker {
         let initial_cpu = i128::from(budget.cpu);
         let initial_mem = i128::from(budget.mem);
         Self {
+            restricting: true,
             initial_cpu,
             initial_mem,
             remaining_cpu: initial_cpu,
@@ -430,11 +434,17 @@ impl BudgetTracker {
         }
     }
 
+    fn counting(costs: &MachineCosts, slippage: u8) -> Self {
+        let mut tracker = Self::new(costs, ExBudget::ZERO, slippage);
+        tracker.restricting = false;
+        tracker
+    }
+
     #[inline]
     pub(super) fn spend(&mut self, cost: ExBudget) -> Result<(), MachineError> {
         self.remaining_cpu -= i128::from(cost.cpu);
         self.remaining_mem -= i128::from(cost.mem);
-        if self.remaining_cpu < 0 || self.remaining_mem < 0 {
+        if self.restricting && (self.remaining_cpu < 0 || self.remaining_mem < 0) {
             return Err(MachineError::OutOfBudget);
         }
         Ok(())
@@ -465,7 +475,7 @@ impl BudgetTracker {
             }
         }
         self.pending_steps = 0;
-        if self.remaining_cpu < 0 || self.remaining_mem < 0 {
+        if self.restricting && (self.remaining_cpu < 0 || self.remaining_mem < 0) {
             return Err(MachineError::OutOfBudget);
         }
         Ok(())
@@ -652,14 +662,12 @@ enum State {
     Return(CekValue),
 }
 
-fn eval_with_config(
+fn eval_with_tracker(
     program: &Program,
     costs: &CostModel,
-    budget: ExBudget,
-    slippage: u8,
+    mut tracker: BudgetTracker,
     table: &BuiltinTable,
 ) -> EvalOutcome {
-    let mut tracker = BudgetTracker::new(&costs.machine, budget, slippage);
     let mut logs = Vec::new();
     let case_mode = case_constant_mode(costs.semantics, program.version);
     let root = Arc::new(program.term.clone());
@@ -675,6 +683,21 @@ fn eval_with_config(
         spent: tracker.spent(),
         logs,
     }
+}
+
+fn eval_with_config(
+    program: &Program,
+    costs: &CostModel,
+    budget: ExBudget,
+    slippage: u8,
+    table: &BuiltinTable,
+) -> EvalOutcome {
+    eval_with_tracker(
+        program,
+        costs,
+        BudgetTracker::new(&costs.machine, budget, slippage),
+        table,
+    )
 }
 
 #[cfg(test)]
@@ -968,6 +991,19 @@ impl Program {
     /// A successful outcome holds the final machine value, not a term.
     pub fn eval(&self, costs: &CostModel, budget: ExBudget) -> EvalOutcome {
         eval_with_config(self, costs, budget, DEFAULT_SLIPPAGE, &BUILTIN_TABLE)
+    }
+
+    /// Evaluates this program on the CEK machine in counting mode (`ExBudgetMode.counting`).
+    ///
+    /// Accumulates execution costs with saturating `i64` arithmetic without failing on budget
+    /// exhaustion.
+    pub fn eval_counting(&self, costs: &CostModel) -> EvalOutcome {
+        eval_with_tracker(
+            self,
+            costs,
+            BudgetTracker::counting(&costs.machine, DEFAULT_SLIPPAGE),
+            &BUILTIN_TABLE,
+        )
     }
 
     /// Applies a [`PlutusData`] argument to this program's root term.

@@ -711,7 +711,7 @@ impl PartialEq for Constant {
                     }
                 }
                 (Self::Data(a), Self::Data(b)) => {
-                    if a != b {
+                    if !super::machine::plutus_data_eq(a, b) {
                         return false;
                     }
                 }

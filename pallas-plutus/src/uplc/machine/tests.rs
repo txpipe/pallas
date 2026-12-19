@@ -955,9 +955,42 @@ fn apply_data_wraps_program_in_left_associative_applications() {
 fn builtin_table_covers_every_default_function_and_seam_supports_costs_logs_and_variants() {
     assert_eq!(BUILTIN_TABLE.len(), DefaultFunction::ALL.len());
 
-    // Every default entry reports BuiltinNotImplemented for its exact DefaultFunction.
+    // Every unimplemented default entry reports BuiltinNotImplemented for its exact DefaultFunction.
     let costs = CostModel::unit();
     for &fun in DefaultFunction::ALL {
+        if matches!(
+            fun,
+            DefaultFunction::FstPair
+                | DefaultFunction::SndPair
+                | DefaultFunction::ChooseList
+                | DefaultFunction::MkCons
+                | DefaultFunction::HeadList
+                | DefaultFunction::TailList
+                | DefaultFunction::NullList
+                | DefaultFunction::DropList
+                | DefaultFunction::LengthOfArray
+                | DefaultFunction::ListToArray
+                | DefaultFunction::IndexArray
+                | DefaultFunction::MultiIndexArray
+                | DefaultFunction::ChooseData
+                | DefaultFunction::ConstrData
+                | DefaultFunction::MapData
+                | DefaultFunction::ListData
+                | DefaultFunction::IData
+                | DefaultFunction::BData
+                | DefaultFunction::UnConstrData
+                | DefaultFunction::UnMapData
+                | DefaultFunction::UnListData
+                | DefaultFunction::UnIData
+                | DefaultFunction::UnBData
+                | DefaultFunction::EqualsData
+                | DefaultFunction::MkPairData
+                | DefaultFunction::MkNilData
+                | DefaultFunction::MkNilPairData
+                | DefaultFunction::SerialiseData
+        ) {
+            continue;
+        }
         let mut tracker = BudgetTracker::new(&costs.machine, ExBudget::MAX, DEFAULT_SLIPPAGE);
         let mut logs = Vec::new();
         let mut ctx = BuiltinContext::new(&costs, &mut tracker, &mut logs);
