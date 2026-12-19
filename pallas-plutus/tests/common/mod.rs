@@ -1,15 +1,75 @@
 //! Shared conformance fixture archive loader for `pallas-plutus` integration tests.
 
-use std::collections::BTreeMap;
-use std::fs::File;
+#![allow(dead_code)]
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, File};
 use std::io::Read;
 use std::path::Path;
 
 use flate2::read::GzDecoder;
+use pallas_plutus::uplc::cost::CostModelVariant;
+use pallas_plutus::uplc::{CostModel, SemanticsVariant};
 use tar::Archive;
 
 /// Relative path from `pallas-plutus/` to the pinned Plutus conformance archive.
 pub const CONFORMANCE_ARCHIVE: &str = "tests/data/conformance-1.73.0.0.tar.gz";
+
+/// Relative path from `pallas-plutus/` to the generated `defaultCostModelParamsForTesting`
+/// fixture (produced by `tests/data/update-cost-models.sh`).
+pub const DEFAULT_COST_MODEL_PARAMS_FILE: &str =
+    "tests/data/default-cost-model-params-1.73.0.0.txt";
+
+/// Semantics variant used by `plutus-conformance/haskell/Spec.hs` (`Default` = `G`).
+pub const CONFORMANCE_SEMANTICS_VARIANT: SemanticsVariant = SemanticsVariant::G;
+
+/// Loads the generated `defaultCostModelParamsForTesting` `(name, value)` pairs.
+pub fn load_default_cost_model_params_for_testing() -> Vec<(String, i64)> {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(DEFAULT_COST_MODEL_PARAMS_FILE);
+    let text = fs::read_to_string(&path)
+        .unwrap_or_else(|err| panic!("failed to read {}: {err}", path.display()));
+    let mut seen = BTreeSet::new();
+    let mut params = Vec::new();
+    for (idx, raw_line) in text.lines().enumerate() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let (name, raw_value) = line
+            .split_once(' ')
+            .unwrap_or_else(|| panic!("{}:{}: expected `<name> <value>`", path.display(), idx + 1));
+        assert!(
+            seen.insert(name.to_owned()),
+            "{}:{}: duplicate parameter `{name}`",
+            path.display(),
+            idx + 1
+        );
+        let value: i64 = raw_value.parse().unwrap_or_else(|err| {
+            panic!(
+                "{}:{}: invalid i64 `{raw_value}` for `{name}`: {err}",
+                path.display(),
+                idx + 1
+            )
+        });
+        params.push((name.to_owned(), value));
+    }
+    params
+}
+
+/// Builds the reference testing `CostModel` (`defaultCostModelParamsForTesting` with
+/// [`CONFORMANCE_SEMANTICS_VARIANT`]).
+pub fn default_cost_model_for_testing() -> CostModel {
+    let params = load_default_cost_model_params_for_testing();
+    let variant: CostModelVariant = CONFORMANCE_SEMANTICS_VARIANT.cost_model_variant();
+    let model = CostModel::from_named_params(variant, params.iter().map(|(k, v)| (k.as_str(), *v)))
+        .expect("generated testing cost model parameters must be valid")
+        .with_semantics(CONFORMANCE_SEMANTICS_VARIANT);
+    assert!(
+        model.builtins.is_complete(),
+        "testing cost model must populate every builtin"
+    );
+    model
+}
 
 /// Expected outcome recorded in a `<case>.flat.expected` golden file.
 #[derive(Debug, Clone, PartialEq, Eq)]

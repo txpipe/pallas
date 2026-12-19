@@ -2177,3 +2177,82 @@ fn from_named_params_starts_under_the_semantics_of_its_costing_shapes() {
         SemanticsVariant::default()
     );
 }
+
+#[test]
+fn calling_builtin_without_cost_fails_without_invoking_implementation() {
+    use crate::uplc::cost::params;
+    use crate::uplc::{Language, ProtocolVersion};
+
+    fn should_not_run(
+        ctx: &mut BuiltinContext<'_>,
+        _args: Vec<CekValue>,
+    ) -> Result<CekValue, MachineError> {
+        ctx.log("ran");
+        Ok(CekValue::constant(Constant::Integer(IBig::from(99))))
+    }
+
+    let mut table = BUILTIN_TABLE;
+    table[DefaultFunction::AddInteger.tag() as usize] = should_not_run;
+    table[DefaultFunction::SerialiseData.tag() as usize] = should_not_run;
+
+    // 166-element V1 array covers batch 1 (including addInteger and original 8 machine costs)
+    // but omits serialiseData (starts at index 166) and cekConstrCost/cekCaseCost.
+    let v1_short = &params::MAINNET_EPOCH_661_V1[..166];
+    let costs = CostModel::from_ledger(Language::V1, ProtocolVersion::new(11, 0), v1_short)
+        .expect("short V1 array accepted");
+
+    let budget = ExBudget::new(10_000_000_000, 14_000_000);
+
+    // Partial application of an uncosted builtin does not fail.
+    let partial_uncosted = program_of((1, 0, 0), builtin(DefaultFunction::SerialiseData));
+    assert!(
+        eval_with_config(&partial_uncosted, &costs, budget, DEFAULT_SLIPPAGE, &table)
+            .result
+            .is_ok()
+    );
+
+    // Saturating an uncosted builtin fails with MissingBuiltinCost before running it.
+    let call_uncosted = program_of(
+        (1, 0, 0),
+        app(builtin(DefaultFunction::SerialiseData), int_term(0)),
+    );
+    let outcome = eval_with_config(&call_uncosted, &costs, budget, DEFAULT_SLIPPAGE, &table);
+    assert_eq!(
+        outcome.result.unwrap_err(),
+        MachineError::MissingBuiltinCost(DefaultFunction::SerialiseData)
+    );
+    assert!(outcome.logs.is_empty());
+
+    // Even with the default unimplemented table, a missing cost reports MissingBuiltinCost.
+    let default_outcome = call_uncosted.eval(&costs, budget);
+    assert_eq!(
+        default_outcome.result.unwrap_err(),
+        MachineError::MissingBuiltinCost(DefaultFunction::SerialiseData)
+    );
+
+    // A costed builtin (addInteger) still runs normally.
+    let call_costed = program_of(
+        (1, 0, 0),
+        app(
+            app(builtin(DefaultFunction::AddInteger), int_term(1)),
+            int_term(2),
+        ),
+    );
+    let ok = eval_with_config(&call_costed, &costs, budget, DEFAULT_SLIPPAGE, &table);
+    assert!(ok.result.is_ok());
+    assert_eq!(ok.logs, vec!["ran".to_owned()]);
+
+    // Omitted cekConstrCost defaults to i64::MAX, so evaluating `constr` runs out of budget.
+    let use_constr = program_of((1, 1, 0), constr(0, vec![]));
+    let oob = eval_with_config(&use_constr, &costs, budget, DEFAULT_SLIPPAGE, &table);
+    assert_eq!(oob.result.unwrap_err(), MachineError::OutOfBudget);
+
+    // A plain term without `constr`/`case` succeeds with the provided machine costs.
+    let plain = program_of((1, 0, 0), int_term(7));
+    let plain_ok = eval_with_config(&plain, &costs, budget, DEFAULT_SLIPPAGE, &table);
+    assert_eq!(
+        plain_ok.term(),
+        Ok(Term::Constant(Arc::new(int_constant(7))))
+    );
+    assert_eq!(plain_ok.spent, ExBudget::new(16_100, 200));
+}
