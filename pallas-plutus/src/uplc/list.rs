@@ -9,12 +9,36 @@ use std::sync::Arc;
 
 use super::Constant;
 
+/// Tracks whether every element of a list belongs to a fast-checked builtin shape.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ListKind {
+    Mixed,
+    Data,
+    DataPair,
+    Integer,
+}
+
+fn constant_kind(c: &Constant) -> ListKind {
+    match c {
+        Constant::Data(_) => ListKind::Data,
+        Constant::Pair(k, v)
+            if matches!(k.as_ref(), Constant::Data(_))
+                && matches!(v.as_ref(), Constant::Data(_)) =>
+        {
+            ListKind::DataPair
+        }
+        Constant::Integer(_) => ListKind::Integer,
+        _ => ListKind::Mixed,
+    }
+}
+
 /// One cell of a [`ConstantList`].
 struct Cell {
     head: Arc<Constant>,
     tail: ConstantList,
     /// Number of elements from this cell to the end of the list.
     len: usize,
+    kind: ListKind,
 }
 
 /// Elements of a `list` constant: an immutable singly linked list.
@@ -42,11 +66,39 @@ impl ConstantList {
 
     /// Returns the list made of `head` followed by this list, which it shares.
     pub fn cons(&self, head: Arc<Constant>) -> Self {
+        let head_kind = constant_kind(&head);
+        let kind = match &self.0 {
+            None => head_kind,
+            Some(cell) if cell.kind == head_kind => head_kind,
+            Some(_) => ListKind::Mixed,
+        };
         Self(Some(Arc::new(Cell {
             head,
             tail: self.clone(),
             len: self.len().saturating_add(1),
+            kind,
         })))
+    }
+
+    /// Returns `true` if every element is [`Constant::Data`].
+    pub(crate) fn all_data(&self) -> bool {
+        self.0
+            .as_ref()
+            .is_none_or(|cell| cell.kind == ListKind::Data)
+    }
+
+    /// Returns `true` if every element is a pair of [`Constant::Data`] values.
+    pub(crate) fn all_data_pairs(&self) -> bool {
+        self.0
+            .as_ref()
+            .is_none_or(|cell| cell.kind == ListKind::DataPair)
+    }
+
+    /// Returns `true` if every element is [`Constant::Integer`].
+    pub(crate) fn all_integers(&self) -> bool {
+        self.0
+            .as_ref()
+            .is_none_or(|cell| cell.kind == ListKind::Integer)
     }
 
     /// Returns the first element and the rest of the list, or `None` if the list is empty.
@@ -62,6 +114,11 @@ impl ConstantList {
     /// Returns an iterator over the elements, first to last.
     pub fn iter(&self) -> ConstantListIter<'_> {
         ConstantListIter { rest: self }
+    }
+
+    /// Returns an iterator over the shared [`Arc<Constant>`] elements, first to last.
+    pub fn iter_arcs(&self) -> ConstantListArcIter<'_> {
+        ConstantListArcIter { rest: self }
     }
 
     /// Returns `true` if both lists are the same cells, which makes them equal.
@@ -92,7 +149,7 @@ impl Drop for ConstantList {
         }
         let mut pending = Vec::new();
         self.detach_into(&mut pending);
-        super::traits::drop_constants(Vec::new(), pending);
+        super::traits::drop_constants(pending);
     }
 }
 
@@ -187,6 +244,38 @@ impl<'a> Iterator for ConstantListIter<'a> {
 impl ExactSizeIterator for ConstantListIter<'_> {}
 
 impl FusedIterator for ConstantListIter<'_> {}
+
+/// Iterator over the shared [`Arc<Constant>`] elements of a [`ConstantList`], first to last.
+#[derive(Clone)]
+pub struct ConstantListArcIter<'a> {
+    rest: &'a ConstantList,
+}
+
+impl<'a> ConstantListArcIter<'a> {
+    /// Returns the part of the list not yet yielded.
+    pub fn as_list(&self) -> &'a ConstantList {
+        self.rest
+    }
+}
+
+impl<'a> Iterator for ConstantListArcIter<'a> {
+    type Item = &'a Arc<Constant>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let (head, tail) = self.rest.split_first()?;
+        self.rest = tail;
+        Some(head)
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let len = self.rest.len();
+        (len, Some(len))
+    }
+}
+
+impl ExactSizeIterator for ConstantListArcIter<'_> {}
+
+impl FusedIterator for ConstantListArcIter<'_> {}
 
 #[cfg(test)]
 mod tests {
@@ -303,5 +392,52 @@ mod tests {
             drop(nested);
             drop(copy);
         });
+    }
+
+    #[test]
+    fn kind_tracking_and_iter_arcs_preserve_invariants_and_sharing() {
+        use crate::uplc::Data;
+
+        let empty = ConstantList::new();
+        assert!(empty.all_data());
+        assert!(empty.all_data_pairs());
+        assert!(empty.all_integers());
+
+        let ints = ints(&[1, 2]);
+        assert!(ints.all_integers());
+        assert!(!ints.all_data());
+        assert!(!ints.all_data_pairs());
+
+        let mixed = ints.cons(Arc::new(Constant::Unit));
+        assert!(!mixed.all_integers());
+        assert!(!mixed.all_data());
+        assert!(!mixed.all_data_pairs());
+        // The tail keeps its own tracked kind.
+        assert!(mixed.split_first().unwrap().1.all_integers());
+
+        let d1 = Arc::new(Constant::Data(Data::integer(1)));
+        let d2 = Arc::new(Constant::Data(Data::bytes(vec![0xaa])));
+        let data_list = ConstantList::new()
+            .cons(Arc::clone(&d2))
+            .cons(Arc::clone(&d1));
+        assert!(data_list.all_data());
+        assert!(!data_list.all_data_pairs());
+        assert!(!data_list.all_integers());
+        let arcs: Vec<&Arc<Constant>> = data_list.iter_arcs().collect();
+        assert_eq!(arcs.len(), 2);
+        assert!(Arc::ptr_eq(arcs[0], &d1));
+        assert!(Arc::ptr_eq(arcs[1], &d2));
+
+        let pair = Arc::new(Constant::Pair(Arc::clone(&d1), Arc::clone(&d2)));
+        let pair_list = ConstantList::new().cons(Arc::clone(&pair));
+        assert!(pair_list.all_data_pairs());
+        assert!(!pair_list.all_data());
+        assert!(!pair_list.all_integers());
+        let mixed_pair = pair_list.cons(Arc::new(Constant::Pair(
+            Arc::clone(&d1),
+            Arc::new(Constant::Unit),
+        )));
+        assert!(!mixed_pair.all_data_pairs());
+        assert!(mixed_pair.split_first().unwrap().1.all_data_pairs());
     }
 }

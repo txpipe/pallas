@@ -2,12 +2,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use dashu_int::IBig;
-use pallas_codec::utils::MaybeIndefArray;
-use pallas_primitives::{BigInt, BoundedBytes, Constr, Int, PlutusData};
 
 use super::*;
 use crate::uplc::cost::CostModelVariant;
-use crate::uplc::{BuiltinCosts, Language, ProtocolVersion};
+use crate::uplc::{BuiltinCosts, ConstantList, Language, ProtocolVersion, Type};
 
 /// Upper bound for programs that take milliseconds when values are shared and would not
 /// finish, or would take minutes, if each use copied them.
@@ -486,20 +484,10 @@ fn machine_error_variants_and_strict_evaluation_order() {
         })
     );
 
-    // Case on Data::Constr supports compact (121..=127), extended (1280..=1400), and tag 102.
+    // Case on Data::Constr selects branches for compact, extended, and general indices.
     let branches: Vec<Arc<Term>> = (0..=10).map(|i| lam(int_term(i))).collect();
-    for (cbor_tag, any_constructor, expected_idx) in [
-        (121u64, None, 0i64),
-        (127, None, 6),
-        (1280, None, 7),
-        (1282, None, 9),
-        (102, Some(10), 10),
-    ] {
-        let data = PlutusData::Constr(Constr {
-            tag: cbor_tag,
-            any_constructor,
-            fields: MaybeIndefArray::Def(vec![]),
-        });
+    for expected_idx in [0i64, 6, 7, 9, 10] {
+        let data = Data::constr(expected_idx, vec![]);
         let p = prog(
             (1, 2, 0),
             Term::Case {
@@ -818,11 +806,7 @@ fn case_on_constants_respects_protocol_version_and_plc_version() {
             branches: vec![int_term(10), int_term(20)],
         },
     );
-    let data_constr = PlutusData::Constr(Constr {
-        tag: 121,
-        any_constructor: None,
-        fields: MaybeIndefArray::Def(vec![PlutusData::BigInt(BigInt::Int(Int::from(5)))]),
-    });
+    let data_constr = Data::constr(0, vec![Data::integer(5)]);
     let data_case_110 = prog(
         (1, 1, 0),
         Term::Case {
@@ -895,10 +879,7 @@ fn case_on_constants_respects_protocol_version_and_plc_version() {
             data_case_120.eval(&costs, ExBudget::MAX).term(),
             Ok(Term::Constant(Arc::new(Constant::List(
                 Arc::new(Type::Data),
-                vec![Constant::Data(PlutusData::BigInt(BigInt::Int(Int::from(
-                    5
-                ))))]
-                .into(),
+                vec![Constant::Data(Data::integer(5))].into(),
             ))))
         );
     }
@@ -916,31 +897,29 @@ fn case_on_constants_respects_protocol_version_and_plc_version() {
         Err(MachineError::CaseBuiltinError(_))
     ));
 
-    let bad_constr = PlutusData::Constr(Constr {
-        tag: 102,
-        any_constructor: None,
-        fields: MaybeIndefArray::Def(vec![]),
-    });
-    let bad_constr_case = prog(
-        (1, 2, 0),
-        Term::Case {
-            scrutinee: Arc::new(Term::Constant(Arc::new(Constant::Data(bad_constr)))),
-            branches: vec![lam(var(1))],
-        },
-    );
-    assert!(matches!(
-        bad_constr_case
-            .eval(&CostModel::unit(), ExBudget::MAX)
-            .result,
-        Err(MachineError::CaseBuiltinError(_))
-    ));
+    for bad_tag in [IBig::from(-1), IBig::from(1u128 << 64)] {
+        let bad_constr = Data::constr(bad_tag, vec![]);
+        let bad_constr_case = prog(
+            (1, 2, 0),
+            Term::Case {
+                scrutinee: Arc::new(Term::Constant(Arc::new(Constant::Data(bad_constr)))),
+                branches: vec![lam(var(1))],
+            },
+        );
+        assert!(matches!(
+            bad_constr_case
+                .eval(&CostModel::unit(), ExBudget::MAX)
+                .result,
+            Err(MachineError::CaseBuiltinError(_))
+        ));
+    }
 }
 
 #[test]
 fn apply_data_wraps_program_in_left_associative_applications() {
     let base = prog((1, 1, 0), Term::Lambda(lam(var(2))));
-    let d1 = PlutusData::BigInt(BigInt::Int(Int::from(11)));
-    let d2 = PlutusData::BoundedBytes(BoundedBytes::from(vec![0xaa, 0xbb]));
+    let d1 = Data::integer(11);
+    let d2 = Data::bytes(vec![0xaa, 0xbb]);
     let applied = base.apply_data(d1.clone()).apply_data(d2);
     assert_eq!(applied.version, (1, 1, 0));
 
@@ -955,9 +934,42 @@ fn apply_data_wraps_program_in_left_associative_applications() {
 fn builtin_table_covers_every_default_function_and_seam_supports_costs_logs_and_variants() {
     assert_eq!(BUILTIN_TABLE.len(), DefaultFunction::ALL.len());
 
-    // Every default entry reports BuiltinNotImplemented for its exact DefaultFunction.
+    // Every unimplemented default entry reports BuiltinNotImplemented for its exact DefaultFunction.
     let costs = CostModel::unit();
     for &fun in DefaultFunction::ALL {
+        if matches!(
+            fun,
+            DefaultFunction::FstPair
+                | DefaultFunction::SndPair
+                | DefaultFunction::ChooseList
+                | DefaultFunction::MkCons
+                | DefaultFunction::HeadList
+                | DefaultFunction::TailList
+                | DefaultFunction::NullList
+                | DefaultFunction::DropList
+                | DefaultFunction::LengthOfArray
+                | DefaultFunction::ListToArray
+                | DefaultFunction::IndexArray
+                | DefaultFunction::MultiIndexArray
+                | DefaultFunction::ChooseData
+                | DefaultFunction::ConstrData
+                | DefaultFunction::MapData
+                | DefaultFunction::ListData
+                | DefaultFunction::IData
+                | DefaultFunction::BData
+                | DefaultFunction::UnConstrData
+                | DefaultFunction::UnMapData
+                | DefaultFunction::UnListData
+                | DefaultFunction::UnIData
+                | DefaultFunction::UnBData
+                | DefaultFunction::EqualsData
+                | DefaultFunction::MkPairData
+                | DefaultFunction::MkNilData
+                | DefaultFunction::MkNilPairData
+                | DefaultFunction::SerialiseData
+        ) {
+            continue;
+        }
         let mut tracker = BudgetTracker::new(&costs.machine, ExBudget::MAX, DEFAULT_SLIPPAGE);
         let mut logs = Vec::new();
         let mut ctx = BuiltinContext::new(&costs, &mut tracker, &mut logs);

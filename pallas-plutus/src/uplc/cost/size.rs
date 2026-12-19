@@ -13,7 +13,10 @@ use dashu_int::ops::BitTest;
 use pallas_codec::utils::{KeyValuePairs, MaybeIndefArray};
 use pallas_primitives::{BigInt, PlutusData};
 
-use crate::uplc::{Bls12_381G1Element, Bls12_381G2Element, Bls12_381MlResult, Constant, Value};
+use crate::uplc::{
+    Bls12_381G1Element, Bls12_381G2Element, Bls12_381MlResult, Constant, ConstantListIter, Data,
+    DataView, Value,
+};
 
 /// Size of `()` (`ExMemoryUsage ()`).
 pub const UNIT_SIZE: i64 = 1;
@@ -304,6 +307,103 @@ impl<'a> DataCursor<'a> {
     }
 }
 
+enum UplcDataFrame<'a> {
+    List(ConstantListIter<'a>),
+    Map {
+        iter: ConstantListIter<'a>,
+        pending_value: Option<&'a Data>,
+    },
+}
+
+/// Iterative pre-order cursor over runtime [`Data`] using O(depth) stack and O(1) work per node.
+struct UplcDataCursor<'a> {
+    next: Option<&'a Data>,
+    stack: Vec<UplcDataFrame<'a>>,
+}
+
+impl<'a> UplcDataCursor<'a> {
+    #[inline]
+    fn new(root: &'a Data) -> Self {
+        Self {
+            next: Some(root),
+            stack: Vec::new(),
+        }
+    }
+
+    fn next_node(&mut self) -> Option<&'a Data> {
+        let node = match self.next.take() {
+            Some(n) => n,
+            None => self.pop_from_stack()?,
+        };
+
+        #[cfg(test)]
+        DATA_NODES_VISITED.with(|c| c.set(c.get() + 1));
+
+        match node.view() {
+            DataView::Constr(_, fields) => {
+                if !fields.is_empty() {
+                    self.stack
+                        .push(UplcDataFrame::List(fields.as_constant_list().iter()));
+                }
+            }
+            DataView::List(items) => {
+                if !items.is_empty() {
+                    self.stack
+                        .push(UplcDataFrame::List(items.as_constant_list().iter()));
+                }
+            }
+            DataView::Map(entries) => {
+                if !entries.is_empty() {
+                    self.stack.push(UplcDataFrame::Map {
+                        iter: entries.as_constant_list().iter(),
+                        pending_value: None,
+                    });
+                }
+            }
+            DataView::I(_) | DataView::B(_) => {}
+        }
+
+        Some(node)
+    }
+
+    fn pop_from_stack(&mut self) -> Option<&'a Data> {
+        while let Some(frame) = self.stack.last_mut() {
+            match frame {
+                UplcDataFrame::List(iter) => {
+                    if let Some(Constant::Data(child)) = iter.next() {
+                        if iter.len() == 0 {
+                            self.stack.pop();
+                        }
+                        return Some(child);
+                    }
+                    self.stack.pop();
+                }
+                UplcDataFrame::Map {
+                    iter,
+                    pending_value,
+                } => {
+                    if let Some(val) = pending_value.take() {
+                        if iter.len() == 0 {
+                            self.stack.pop();
+                        }
+                        return Some(val);
+                    }
+                    if let Some(Constant::Pair(k, v)) = iter.next() {
+                        let (Constant::Data(kd), Constant::Data(vd)) = (k.as_ref(), v.as_ref())
+                        else {
+                            unreachable!("DataPairList invariant");
+                        };
+                        *pending_value = Some(vd);
+                        return Some(kd);
+                    }
+                    self.stack.pop();
+                }
+            }
+        }
+        None
+    }
+}
+
 /// Incremental stream of size chunks whose saturating sum equals [`ExMemoryUsage::memory_usage`].
 ///
 /// Mirrors `CostStream` from the Plutus Core reference so costing shapes such as `MinSize` and
@@ -316,6 +416,8 @@ enum SizeStreamInner<'a> {
     Single(Option<i64>),
     Data(DataCursor<'a>),
     DataNodes(DataCursor<'a>),
+    UplcData(UplcDataCursor<'a>),
+    UplcDataNodes(UplcDataCursor<'a>),
     Str { rest: &'a str, emitted_any: bool },
     List { remaining: usize, done: bool },
 }
@@ -326,6 +428,8 @@ impl fmt::Debug for SizeStream<'_> {
             SizeStreamInner::Single(v) => f.debug_tuple("SizeStream::Single").field(v).finish(),
             SizeStreamInner::Data(_) => f.write_str("SizeStream::Data(..)"),
             SizeStreamInner::DataNodes(_) => f.write_str("SizeStream::DataNodes(..)"),
+            SizeStreamInner::UplcData(_) => f.write_str("SizeStream::UplcData(..)"),
+            SizeStreamInner::UplcDataNodes(_) => f.write_str("SizeStream::UplcDataNodes(..)"),
             SizeStreamInner::Str { .. } => f.write_str("SizeStream::Str(..)"),
             SizeStreamInner::List { .. } => f.write_str("SizeStream::List(..)"),
         }
@@ -354,6 +458,22 @@ impl<'a> SizeStream<'a> {
     pub fn data_nodes(data: &'a PlutusData) -> Self {
         Self {
             inner: SizeStreamInner::DataNodes(DataCursor::new(data)),
+        }
+    }
+
+    /// Creates an incremental stream for [`uplc_data_size`].
+    #[inline]
+    pub fn uplc_data(data: &'a Data) -> Self {
+        Self {
+            inner: SizeStreamInner::UplcData(UplcDataCursor::new(data)),
+        }
+    }
+
+    /// Creates an incremental stream for [`uplc_data_node_count`].
+    #[inline]
+    pub fn uplc_data_nodes(data: &'a Data) -> Self {
+        Self {
+            inner: SizeStreamInner::UplcDataNodes(UplcDataCursor::new(data)),
         }
     }
 
@@ -420,6 +540,12 @@ impl Iterator for SizeStream<'_> {
                 _ => 4,
             }),
             SizeStreamInner::DataNodes(cursor) => cursor.next_node().map(|_| 1),
+            SizeStreamInner::UplcData(cursor) => cursor.next_node().map(|node| match node.view() {
+                DataView::I(n) => 4i64.saturating_add(integer_size(n)),
+                DataView::B(bs) => 4i64.saturating_add(bytestring_size(bs)),
+                _ => 4,
+            }),
+            SizeStreamInner::UplcDataNodes(cursor) => cursor.next_node().map(|_| 1),
             SizeStreamInner::Str { rest, emitted_any } => {
                 if rest.is_empty() {
                     if *emitted_any {
@@ -702,6 +828,19 @@ pub fn value_max_depth(value: &Value) -> i64 {
     log_outer.saturating_add(log_inner)
 }
 
+/// Default memory usage of a runtime [`Data`] tree (`ExMemoryUsage Data`).
+///
+/// Charges `4` per node plus the integer or byte-string payload size for `I` and `B` leaves.
+/// Constructor tags are not counted.
+pub fn uplc_data_size(data: &Data) -> i64 {
+    SizeStream::uplc_data(data).fold(0i64, i64::saturating_add)
+}
+
+/// Node count of a runtime [`Data`] tree (`DataNodeCount`), counting `1` per node.
+pub fn uplc_data_node_count(data: &Data) -> i64 {
+    SizeStream::uplc_data_nodes(data).fold(0i64, i64::saturating_add)
+}
+
 /// Default memory-usage size measure of any UPLC [`Constant`].
 pub fn constant_size(constant: &Constant) -> i64 {
     match constant {
@@ -712,8 +851,8 @@ pub fn constant_size(constant: &Constant) -> i64 {
         Constant::Bool(_) => BOOL_SIZE,
         Constant::List(_, items) => usize_to_sat_i64(items.len()),
         Constant::Pair(_, _) => PAIR_SIZE,
-        Constant::Array(_, items) => array_size(items),
-        Constant::Data(d) => data_size(d),
+        Constant::Array(_, items) => usize_to_sat_i64(items.len()),
+        Constant::Data(d) => uplc_data_size(d),
         Constant::Bls12_381G1Element(_) => BLS12_381_G1_SIZE,
         Constant::Bls12_381G2Element(_) => BLS12_381_G2_SIZE,
         Constant::Bls12_381MlResult(_) => BLS12_381_ML_RESULT_SIZE,
@@ -827,6 +966,18 @@ impl ExMemoryUsage for PlutusData {
     }
 }
 
+impl ExMemoryUsage for Data {
+    #[inline]
+    fn memory_usage(&self) -> i64 {
+        uplc_data_size(self)
+    }
+
+    #[inline]
+    fn memory_usage_stream(&self) -> SizeStream<'_> {
+        SizeStream::uplc_data(self)
+    }
+}
+
 impl ExMemoryUsage for Value {
     #[inline]
     fn memory_usage(&self) -> i64 {
@@ -848,7 +999,7 @@ impl ExMemoryUsage for Constant {
     #[inline]
     fn memory_usage_stream(&self) -> SizeStream<'_> {
         match self {
-            Constant::Data(d) => SizeStream::data(d),
+            Constant::Data(d) => SizeStream::uplc_data(d),
             Constant::String(s) => SizeStream::str(s),
             Constant::List(_, items) => SizeStream::list_of_len(items.len()),
             Constant::Value(v) => SizeStream::value_total(v),
@@ -1136,8 +1287,7 @@ mod tests {
                 }
                 assert_eq!(data_size(&cur), (depth as i64) * 4 + 5);
                 assert_eq!(data_node_count(&cur), (depth as i64) + 1);
-                // Drop iteratively via Constant::Data to avoid recursive PlutusData::drop.
-                drop(Constant::Data(cur));
+                crate::uplc::data::drain_plutus_data(&mut cur);
             })
             .expect("spawn 2 MiB thread")
             .join()
@@ -1228,21 +1378,19 @@ mod tests {
             3
         );
         assert_eq!(
-            Constant::Array(Arc::new(Type::Bool), vec![]).memory_usage(),
+            Constant::Array(Arc::new(Type::Bool), crate::uplc::ConstantArray::new()).memory_usage(),
             0
         );
         assert_eq!(
-            Constant::Array(Arc::new(Type::Bool), vec![Constant::Bool(false); 4]).memory_usage(),
+            Constant::Array(Arc::new(Type::Bool), vec![Constant::Bool(false); 4].into())
+                .memory_usage(),
             4
         );
         assert_eq!(
             Constant::Pair(Arc::new(Constant::Unit), Arc::new(Constant::Unit)).memory_usage(),
             i64::MAX
         );
-        assert_eq!(
-            Constant::Data(PlutusData::BigInt(BigInt::Int(Int::from(7)))).memory_usage(),
-            5
-        );
+        assert_eq!(Constant::Data(Data::integer(7)).memory_usage(), 5);
         assert_eq!(
             Constant::Bls12_381G1Element(Bls12_381G1Element::from_compressed([0; 48]))
                 .memory_usage(),
@@ -1318,7 +1466,7 @@ mod tests {
                 .fold(0i64, i64::saturating_add),
             DataNodeCount(&nested_map).memory_usage()
         );
-        let const_data = Constant::Data(nested_map);
+        let const_data = Constant::Data(Data::try_from(nested_map).expect("valid PlutusData"));
         assert_eq!(
             const_data
                 .memory_usage_stream()
@@ -1508,7 +1656,7 @@ mod tests {
                 }
                 assert_eq!(data_size(&cur), (depth as i64) * 9 + 5);
                 assert_eq!(data_node_count(&cur), (depth as i64) * 2 + 1);
-                drop(Constant::Data(cur));
+                crate::uplc::data::drain_plutus_data(&mut cur);
             })
             .expect("spawn 2 MiB thread")
             .join()

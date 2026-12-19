@@ -2123,8 +2123,8 @@ mod tests {
         }
 
         // Wrapped Constant::Data and DataNodeCount also bound visits in either order.
-        let big_const = Constant::Data(flat_big.clone());
-        let small_const = Constant::Data(small.clone());
+        let big_const = Constant::Data(crate::uplc::Data::try_from(&flat_big).expect("valid"));
+        let small_const = Constant::Data(crate::uplc::Data::try_from(&small).expect("valid"));
         reset_visit_counters();
         assert_eq!(min_fun.eval_lazy(&big_const, &small_const), expected_small);
         assert!(data_nodes_visited() <= 4);
@@ -2182,8 +2182,8 @@ mod tests {
         assert_eq!(below.eval_lazy(&small, &flat_big), 222);
         assert!(data_nodes_visited() <= 4);
 
-        // Drop deep_big iteratively via Constant::Data to avoid recursive PlutusData::drop.
-        drop(Constant::Data(deep_big));
+        // Drop deep_big iteratively to avoid recursive PlutusData::drop.
+        crate::uplc::data::drain_plutus_data(&mut deep_big);
     }
 
     #[test]
