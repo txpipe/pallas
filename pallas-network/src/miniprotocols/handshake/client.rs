@@ -150,6 +150,7 @@ where
                 Ok(Confirmation::Rejected(r))
             }
             Message::QueryReply(version_table) => {
+                self.0 = State::Done;
                 debug!("handshake query reply");
 
                 Ok(Confirmation::QueryReply(version_table))

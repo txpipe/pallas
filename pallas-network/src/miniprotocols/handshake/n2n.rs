@@ -247,6 +247,11 @@ impl super::protocol::NegotiateVersionData for VersionData {
             query,
         })
     }
+
+    /// True when the query flag is present and set.
+    fn is_query(&self) -> bool {
+        self.query == Some(true)
+    }
 }
 
 impl Encode<()> for VersionData {
@@ -354,6 +359,14 @@ mod tests {
         let theirs = VersionData::new(MAINNET, true, Some(0), Some(true));
 
         assert_eq!(ours.negotiate(&theirs).unwrap().query, Some(true));
+    }
+
+    /// Only a payload whose query flag is present and set asks for query mode.
+    #[test]
+    fn is_query_only_when_the_flag_is_set() {
+        assert!(VersionData::new(MAINNET, true, Some(0), Some(true)).is_query());
+        assert!(!VersionData::new(MAINNET, true, Some(0), Some(false)).is_query());
+        assert!(!VersionData::new(MAINNET, true, None, None).is_query());
     }
 
     /// Pre-v11 payloads carry neither peer sharing nor query and stay that way.
