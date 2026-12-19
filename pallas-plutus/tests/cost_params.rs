@@ -16,6 +16,9 @@ use pallas_primitives::conway::CostModels as LedgerCostModels;
 
 const MAINNET_EPOCH_661_HEX: &str = include_str!("../../test_data/mainnet_epoch_661.cost_models");
 const PREVIEW_EPOCH_1451_HEX: &str = include_str!("../../test_data/preview_epoch_1451.cost_models");
+const V1_PARAM_NAMES_REF: &str = include_str!("data/param-names-v1-1.73.0.0.txt");
+const V2_PARAM_NAMES_REF: &str = include_str!("data/param-names-v2-1.73.0.0.txt");
+const V3_PARAM_NAMES_REF: &str = include_str!("data/param-names-v3-1.73.0.0.txt");
 
 const BATCH_7: [DefaultFunction; 5] = [
     DefaultFunction::MultiIndexArray,
@@ -43,6 +46,40 @@ fn count_costed_builtins(costs: &BuiltinCosts) -> usize {
         .iter()
         .filter(|&&fun| costs.get(fun).is_some())
         .count()
+}
+
+fn reference_param_names(language: Language) -> Vec<&'static str> {
+    let text = match language {
+        Language::V1 => V1_PARAM_NAMES_REF,
+        Language::V2 => V2_PARAM_NAMES_REF,
+        Language::V3 => V3_PARAM_NAMES_REF,
+    };
+    let mut seen = BTreeSet::new();
+    let mut names = Vec::new();
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        assert!(
+            seen.insert(line),
+            "duplicate reference parameter name `{line}` for {language:?}"
+        );
+        names.push(line);
+    }
+    names
+}
+
+#[test]
+fn param_tables_match_reference_order() {
+    for language in [Language::V1, Language::V2, Language::V3] {
+        let expected = reference_param_names(language);
+        let actual = params::param_names(language);
+        assert_eq!(actual.len(), expected.len(), "{language:?} length mismatch");
+        for (idx, (&got, &want)) in actual.iter().zip(expected.iter()).enumerate() {
+            assert_eq!(got, want, "{language:?} parameter mismatch at index {idx}");
+        }
+    }
 }
 
 #[test]
@@ -136,19 +173,25 @@ fn from_ledger_maps_every_position_and_handles_short_and_long_arrays() {
     let pv11 = ProtocolVersion::new(11, 0);
 
     for language in [Language::V1, Language::V2, Language::V3] {
-        let names = params::param_names(language);
+        let names = reference_param_names(language);
         let full: Vec<i64> = (1..=names.len() as i64).map(|i| i * 7 - 500).collect();
+
+        for major in [8, 9, 10, 11, 12] {
+            let pv = ProtocolVersion::new(major, 0);
+            let semantics = SemanticsVariant::for_language_and_protocol(language, pv);
+            let from_ledger = CostModel::from_ledger(language, pv, &full).unwrap();
+            let from_named = CostModel::from_named_params(
+                semantics.cost_model_variant(),
+                names.iter().copied().zip(full.iter().copied()),
+            )
+            .unwrap()
+            .with_semantics(semantics);
+            assert_eq!(from_ledger, from_named, "{language:?} at {pv}");
+            assert!(from_ledger.builtins.is_complete(), "{language:?} at {pv}");
+        }
 
         let from_ledger = CostModel::from_ledger(language, pv11, &full).unwrap();
         let semantics = SemanticsVariant::for_language_and_protocol(language, pv11);
-        let from_named = CostModel::from_named_params(
-            semantics.cost_model_variant(),
-            names.iter().copied().zip(full.iter().copied()),
-        )
-        .unwrap()
-        .with_semantics(semantics);
-        assert_eq!(from_ledger, from_named, "{language:?}");
-        assert!(from_ledger.builtins.is_complete(), "{language:?}");
 
         // Extra trailing values (including extreme i64s) are ignored.
         let mut extended = full.clone();
@@ -360,10 +403,10 @@ fn testing_cost_model_fixture_matches_reference_variant_e_and_semantics_g() {
     assert_eq!(model.machine.startup, ExBudget::new(100, 100));
     assert_eq!(model.machine.case, ExBudget::new(16_000, 100));
 
-    // Ordering the named testing parameters by V3's positional table reproduces the same model.
+    // Ordering the named testing parameters by the reference V3 layout reproduces the same model.
     let by_name: std::collections::HashMap<&str, i64> =
         raw.iter().map(|(k, v)| (k.as_str(), *v)).collect();
-    let positional: Vec<i64> = params::V3_PARAM_NAMES
+    let positional: Vec<i64> = reference_param_names(Language::V3)
         .iter()
         .map(|&name| by_name[name])
         .collect();
