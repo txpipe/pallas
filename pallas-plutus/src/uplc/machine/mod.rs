@@ -7,6 +7,7 @@
 //! `constr`/`case` including casing on built-in constants, iterative discharging,
 //! and the built-in function seam.
 
+mod bitwise;
 mod builtins;
 mod discharge;
 mod env;
