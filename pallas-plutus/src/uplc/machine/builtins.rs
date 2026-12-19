@@ -6,6 +6,7 @@
 use crate::uplc::DefaultFunction;
 use crate::uplc::cost::{BuiltinCosts, CostModel, ExBudget, SemanticsVariant};
 
+use super::bls;
 use super::{BudgetTracker, CekValue, MachineError};
 
 /// Execution context passed to every built-in function implementation.
@@ -139,25 +140,25 @@ pub const BUILTIN_TABLE: BuiltinTable = [
     unimplemented_builtin::<{ DefaultFunction::VerifyEcdsaSecp256k1Signature as u8 }>,
     unimplemented_builtin::<{ DefaultFunction::VerifySchnorrSecp256k1Signature as u8 }>,
     // Batch 4: BLS12-381 G1 (54..=60)
-    unimplemented_builtin::<{ DefaultFunction::Bls12_381G1Add as u8 }>,
-    unimplemented_builtin::<{ DefaultFunction::Bls12_381G1Neg as u8 }>,
-    unimplemented_builtin::<{ DefaultFunction::Bls12_381G1ScalarMul as u8 }>,
-    unimplemented_builtin::<{ DefaultFunction::Bls12_381G1Equal as u8 }>,
-    unimplemented_builtin::<{ DefaultFunction::Bls12_381G1Compress as u8 }>,
-    unimplemented_builtin::<{ DefaultFunction::Bls12_381G1Uncompress as u8 }>,
-    unimplemented_builtin::<{ DefaultFunction::Bls12_381G1HashToGroup as u8 }>,
+    bls::g1_add,
+    bls::g1_neg,
+    bls::g1_scalar_mul,
+    bls::g1_equal,
+    bls::g1_compress,
+    bls::g1_uncompress,
+    bls::g1_hash_to_group,
     // Batch 4: BLS12-381 G2 (61..=67)
-    unimplemented_builtin::<{ DefaultFunction::Bls12_381G2Add as u8 }>,
-    unimplemented_builtin::<{ DefaultFunction::Bls12_381G2Neg as u8 }>,
-    unimplemented_builtin::<{ DefaultFunction::Bls12_381G2ScalarMul as u8 }>,
-    unimplemented_builtin::<{ DefaultFunction::Bls12_381G2Equal as u8 }>,
-    unimplemented_builtin::<{ DefaultFunction::Bls12_381G2Compress as u8 }>,
-    unimplemented_builtin::<{ DefaultFunction::Bls12_381G2Uncompress as u8 }>,
-    unimplemented_builtin::<{ DefaultFunction::Bls12_381G2HashToGroup as u8 }>,
+    bls::g2_add,
+    bls::g2_neg,
+    bls::g2_scalar_mul,
+    bls::g2_equal,
+    bls::g2_compress,
+    bls::g2_uncompress,
+    bls::g2_hash_to_group,
     // Batch 4: BLS12-381 Pairing (68..=70)
-    unimplemented_builtin::<{ DefaultFunction::Bls12_381MillerLoop as u8 }>,
-    unimplemented_builtin::<{ DefaultFunction::Bls12_381MulMlResult as u8 }>,
-    unimplemented_builtin::<{ DefaultFunction::Bls12_381FinalVerify as u8 }>,
+    bls::miller_loop,
+    bls::mul_ml_result,
+    bls::final_verify,
     // Batch 4: Additional hashes and conversions (71..=74)
     unimplemented_builtin::<{ DefaultFunction::Keccak256 as u8 }>,
     unimplemented_builtin::<{ DefaultFunction::Blake2b224 as u8 }>,
@@ -182,8 +183,8 @@ pub const BUILTIN_TABLE: BuiltinTable = [
     unimplemented_builtin::<{ DefaultFunction::LengthOfArray as u8 }>,
     unimplemented_builtin::<{ DefaultFunction::ListToArray as u8 }>,
     unimplemented_builtin::<{ DefaultFunction::IndexArray as u8 }>,
-    unimplemented_builtin::<{ DefaultFunction::Bls12_381G1MultiScalarMul as u8 }>,
-    unimplemented_builtin::<{ DefaultFunction::Bls12_381G2MultiScalarMul as u8 }>,
+    bls::g1_multi_scalar_mul,
+    bls::g2_multi_scalar_mul,
     unimplemented_builtin::<{ DefaultFunction::InsertCoin as u8 }>,
     unimplemented_builtin::<{ DefaultFunction::LookupCoin as u8 }>,
     unimplemented_builtin::<{ DefaultFunction::UnionValue as u8 }>,

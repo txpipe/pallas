@@ -4,6 +4,7 @@
 //! universe in `PlutusCore.Default.Universe`, and the built-in functions in
 //! `PlutusCore.Default.Builtins` (Plutus tag `1.73.0.0`).
 
+mod bls;
 mod builtin;
 pub mod cost;
 pub mod flat;
@@ -11,6 +12,7 @@ mod list;
 pub mod machine;
 mod traits;
 
+pub use bls::{Bls12_381G1Element, Bls12_381G2Element, Bls12_381MlResult, ParseBlsElementError};
 pub use builtin::{DefaultFunction, UnknownBuiltinName, UnknownBuiltinTag};
 pub use cost::{BuiltinCosts, CostModel, ExBudget, MachineCosts, SemanticsVariant};
 pub use flat::{DecodeError, decode_program, decode_script};
@@ -147,57 +149,6 @@ pub enum Type {
     Array(Arc<Type>),
     /// Multi-asset Cardano value (`value`, flat tag 13).
     Value,
-}
-
-/// Opaque representation of a BLS12-381 G1 curve element (48-byte compressed form).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Bls12_381G1Element(Box<[u8; 48]>);
-
-impl Bls12_381G1Element {
-    /// Wraps a 48-byte Zcash compressed G1 point.
-    pub fn from_compressed(bytes: [u8; 48]) -> Self {
-        Self(Box::new(bytes))
-    }
-
-    /// Returns the 48-byte compressed representation.
-    pub fn as_compressed(&self) -> &[u8; 48] {
-        &self.0
-    }
-}
-
-/// Opaque representation of a BLS12-381 G2 curve element (96-byte compressed form).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Bls12_381G2Element(Box<[u8; 96]>);
-
-impl Bls12_381G2Element {
-    /// Wraps a 96-byte Zcash compressed G2 point.
-    pub fn from_compressed(bytes: [u8; 96]) -> Self {
-        Self(Box::new(bytes))
-    }
-
-    /// Returns the 96-byte compressed representation.
-    pub fn as_compressed(&self) -> &[u8; 96] {
-        &self.0
-    }
-}
-
-/// Opaque representation of a BLS12-381 Miller-loop result.
-///
-/// Values of this type have no serialisation format or concrete syntax and
-/// exist only ephemerally during evaluation.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Bls12_381MlResult(Box<[u8]>);
-
-impl Bls12_381MlResult {
-    /// Wraps raw internal bytes for a Miller-loop result.
-    pub fn from_bytes(bytes: impl Into<Box<[u8]>>) -> Self {
-        Self(bytes.into())
-    }
-
-    /// Returns the underlying opaque bytes.
-    pub fn as_bytes(&self) -> &[u8] {
-        &self.0
-    }
 }
 
 /// Built-in multi-asset `value` constant (CIP-153).
@@ -356,6 +307,10 @@ mod tests {
         assert_send_sync::<DefaultFunction>();
         assert_send_sync::<Language>();
         assert_send_sync::<ProtocolVersion>();
+        assert_send_sync::<Bls12_381G1Element>();
+        assert_send_sync::<Bls12_381G2Element>();
+        assert_send_sync::<Bls12_381MlResult>();
+        assert_send_sync::<ParseBlsElementError>();
         assert_send_sync::<Value>();
     }
 
@@ -383,15 +338,19 @@ mod tests {
             Type::Data
         );
         assert_eq!(
-            Constant::Bls12_381G1Element(Bls12_381G1Element::from_compressed([0; 48])).ty(),
+            Constant::Bls12_381G1Element(Bls12_381G1Element::zero()).ty(),
             Type::Bls12_381G1Element
         );
         assert_eq!(
-            Constant::Bls12_381G2Element(Bls12_381G2Element::from_compressed([0; 96])).ty(),
+            Constant::Bls12_381G2Element(Bls12_381G2Element::zero()).ty(),
             Type::Bls12_381G2Element
         );
+        let ml = pallas_crypto::bls12_381::miller_loop(
+            &pallas_crypto::bls12_381::G1::zero(),
+            &pallas_crypto::bls12_381::G2::zero(),
+        );
         assert_eq!(
-            Constant::Bls12_381MlResult(Bls12_381MlResult::from_bytes(vec![])).ty(),
+            Constant::Bls12_381MlResult(Bls12_381MlResult::from(ml)).ty(),
             Type::Bls12_381MlResult
         );
         assert_eq!(Constant::Value(Value::empty()).ty(), Type::Value);
@@ -1204,30 +1163,38 @@ mod tests {
         );
 
         assert_eq!(
-            Constant::Bls12_381G1Element(Bls12_381G1Element::from_compressed([1; 48])),
-            Constant::Bls12_381G1Element(Bls12_381G1Element::from_compressed([1; 48])),
+            Constant::Bls12_381G1Element(Bls12_381G1Element::zero()),
+            Constant::Bls12_381G1Element(Bls12_381G1Element::zero()),
         );
         assert_ne!(
-            Constant::Bls12_381G1Element(Bls12_381G1Element::from_compressed([1; 48])),
-            Constant::Bls12_381G1Element(Bls12_381G1Element::from_compressed([2; 48])),
+            Constant::Bls12_381G1Element(Bls12_381G1Element::zero()),
+            Constant::Bls12_381G1Element(Bls12_381G1Element::generator()),
         );
 
         assert_eq!(
-            Constant::Bls12_381G2Element(Bls12_381G2Element::from_compressed([1; 96])),
-            Constant::Bls12_381G2Element(Bls12_381G2Element::from_compressed([1; 96])),
+            Constant::Bls12_381G2Element(Bls12_381G2Element::zero()),
+            Constant::Bls12_381G2Element(Bls12_381G2Element::zero()),
         );
         assert_ne!(
-            Constant::Bls12_381G2Element(Bls12_381G2Element::from_compressed([1; 96])),
-            Constant::Bls12_381G2Element(Bls12_381G2Element::from_compressed([2; 96])),
+            Constant::Bls12_381G2Element(Bls12_381G2Element::zero()),
+            Constant::Bls12_381G2Element(Bls12_381G2Element::generator()),
         );
 
+        let ml_zero = Bls12_381MlResult::from(pallas_crypto::bls12_381::miller_loop(
+            &pallas_crypto::bls12_381::G1::zero(),
+            &pallas_crypto::bls12_381::G2::zero(),
+        ));
+        let ml_gen = Bls12_381MlResult::from(pallas_crypto::bls12_381::miller_loop(
+            &pallas_crypto::bls12_381::G1::generator(),
+            &pallas_crypto::bls12_381::G2::generator(),
+        ));
         assert_eq!(
-            Constant::Bls12_381MlResult(Bls12_381MlResult::from_bytes(vec![1, 2])),
-            Constant::Bls12_381MlResult(Bls12_381MlResult::from_bytes(vec![1, 2])),
+            Constant::Bls12_381MlResult(ml_zero.clone()),
+            Constant::Bls12_381MlResult(ml_zero.clone()),
         );
         assert_ne!(
-            Constant::Bls12_381MlResult(Bls12_381MlResult::from_bytes(vec![1, 2])),
-            Constant::Bls12_381MlResult(Bls12_381MlResult::from_bytes(vec![1, 3])),
+            Constant::Bls12_381MlResult(ml_zero),
+            Constant::Bls12_381MlResult(ml_gen),
         );
 
         let mut tokens1 = BTreeMap::new();
