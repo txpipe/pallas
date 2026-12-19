@@ -431,29 +431,41 @@ fn cardano_integer_bounds_enforced_only_in_d_and_e_and_never_on_equals_or_output
         let expect_reject = ensures_integer(sem);
 
         for fun in checked_binops {
-            let ok_max = call_builtin(fun, vec![int_term(max_ok.clone()), int_term(IBig::from(1))])
-                .eval(&model, ExBudget::MAX);
-            assert!(ok_max.result.is_ok(), "{sem:?} {fun} max_ok");
+            for (side, val) in [("max_ok", &max_ok), ("min_ok", &min_ok)] {
+                let ok_lhs =
+                    call_builtin(fun, vec![int_term(val.clone()), int_term(IBig::from(1))])
+                        .eval(&model, ExBudget::MAX);
+                assert!(ok_lhs.result.is_ok(), "{sem:?} {fun} lhs {side}");
 
-            let ok_min = call_builtin(fun, vec![int_term(min_ok.clone()), int_term(IBig::from(1))])
-                .eval(&model, ExBudget::MAX);
-            assert!(ok_min.result.is_ok(), "{sem:?} {fun} min_ok");
+                let ok_rhs =
+                    call_builtin(fun, vec![int_term(IBig::from(1)), int_term(val.clone())])
+                        .eval(&model, ExBudget::MAX);
+                assert!(ok_rhs.result.is_ok(), "{sem:?} {fun} rhs {side}");
+            }
 
             for bad in [&too_high, &too_low] {
-                let res = call_builtin(fun, vec![int_term(bad.clone()), int_term(IBig::from(1))])
-                    .eval(&model, ExBudget::MAX);
-                if expect_reject {
-                    assert_eq!(
-                        res.result.err(),
-                        Some(MachineError::UnliftingError("Integer out of bounds".into())),
-                        "{sem:?} {fun} should reject out-of-bounds integer"
-                    );
-                    assert_eq!(res.spent, ExBudget::ZERO, "{sem:?} {fun} must not charge");
-                } else {
-                    assert!(
-                        res.result.is_ok(),
-                        "{sem:?} {fun} should allow large integer"
-                    );
+                for (side, args) in [
+                    ("lhs", vec![int_term(bad.clone()), int_term(IBig::from(1))]),
+                    ("rhs", vec![int_term(IBig::from(1)), int_term(bad.clone())]),
+                ] {
+                    let res = call_builtin(fun, args).eval(&model, ExBudget::MAX);
+                    if expect_reject {
+                        assert_eq!(
+                            res.result.err(),
+                            Some(MachineError::UnliftingError("Integer out of bounds".into())),
+                            "{sem:?} {fun} {side} should reject out-of-bounds integer"
+                        );
+                        assert_eq!(
+                            res.spent,
+                            ExBudget::ZERO,
+                            "{sem:?} {fun} {side} must not charge"
+                        );
+                    } else {
+                        assert!(
+                            res.result.is_ok(),
+                            "{sem:?} {fun} {side} should allow large integer"
+                        );
+                    }
                 }
             }
         }
@@ -491,6 +503,28 @@ fn cardano_integer_bounds_enforced_only_in_d_and_e_and_never_on_equals_or_output
                 expect_const(eq),
                 Constant::Bool(true),
                 "{sem:?} equalsInteger"
+            );
+
+            let eq_rhs = call_builtin(
+                EqualsInteger,
+                vec![int_term(IBig::from(1)), int_term(bad.clone())],
+            )
+            .eval(&model, ExBudget::MAX);
+            assert_eq!(
+                expect_const(eq_rhs),
+                Constant::Bool(false),
+                "{sem:?} equalsInteger rhs"
+            );
+
+            let eq_lhs = call_builtin(
+                EqualsInteger,
+                vec![int_term(bad.clone()), int_term(IBig::from(1))],
+            )
+            .eval(&model, ExBudget::MAX);
+            assert_eq!(
+                expect_const(eq_lhs),
+                Constant::Bool(false),
+                "{sem:?} equalsInteger lhs"
             );
         }
 
@@ -535,10 +569,29 @@ fn cardano_bytestring_bounds_enforced_in_d_through_g_and_never_on_length_or_outp
             SemanticsVariant::D | SemanticsVariant::E | SemanticsVariant::F | SemanticsVariant::G
         );
 
+        for fun in [
+            AppendByteString,
+            EqualsByteString,
+            LessThanByteString,
+            LessThanEqualsByteString,
+        ] {
+            let ok_lhs = call_builtin(fun, vec![bs_term(max_ok.clone()), bs_term(vec![])])
+                .eval(&model, ExBudget::MAX);
+            assert!(ok_lhs.result.is_ok(), "{sem:?} {fun} lhs max_ok");
+
+            let ok_rhs = call_builtin(fun, vec![bs_term(vec![]), bs_term(max_ok.clone())])
+                .eval(&model, ExBudget::MAX);
+            assert!(ok_rhs.result.is_ok(), "{sem:?} {fun} rhs max_ok");
+        }
+
         let checks: Vec<(DefaultFunction, Vec<Term>)> = vec![
             (
                 AppendByteString,
                 vec![bs_term(too_long.clone()), bs_term(vec![])],
+            ),
+            (
+                AppendByteString,
+                vec![bs_term(vec![]), bs_term(too_long.clone())],
             ),
             (
                 ConsByteString,
@@ -561,12 +614,24 @@ fn cardano_bytestring_bounds_enforced_in_d_through_g_and_never_on_length_or_outp
                 vec![bs_term(too_long.clone()), bs_term(too_long.clone())],
             ),
             (
+                EqualsByteString,
+                vec![bs_term(vec![]), bs_term(too_long.clone())],
+            ),
+            (
                 LessThanByteString,
                 vec![bs_term(too_long.clone()), bs_term(vec![])],
             ),
             (
+                LessThanByteString,
+                vec![bs_term(vec![]), bs_term(too_long.clone())],
+            ),
+            (
                 LessThanEqualsByteString,
                 vec![bs_term(too_long.clone()), bs_term(vec![])],
+            ),
+            (
+                LessThanEqualsByteString,
+                vec![bs_term(vec![]), bs_term(too_long.clone())],
             ),
             (DecodeUtf8, vec![bs_term(vec![b'a'; 65_537])]),
         ];
