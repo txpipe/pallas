@@ -2,14 +2,15 @@
 
 use std::sync::Arc;
 
-use dashu_int::{IBig, UBig};
+use dashu_int::IBig;
 use pallas_codec::minicbor;
-use pallas_codec::utils::{Int, KeyValuePairs, MaybeIndefArray};
-use pallas_primitives::{BigInt, BoundedBytes, Constr, PlutusData};
 
 use crate::uplc::cost::ExBudget;
 use crate::uplc::cost::size::{ExMemoryUsage, IntegerCostedLiterally};
-use crate::uplc::{Constant, ConstantList, DefaultFunction as F, SemanticsVariant, Type};
+use crate::uplc::{
+    Constant, ConstantArray, ConstantList, Data, DataList, DataPairList, DataView,
+    DefaultFunction as F, SemanticsVariant, Type,
+};
 
 use super::{BuiltinContext, CekValue, MachineError};
 
@@ -105,17 +106,13 @@ fn unlift_list_matching(
     v: CekValue,
     msg: &str,
     ty_ok: impl Fn(&Type) -> bool,
-    item_ok: impl Fn(&Constant) -> bool,
+    items_ok: impl Fn(&ConstantList) -> bool,
 ) -> Result<Arc<Constant>, MachineError> {
     let c = unlift_const(v)?;
     match c.as_ref() {
-        Constant::List(ty, items) if ty_ok(ty) && items.iter().all(item_ok) => Ok(c),
+        Constant::List(ty, items) if ty_ok(ty) && items_ok(items) => Ok(c),
         _ => Err(unlift_err(msg)),
     }
-}
-
-fn is_data_pair(c: &Constant) -> bool {
-    matches!(c, Constant::Pair(k, v) if matches!(k.as_ref(), Constant::Data(_)) && matches!(v.as_ref(), Constant::Data(_)))
 }
 
 fn unlift_data_list(v: CekValue) -> Result<Arc<Constant>, MachineError> {
@@ -123,7 +120,7 @@ fn unlift_data_list(v: CekValue) -> Result<Arc<Constant>, MachineError> {
         v,
         "expected list of data",
         |t| *t == Type::Data,
-        |x| matches!(x, Constant::Data(_)),
+        ConstantList::all_data,
     )
 }
 
@@ -132,7 +129,7 @@ fn unlift_pair_data_list(v: CekValue) -> Result<Arc<Constant>, MachineError> {
         v,
         "expected list of data pairs",
         |t| matches!(t, Type::Pair(a, b) if **a == Type::Data && **b == Type::Data),
-        is_data_pair,
+        ConstantList::all_data_pairs,
     )
 }
 
@@ -141,7 +138,7 @@ fn unlift_int_list(v: CekValue) -> Result<Arc<Constant>, MachineError> {
         v,
         "expected list of integers",
         |t| *t == Type::Integer,
-        |x| matches!(x, Constant::Integer(_)),
+        ConstantList::all_integers,
     )
 }
 
@@ -152,7 +149,7 @@ fn as_int(c: &Constant) -> &IBig {
     }
 }
 
-fn as_data(c: &Constant) -> &PlutusData {
+fn as_data(c: &Constant) -> &Data {
     match c {
         Constant::Data(d) => d,
         _ => unreachable!("unlifted data"),
@@ -200,128 +197,6 @@ fn constant_has_type(constant: &Constant, expected: &Type) -> bool {
         }
     }
     true
-}
-
-fn constr_index(c: &Constr<PlutusData>) -> Result<u64, (u64, Option<u64>)> {
-    match c.tag {
-        121..=127 => Ok(c.tag - 121),
-        1280..=1400 => Ok(c.tag - 1280 + 7),
-        102 => c.any_constructor.ok_or((c.tag, None)),
-        other => Err((other, c.any_constructor)),
-    }
-}
-
-fn strip_zeros(bytes: &[u8]) -> &[u8] {
-    bytes
-        .iter()
-        .position(|&b| b != 0)
-        .map_or(&[], |pos| &bytes[pos..])
-}
-
-fn bytes_eq_u64(bytes: &[u8], expected: u64) -> bool {
-    let s = strip_zeros(bytes);
-    s.len() <= 8 && s.iter().fold(0u64, |acc, &b| (acc << 8) | u64::from(b)) == expected
-}
-
-fn bigint_eq(a: &BigInt, b: &BigInt) -> bool {
-    match (a, b) {
-        (BigInt::Int(x), BigInt::Int(y)) => i128::from(*x) == i128::from(*y),
-        (BigInt::BigUInt(x), BigInt::BigUInt(y)) | (BigInt::BigNInt(x), BigInt::BigNInt(y)) => {
-            strip_zeros(x) == strip_zeros(y)
-        }
-        (BigInt::BigUInt(_), BigInt::BigNInt(_)) | (BigInt::BigNInt(_), BigInt::BigUInt(_)) => {
-            false
-        }
-        (BigInt::Int(x), BigInt::BigUInt(y)) | (BigInt::BigUInt(y), BigInt::Int(x)) => {
-            let v = i128::from(*x);
-            v >= 0 && bytes_eq_u64(y, v as u64)
-        }
-        (BigInt::Int(x), BigInt::BigNInt(y)) | (BigInt::BigNInt(y), BigInt::Int(x)) => {
-            let v = i128::from(*x);
-            v < 0 && bytes_eq_u64(y, (-1i128 - v) as u64)
-        }
-    }
-}
-
-/// Iterative, panic-free structural equality on `PlutusData`.
-///
-/// Ignores definite vs indefinite container encodings, preserves map entry
-/// order, compares integers by exact mathematical value, and never panics on
-/// malformed `Constr` tags.
-pub(crate) fn plutus_data_eq(a: &PlutusData, b: &PlutusData) -> bool {
-    let mut stack = vec![(a, b)];
-    while let Some((left, right)) = stack.pop() {
-        if std::ptr::eq(left, right) {
-            continue;
-        }
-        match (left, right) {
-            (PlutusData::Constr(lc), PlutusData::Constr(rc)) => {
-                if constr_index(lc) != constr_index(rc) || lc.fields.len() != rc.fields.len() {
-                    return false;
-                }
-                stack.extend(lc.fields.iter().rev().zip(rc.fields.iter().rev()));
-            }
-            (PlutusData::Map(lm), PlutusData::Map(rm)) => {
-                if lm.len() != rm.len() {
-                    return false;
-                }
-                for ((lk, lv), (rk, rv)) in lm.iter().rev().zip(rm.iter().rev()) {
-                    stack.push((lv, rv));
-                    stack.push((lk, rk));
-                }
-            }
-            (PlutusData::Array(la), PlutusData::Array(ra)) => {
-                if la.len() != ra.len() {
-                    return false;
-                }
-                stack.extend(la.iter().rev().zip(ra.iter().rev()));
-            }
-            (PlutusData::BigInt(li), PlutusData::BigInt(ri)) => {
-                if !bigint_eq(li, ri) {
-                    return false;
-                }
-            }
-            (PlutusData::BoundedBytes(lb), PlutusData::BoundedBytes(rb)) => {
-                if lb.as_slice() != rb.as_slice() {
-                    return false;
-                }
-            }
-            _ => return false,
-        }
-    }
-    true
-}
-
-fn ibig_to_plutus_bigint(n: &IBig) -> BigInt {
-    if let Some(ci) = i128::try_from(n)
-        .ok()
-        .and_then(|v| minicbor::data::Int::try_from(v).ok())
-    {
-        return BigInt::Int(Int(ci));
-    }
-    if n > &IBig::from(0) {
-        let (_, mag) = n.clone().into_parts();
-        BigInt::BigUInt(BoundedBytes::from(mag.to_be_bytes().into_vec()))
-    } else {
-        let (_, mag) = (IBig::from(-1) - n).into_parts();
-        BigInt::BigNInt(BoundedBytes::from(mag.to_be_bytes().into_vec()))
-    }
-}
-
-fn plutus_bigint_to_ibig(n: &BigInt) -> IBig {
-    match n {
-        BigInt::Int(v) => IBig::from(i128::from(*v)),
-        BigInt::BigUInt(bs) => IBig::from(UBig::from_be_bytes(bs)),
-        BigInt::BigNInt(bs) => IBig::from(-1) - IBig::from(UBig::from_be_bytes(bs)),
-    }
-}
-
-fn maybe_indef(items: Vec<PlutusData>) -> MaybeIndefArray<PlutusData> {
-    if items.is_empty() {
-        MaybeIndefArray::Def(items)
-    } else {
-        MaybeIndefArray::Indef(items)
-    }
 }
 
 // Pairs
@@ -462,10 +337,13 @@ pub(super) fn list_to_array(ctx: &mut BuiltinContext<'_>, args: Vec<CekValue>) -
     let list = unlift_const(l)?;
     charge_one(ctx, F::ListToArray, list.as_ref())?;
     match list.as_ref() {
-        Constant::List(elem_ty, items) => Ok(CekValue::constant(Constant::Array(
-            Arc::clone(elem_ty),
-            items.iter().cloned().collect(),
-        ))),
+        Constant::List(elem_ty, items) => {
+            let array: ConstantArray = items.iter_arcs().map(Arc::clone).collect();
+            Ok(CekValue::constant(Constant::Array(
+                Arc::clone(elem_ty),
+                array,
+            )))
+        }
         _ => Err(unlift_err("expected a list")),
     }
 }
@@ -481,7 +359,7 @@ pub(super) fn index_array(ctx: &mut BuiltinContext<'_>, args: Vec<CekValue>) -> 
         Constant::Array(_, items) => usize::try_from(idx)
             .ok()
             .and_then(|k| items.get(k))
-            .map(|item| CekValue::constant(item.clone()))
+            .map(|item| CekValue::Constant(Arc::clone(item)))
             .ok_or_else(|| fail(F::IndexArray, "array index out of bounds")),
         _ => Err(unlift_err("expected an array")),
     }
@@ -499,29 +377,27 @@ pub(super) fn multi_index_array(
         return Err(unlift_err("expected an array"));
     };
     let indices = as_list(&idx_const);
-    if indices.len() > MAX_MULTI_INDEX_COUNT {
-        return Err(fail(
-            F::MultiIndexArray,
-            format!("too many indices (maximum is {MAX_MULTI_INDEX_COUNT})"),
-        ));
-    }
-    let mut out = Vec::with_capacity(indices.len());
-    for entry in indices {
+    let mut out = Vec::with_capacity(indices.len().min(MAX_MULTI_INDEX_COUNT));
+    for (n, entry) in indices.iter().enumerate() {
+        if n >= MAX_MULTI_INDEX_COUNT {
+            let msg = format!("too many indices (maximum is {MAX_MULTI_INDEX_COUNT})");
+            ctx.log(format!("multiIndexArray: {msg}"));
+            return Err(fail(F::MultiIndexArray, msg));
+        }
         let i = as_int(entry);
-        let elem = usize::try_from(i)
-            .ok()
-            .and_then(|k| items.get(k))
-            .ok_or_else(|| {
-                fail(
-                    F::MultiIndexArray,
-                    format!("array index out of bounds: {i}"),
-                )
-            })?;
-        out.push(elem.clone());
+        let Some(elem) = usize::try_from(i).ok().and_then(|k| items.get(k)) else {
+            ctx.log("multiIndexArray: array index out of bounds");
+            ctx.log(format!("Index: {i}"));
+            return Err(fail(
+                F::MultiIndexArray,
+                format!("array index out of bounds: {i}"),
+            ));
+        };
+        out.push(Arc::clone(elem));
     }
     Ok(CekValue::constant(Constant::List(
         Arc::clone(elem_ty),
-        out.into(),
+        out.into_iter().collect(),
     )))
 }
 
@@ -536,12 +412,12 @@ pub(super) fn choose_data(ctx: &mut BuiltinContext<'_>, args: Vec<CekValue>) -> 
         ctx.builtin_costs()
             .eval_six_lazy(F::ChooseData, as_data(&data), 1u8, 1u8, 1u8, 1u8, 1u8),
     )?;
-    Ok(match as_data(&data) {
-        PlutusData::Constr(_) => c_br,
-        PlutusData::Map(_) => m_br,
-        PlutusData::Array(_) => l_br,
-        PlutusData::BigInt(_) => i_br,
-        PlutusData::BoundedBytes(_) => b_br,
+    Ok(match as_data(&data).view() {
+        DataView::Constr(_, _) => c_br,
+        DataView::Map(_) => m_br,
+        DataView::List(_) => l_br,
+        DataView::I(_) => i_br,
+        DataView::B(_) => b_br,
     })
 }
 
@@ -566,30 +442,10 @@ pub(super) fn constr_data(ctx: &mut BuiltinContext<'_>, args: Vec<CekValue>) -> 
         Some(u) => charge_two(ctx, F::ConstrData, u, fields_const.as_ref())?,
         None => charge_two(ctx, F::ConstrData, tag_big, fields_const.as_ref())?,
     }
-    // `pallas_primitives::Constr` stores tags as `u64`, so earlier variants
-    // cannot represent out-of-range tags in `Constant::Data`.
-    let index = match checked {
-        Some(u) => u,
-        None => u64::try_from(tag_big)
-            .map_err(|_| fail(F::ConstrData, "constructor tag outside u64 range"))?,
-    };
-    let (tag, any_constructor) = match index {
-        0..=6 => (121 + index, None),
-        7..=127 => (1280 + (index - 7), None),
-        _ => (102, Some(index)),
-    };
-    let fields = maybe_indef(
-        as_list(&fields_const)
-            .iter()
-            .map(|x| as_data(x).clone())
-            .collect(),
-    );
-    Ok(CekValue::constant(Constant::Data(PlutusData::Constr(
-        Constr {
-            tag,
-            any_constructor,
-            fields,
-        },
+    let fields =
+        DataList::from_constant_list(as_list(&fields_const).clone()).expect("unlifted data list");
+    Ok(CekValue::constant(Constant::Data(Data::from_constr_parts(
+        tag_const, fields,
     ))))
 }
 
@@ -597,38 +453,26 @@ pub(super) fn map_data(ctx: &mut BuiltinContext<'_>, args: Vec<CekValue>) -> Bui
     let [e] = take_args(args);
     let entries_const = unlift_pair_data_list(e)?;
     charge_one(ctx, F::MapData, entries_const.as_ref())?;
-    let pairs = as_list(&entries_const)
-        .iter()
-        .map(|item| match item {
-            Constant::Pair(k, v) => (as_data(k).clone(), as_data(v).clone()),
-            _ => unreachable!("unlifted list of data pairs"),
-        })
-        .collect();
-    Ok(CekValue::constant(Constant::Data(PlutusData::Map(
-        KeyValuePairs::Def(pairs),
-    ))))
+    let entries = DataPairList::from_constant_list(as_list(&entries_const).clone())
+        .expect("unlifted list of data pairs");
+    Ok(CekValue::constant(Constant::Data(Data::map(entries))))
 }
 
 pub(super) fn list_data(ctx: &mut BuiltinContext<'_>, args: Vec<CekValue>) -> BuiltinResult {
     let [l] = take_args(args);
     let items_const = unlift_data_list(l)?;
     charge_one(ctx, F::ListData, items_const.as_ref())?;
-    let items = as_list(&items_const)
-        .iter()
-        .map(|x| as_data(x).clone())
-        .collect();
-    Ok(CekValue::constant(Constant::Data(PlutusData::Array(
-        maybe_indef(items),
-    ))))
+    let items =
+        DataList::from_constant_list(as_list(&items_const).clone()).expect("unlifted data list");
+    Ok(CekValue::constant(Constant::Data(Data::list(items))))
 }
 
 pub(super) fn i_data(ctx: &mut BuiltinContext<'_>, args: Vec<CekValue>) -> BuiltinResult {
     let [i] = take_args(args);
     let int_const = unlift_int(i)?;
-    let n = as_int(&int_const);
-    charge_one(ctx, F::IData, n)?;
-    Ok(CekValue::constant(Constant::Data(PlutusData::BigInt(
-        ibig_to_plutus_bigint(n),
+    charge_one(ctx, F::IData, as_int(&int_const))?;
+    Ok(CekValue::constant(Constant::Data(Data::from_int_constant(
+        int_const,
     ))))
 }
 
@@ -639,9 +483,9 @@ pub(super) fn b_data(ctx: &mut BuiltinContext<'_>, args: Vec<CekValue>) -> Built
         unreachable!("unlifted bytestring")
     };
     charge_one(ctx, F::BData, bs.as_slice())?;
-    Ok(CekValue::constant(Constant::Data(
-        PlutusData::BoundedBytes(BoundedBytes::from(bs.clone())),
-    )))
+    Ok(CekValue::constant(Constant::Data(Data::from_bs_constant(
+        bs_const,
+    ))))
 }
 
 pub(super) fn un_constr_data(ctx: &mut BuiltinContext<'_>, args: Vec<CekValue>) -> BuiltinResult {
@@ -649,15 +493,12 @@ pub(super) fn un_constr_data(ctx: &mut BuiltinContext<'_>, args: Vec<CekValue>) 
     let data_const = unlift_data(d_val)?;
     let d = as_data(&data_const);
     charge_one(ctx, F::UnConstrData, d)?;
-    let PlutusData::Constr(c) = d else {
+    let Some((tag, fields)) = d.constr_parts() else {
         return Err(fail(F::UnConstrData, "expected Constr constructor"));
     };
-    let idx = constr_index(c)
-        .map_err(|(tag, _)| fail(F::UnConstrData, format!("malformed Constr tag {tag}")))?;
-    let fields: ConstantList = c.fields.iter().cloned().map(Constant::Data).collect();
     Ok(CekValue::constant(Constant::Pair(
-        Arc::new(Constant::Integer(IBig::from(idx))),
-        Arc::new(Constant::List(data_ty(), fields)),
+        Arc::clone(tag),
+        Arc::new(Constant::List(data_ty(), fields.as_constant_list().clone())),
     )))
 }
 
@@ -666,19 +507,13 @@ pub(super) fn un_map_data(ctx: &mut BuiltinContext<'_>, args: Vec<CekValue>) -> 
     let data_const = unlift_data(d_val)?;
     let d = as_data(&data_const);
     charge_one(ctx, F::UnMapData, d)?;
-    let PlutusData::Map(kvs) = d else {
+    let DataView::Map(entries) = d.view() else {
         return Err(fail(F::UnMapData, "expected Map constructor"));
     };
-    let entries: ConstantList = kvs
-        .iter()
-        .map(|(k, v)| {
-            Constant::Pair(
-                Arc::new(Constant::Data(k.clone())),
-                Arc::new(Constant::Data(v.clone())),
-            )
-        })
-        .collect();
-    Ok(CekValue::constant(Constant::List(pair_data_ty(), entries)))
+    Ok(CekValue::constant(Constant::List(
+        pair_data_ty(),
+        entries.as_constant_list().clone(),
+    )))
 }
 
 pub(super) fn un_list_data(ctx: &mut BuiltinContext<'_>, args: Vec<CekValue>) -> BuiltinResult {
@@ -686,11 +521,13 @@ pub(super) fn un_list_data(ctx: &mut BuiltinContext<'_>, args: Vec<CekValue>) ->
     let data_const = unlift_data(d_val)?;
     let d = as_data(&data_const);
     charge_one(ctx, F::UnListData, d)?;
-    let PlutusData::Array(xs) = d else {
+    let DataView::List(items) = d.view() else {
         return Err(fail(F::UnListData, "expected List constructor"));
     };
-    let items: ConstantList = xs.iter().cloned().map(Constant::Data).collect();
-    Ok(CekValue::constant(Constant::List(data_ty(), items)))
+    Ok(CekValue::constant(Constant::List(
+        data_ty(),
+        items.as_constant_list().clone(),
+    )))
 }
 
 pub(super) fn un_i_data(ctx: &mut BuiltinContext<'_>, args: Vec<CekValue>) -> BuiltinResult {
@@ -698,12 +535,10 @@ pub(super) fn un_i_data(ctx: &mut BuiltinContext<'_>, args: Vec<CekValue>) -> Bu
     let data_const = unlift_data(d_val)?;
     let d = as_data(&data_const);
     charge_one(ctx, F::UnIData, d)?;
-    let PlutusData::BigInt(n) = d else {
+    let Some(int_const) = d.int_constant() else {
         return Err(fail(F::UnIData, "expected I constructor"));
     };
-    Ok(CekValue::constant(Constant::Integer(
-        plutus_bigint_to_ibig(n),
-    )))
+    Ok(CekValue::Constant(Arc::clone(int_const)))
 }
 
 pub(super) fn un_b_data(ctx: &mut BuiltinContext<'_>, args: Vec<CekValue>) -> BuiltinResult {
@@ -711,12 +546,10 @@ pub(super) fn un_b_data(ctx: &mut BuiltinContext<'_>, args: Vec<CekValue>) -> Bu
     let data_const = unlift_data(d_val)?;
     let d = as_data(&data_const);
     charge_one(ctx, F::UnBData, d)?;
-    let PlutusData::BoundedBytes(bs) = d else {
+    let Some(bs_const) = d.bs_constant() else {
         return Err(fail(F::UnBData, "expected B constructor"));
     };
-    Ok(CekValue::constant(Constant::ByteString(
-        bs.as_slice().to_vec(),
-    )))
+    Ok(CekValue::Constant(Arc::clone(bs_const)))
 }
 
 pub(super) fn equals_data(ctx: &mut BuiltinContext<'_>, args: Vec<CekValue>) -> BuiltinResult {
@@ -725,7 +558,7 @@ pub(super) fn equals_data(ctx: &mut BuiltinContext<'_>, args: Vec<CekValue>) -> 
     let b = unlift_data(b_val)?;
     let (da, db) = (as_data(&a), as_data(&b));
     charge_two(ctx, F::EqualsData, da, db)?;
-    Ok(CekValue::constant(Constant::Bool(plutus_data_eq(da, db))))
+    Ok(CekValue::constant(Constant::Bool(da == db)))
 }
 
 pub(super) fn mk_pair_data(ctx: &mut BuiltinContext<'_>, args: Vec<CekValue>) -> BuiltinResult {
@@ -766,4 +599,132 @@ pub(super) fn serialise_data(ctx: &mut BuiltinContext<'_>, args: Vec<CekValue>) 
     d.encode_canonical(&mut enc)
         .map_err(|err| fail(F::SerialiseData, err.to_string()))?;
     Ok(CekValue::constant(Constant::ByteString(buf)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::uplc::cost::CostModel;
+    use crate::uplc::machine::BudgetTracker;
+
+    #[test]
+    fn collection_and_data_builtins_share_payloads_by_pointer() {
+        let costs = CostModel::unit();
+        let mut budget = BudgetTracker::counting(&costs.machine, 200);
+        let mut logs = Vec::new();
+        let mut ctx = BuiltinContext::new(&costs, &mut budget, &mut logs);
+
+        let big_int = Arc::new(Constant::Integer(IBig::from(123_456)));
+        let big_bs = Arc::new(Constant::ByteString(vec![0xab; 128]));
+        let data_i = i_data(&mut ctx, vec![CekValue::Constant(Arc::clone(&big_int))])
+            .unwrap()
+            .into_constant()
+            .unwrap();
+        let data_b = b_data(&mut ctx, vec![CekValue::Constant(Arc::clone(&big_bs))])
+            .unwrap()
+            .into_constant()
+            .unwrap();
+
+        let un_i = un_i_data(&mut ctx, vec![CekValue::Constant(Arc::clone(&data_i))])
+            .unwrap()
+            .into_constant()
+            .unwrap();
+        let un_b = un_b_data(&mut ctx, vec![CekValue::Constant(Arc::clone(&data_b))])
+            .unwrap()
+            .into_constant()
+            .unwrap();
+        assert!(Arc::ptr_eq(&un_i, &big_int));
+        assert!(Arc::ptr_eq(&un_b, &big_bs));
+
+        let data_list = ConstantList::new()
+            .cons(Arc::clone(&data_b))
+            .cons(Arc::clone(&data_i));
+        let data_list_const = Arc::new(Constant::List(data_ty(), data_list.clone()));
+
+        let wrapped_list = list_data(
+            &mut ctx,
+            vec![CekValue::Constant(Arc::clone(&data_list_const))],
+        )
+        .unwrap()
+        .into_constant()
+        .unwrap();
+        let unwrapped_list = un_list_data(&mut ctx, vec![CekValue::Constant(wrapped_list)])
+            .unwrap()
+            .into_constant()
+            .unwrap();
+        assert!(as_list(&unwrapped_list).ptr_eq(&data_list));
+
+        let wrapped_constr = constr_data(
+            &mut ctx,
+            vec![
+                CekValue::Constant(Arc::clone(&big_int)),
+                CekValue::Constant(Arc::clone(&data_list_const)),
+            ],
+        )
+        .unwrap()
+        .into_constant()
+        .unwrap();
+        let unwrapped_constr = un_constr_data(&mut ctx, vec![CekValue::Constant(wrapped_constr)])
+            .unwrap()
+            .into_constant()
+            .unwrap();
+        let Constant::Pair(out_tag, out_fields) = unwrapped_constr.as_ref() else {
+            panic!("expected pair");
+        };
+        assert!(Arc::ptr_eq(out_tag, &big_int));
+        assert!(as_list(out_fields).ptr_eq(&data_list));
+
+        let pair_list = ConstantList::new().cons(Arc::new(Constant::Pair(
+            Arc::clone(&data_i),
+            Arc::clone(&data_b),
+        )));
+        let pair_list_const = Arc::new(Constant::List(pair_data_ty(), pair_list.clone()));
+        let wrapped_map = map_data(&mut ctx, vec![CekValue::Constant(pair_list_const)])
+            .unwrap()
+            .into_constant()
+            .unwrap();
+        let unwrapped_map = un_map_data(&mut ctx, vec![CekValue::Constant(wrapped_map)])
+            .unwrap()
+            .into_constant()
+            .unwrap();
+        assert!(as_list(&unwrapped_map).ptr_eq(&pair_list));
+
+        let arr = list_to_array(&mut ctx, vec![CekValue::Constant(data_list_const)])
+            .unwrap()
+            .into_constant()
+            .unwrap();
+        let idx0 = index_array(
+            &mut ctx,
+            vec![
+                CekValue::Constant(Arc::clone(&arr)),
+                CekValue::constant(Constant::Integer(IBig::from(0))),
+            ],
+        )
+        .unwrap()
+        .into_constant()
+        .unwrap();
+        assert!(Arc::ptr_eq(&idx0, &data_i));
+
+        let multi = multi_index_array(
+            &mut ctx,
+            vec![
+                CekValue::Constant(arr),
+                CekValue::constant(Constant::List(
+                    Arc::new(Type::Integer),
+                    vec![
+                        Constant::Integer(IBig::from(1)),
+                        Constant::Integer(IBig::from(0)),
+                    ]
+                    .into(),
+                )),
+            ],
+        )
+        .unwrap()
+        .into_constant()
+        .unwrap();
+        let arcs: Vec<&Arc<Constant>> = as_list(&multi).iter_arcs().collect();
+        assert_eq!(arcs.len(), 2);
+        assert!(Arc::ptr_eq(arcs[0], &data_b));
+        assert!(Arc::ptr_eq(arcs[1], &data_i));
+    }
 }

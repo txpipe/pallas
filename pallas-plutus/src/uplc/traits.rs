@@ -10,10 +10,7 @@ use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, LazyLock};
 
-use pallas_codec::utils::{KeyValuePairs, MaybeIndefArray};
-use pallas_primitives::PlutusData;
-
-use super::{Constant, Term, Type};
+use super::{Constant, Data, DataView, Term, Type};
 
 fn detach_term_children(term: &mut Term, pending: &mut Vec<Arc<Term>>) {
     static DUMMY: LazyLock<Arc<Term>> = LazyLock::new(|| Arc::new(Term::Error));
@@ -390,58 +387,12 @@ impl fmt::Debug for Type {
     }
 }
 
-/// Drains `PlutusData` children iteratively so dropping `Constant::Data` never
-/// relies on `PlutusData`'s recursive drop.
-fn drain_plutus_data(root: &mut PlutusData) {
-    let mut pending = Vec::new();
-    match root {
-        PlutusData::Array(MaybeIndefArray::Def(xs) | MaybeIndefArray::Indef(xs)) => {
-            pending.append(xs);
-        }
-        PlutusData::Map(KeyValuePairs::Def(kvs) | KeyValuePairs::Indef(kvs)) => {
-            for (k, v) in std::mem::take(kvs) {
-                pending.push(k);
-                pending.push(v);
-            }
-        }
-        PlutusData::Constr(c) => match &mut c.fields {
-            MaybeIndefArray::Def(xs) | MaybeIndefArray::Indef(xs) => pending.append(xs),
-        },
-        PlutusData::BigInt(_) | PlutusData::BoundedBytes(_) => return,
-    }
-    while let Some(data) = pending.pop() {
-        match data {
-            PlutusData::Array(MaybeIndefArray::Def(xs) | MaybeIndefArray::Indef(xs)) => {
-                pending.extend(xs);
-            }
-            PlutusData::Map(KeyValuePairs::Def(kvs) | KeyValuePairs::Indef(kvs)) => {
-                for (k, v) in kvs {
-                    pending.push(k);
-                    pending.push(v);
-                }
-            }
-            PlutusData::Constr(c) => match c.fields {
-                MaybeIndefArray::Def(xs) | MaybeIndefArray::Indef(xs) => pending.extend(xs),
-            },
-            PlutusData::BigInt(_) | PlutusData::BoundedBytes(_) => {}
-        }
-    }
-}
-
-fn detach_constant_children(
-    constant: &mut Constant,
-    pending_owned: &mut Vec<Constant>,
-    pending_arcs: &mut Vec<Arc<Constant>>,
-) {
+fn detach_constant_children(constant: &mut Constant, pending_arcs: &mut Vec<Arc<Constant>>) {
     static DUMMY: LazyLock<Arc<Constant>> = LazyLock::new(|| Arc::new(Constant::Unit));
     let dummy = &*DUMMY;
     match constant {
         Constant::List(_, items) => items.detach_into(pending_arcs),
-        Constant::Array(_, items) => {
-            if !items.is_empty() {
-                pending_owned.extend(std::mem::take(items));
-            }
-        }
+        Constant::Array(_, items) => items.detach_into(pending_arcs),
         Constant::Pair(fst, snd) => {
             if !Arc::ptr_eq(fst, dummy) {
                 pending_arcs.push(std::mem::replace(fst, Arc::clone(dummy)));
@@ -450,7 +401,7 @@ fn detach_constant_children(
                 pending_arcs.push(std::mem::replace(snd, Arc::clone(dummy)));
             }
         }
-        Constant::Data(data) => drain_plutus_data(data),
+        Constant::Data(data) => data.detach_into(pending_arcs),
         Constant::Integer(_)
         | Constant::ByteString(_)
         | Constant::String(_)
@@ -471,98 +422,37 @@ impl Drop for Constant {
         ) {
             return;
         }
-        let mut pending_owned = Vec::new();
         let mut pending_arcs = Vec::new();
-        detach_constant_children(self, &mut pending_owned, &mut pending_arcs);
-        drop_constants(pending_owned, pending_arcs);
+        detach_constant_children(self, &mut pending_arcs);
+        drop_constants(pending_arcs);
     }
 }
 
 /// Drops constants and everything only they hold on an explicit heap stack.
-pub(super) fn drop_constants(
-    mut pending_owned: Vec<Constant>,
-    mut pending_arcs: Vec<Arc<Constant>>,
-) {
-    loop {
-        if let Some(mut child) = pending_owned.pop() {
-            detach_constant_children(&mut child, &mut pending_owned, &mut pending_arcs);
-        } else if let Some(arc) = pending_arcs.pop() {
-            if let Some(mut inner) = Arc::into_inner(arc) {
-                detach_constant_children(&mut inner, &mut pending_owned, &mut pending_arcs);
-            }
-        } else {
-            break;
+pub(super) fn drop_constants(mut pending_arcs: Vec<Arc<Constant>>) {
+    while let Some(arc) = pending_arcs.pop() {
+        if let Some(mut inner) = Arc::into_inner(arc) {
+            detach_constant_children(&mut inner, &mut pending_arcs);
         }
     }
 }
 
 impl Clone for Constant {
     fn clone(&self) -> Self {
-        struct SeqFrame<'a> {
-            ty: Arc<Type>,
-            src: &'a [Constant],
-            next: usize,
-            out: Vec<Constant>,
-        }
-
-        fn clone_leaf_or_open(c: &Constant) -> Result<Constant, (&Constant, SeqFrame<'_>)> {
-            match c {
-                Constant::Integer(i) => Ok(Constant::Integer(i.clone())),
-                Constant::ByteString(b) => Ok(Constant::ByteString(b.clone())),
-                Constant::String(s) => Ok(Constant::String(s.clone())),
-                Constant::Unit => Ok(Constant::Unit),
-                Constant::Bool(b) => Ok(Constant::Bool(*b)),
-                Constant::Data(d) => Ok(Constant::Data(d.clone())),
-                Constant::Bls12_381G1Element(g) => Ok(Constant::Bls12_381G1Element(g.clone())),
-                Constant::Bls12_381G2Element(g) => Ok(Constant::Bls12_381G2Element(g.clone())),
-                Constant::Bls12_381MlResult(m) => Ok(Constant::Bls12_381MlResult(m.clone())),
-                Constant::Value(v) => Ok(Constant::Value(v.clone())),
-                Constant::Pair(fst, snd) => Ok(Constant::Pair(Arc::clone(fst), Arc::clone(snd))),
-                Constant::List(ty, items) => Ok(Constant::List(Arc::clone(ty), items.clone())),
-                Constant::Array(ty, items) if items.is_empty() => {
-                    Ok(Constant::Array(Arc::clone(ty), Vec::new()))
-                }
-                Constant::Array(ty, items) => Err((
-                    &items[0],
-                    SeqFrame {
-                        ty: Arc::clone(ty),
-                        src: items,
-                        next: 1,
-                        out: Vec::with_capacity(items.len()),
-                    },
-                )),
-            }
-        }
-
-        let mut stack: Vec<SeqFrame<'_>> = Vec::new();
-        let mut cursor = self;
-        loop {
-            let mut value = match clone_leaf_or_open(cursor) {
-                Ok(val) => val,
-                Err((first_child, frame)) => {
-                    stack.push(frame);
-                    cursor = first_child;
-                    continue;
-                }
-            };
-
-            loop {
-                match stack.last_mut() {
-                    None => return value,
-                    Some(SeqFrame { src, next, out, .. }) => {
-                        out.push(value);
-                        if *next < src.len() {
-                            cursor = &src[*next];
-                            *next += 1;
-                            break;
-                        }
-                        let Some(SeqFrame { ty, out, .. }) = stack.pop() else {
-                            unreachable!()
-                        };
-                        value = Constant::Array(ty, out);
-                    }
-                }
-            }
+        match self {
+            Constant::Integer(i) => Constant::Integer(i.clone()),
+            Constant::ByteString(b) => Constant::ByteString(b.clone()),
+            Constant::String(s) => Constant::String(s.clone()),
+            Constant::Unit => Constant::Unit,
+            Constant::Bool(b) => Constant::Bool(*b),
+            Constant::Data(d) => Constant::Data(d.clone()),
+            Constant::Bls12_381G1Element(g) => Constant::Bls12_381G1Element(g.clone()),
+            Constant::Bls12_381G2Element(g) => Constant::Bls12_381G2Element(g.clone()),
+            Constant::Bls12_381MlResult(m) => Constant::Bls12_381MlResult(m.clone()),
+            Constant::Value(v) => Constant::Value(v.clone()),
+            Constant::Pair(fst, snd) => Constant::Pair(Arc::clone(fst), Arc::clone(snd)),
+            Constant::List(ty, items) => Constant::List(Arc::clone(ty), items.clone()),
+            Constant::Array(ty, items) => Constant::Array(Arc::clone(ty), items.clone()),
         }
     }
 }
@@ -693,7 +583,22 @@ impl PartialEq for Constant {
                     {
                         return false;
                     }
-                    pending.extend(lx.iter().rev().zip(rx.iter().rev()));
+                    if lx.ptr_eq(rx) {
+                        continue;
+                    }
+                    for (l, r) in lx.iter_arcs().rev().zip(rx.iter_arcs().rev()) {
+                        if Arc::ptr_eq(l, r) {
+                            continue;
+                        }
+                        if (Arc::strong_count(l) > 1 || Arc::strong_count(r) > 1)
+                            && !seen_pairs
+                                .get_or_insert_with(HashSet::new)
+                                .insert((Arc::as_ptr(l), Arc::as_ptr(r)))
+                        {
+                            continue;
+                        }
+                        pending.push((l.as_ref(), r.as_ref()));
+                    }
                 }
                 (Self::Pair(la, lb), Self::Pair(ra, rb)) => {
                     for (l, r) in [(lb, rb), (la, ra)] {
@@ -710,11 +615,91 @@ impl PartialEq for Constant {
                         pending.push((l, r));
                     }
                 }
-                (Self::Data(a), Self::Data(b)) => {
-                    if !super::machine::plutus_data_eq(a, b) {
-                        return false;
+                (Self::Data(a), Self::Data(b)) => match (a.view(), b.view()) {
+                    (DataView::Constr(lt, lf), DataView::Constr(rt, rf)) => {
+                        if !std::ptr::eq(lt, rt) && lt != rt {
+                            return false;
+                        }
+                        let (lx, rx) = (lf.as_constant_list(), rf.as_constant_list());
+                        if lx.len() != rx.len() {
+                            return false;
+                        }
+                        let (mut left_l, mut right_l) = (lx, rx);
+                        while let (Some((l, left_tail)), Some((r, right_tail))) =
+                            (left_l.split_first(), right_l.split_first())
+                        {
+                            if left_l.ptr_eq(right_l) {
+                                break;
+                            }
+                            if !Arc::ptr_eq(l, r)
+                                && ((Arc::strong_count(l) <= 1 && Arc::strong_count(r) <= 1)
+                                    || seen_pairs
+                                        .get_or_insert_with(HashSet::new)
+                                        .insert((Arc::as_ptr(l), Arc::as_ptr(r))))
+                            {
+                                pending.push((l.as_ref(), r.as_ref()));
+                            }
+                            (left_l, right_l) = (left_tail, right_tail);
+                        }
                     }
-                }
+                    (DataView::List(la), DataView::List(ra)) => {
+                        let (lx, rx) = (la.as_constant_list(), ra.as_constant_list());
+                        if lx.len() != rx.len() {
+                            return false;
+                        }
+                        let (mut left_l, mut right_l) = (lx, rx);
+                        while let (Some((l, left_tail)), Some((r, right_tail))) =
+                            (left_l.split_first(), right_l.split_first())
+                        {
+                            if left_l.ptr_eq(right_l) {
+                                break;
+                            }
+                            if !Arc::ptr_eq(l, r)
+                                && ((Arc::strong_count(l) <= 1 && Arc::strong_count(r) <= 1)
+                                    || seen_pairs
+                                        .get_or_insert_with(HashSet::new)
+                                        .insert((Arc::as_ptr(l), Arc::as_ptr(r))))
+                            {
+                                pending.push((l.as_ref(), r.as_ref()));
+                            }
+                            (left_l, right_l) = (left_tail, right_tail);
+                        }
+                    }
+                    (DataView::Map(lm), DataView::Map(rm)) => {
+                        let (lx, rx) = (lm.as_constant_list(), rm.as_constant_list());
+                        if lx.len() != rx.len() {
+                            return false;
+                        }
+                        let (mut left_l, mut right_l) = (lx, rx);
+                        while let (Some((l, left_tail)), Some((r, right_tail))) =
+                            (left_l.split_first(), right_l.split_first())
+                        {
+                            if left_l.ptr_eq(right_l) {
+                                break;
+                            }
+                            if !Arc::ptr_eq(l, r)
+                                && ((Arc::strong_count(l) <= 1 && Arc::strong_count(r) <= 1)
+                                    || seen_pairs
+                                        .get_or_insert_with(HashSet::new)
+                                        .insert((Arc::as_ptr(l), Arc::as_ptr(r))))
+                            {
+                                pending.push((l.as_ref(), r.as_ref()));
+                            }
+                            (left_l, right_l) = (left_tail, right_tail);
+                        }
+                    }
+                    (DataView::I(li), DataView::I(ri)) => {
+                        if !std::ptr::eq(li, ri) && li != ri {
+                            return false;
+                        }
+                    }
+                    (DataView::B(lb), DataView::B(rb)) => {
+                        if !std::ptr::eq(lb, rb) && lb != rb {
+                            return false;
+                        }
+                    }
+                    _ => return false,
+                },
                 (Self::Bls12_381G1Element(a), Self::Bls12_381G1Element(b)) => {
                     if a != b {
                         return false;
@@ -750,17 +735,19 @@ impl Constant {
     ) -> fmt::Result {
         enum Step<'a> {
             Constant(&'a Constant, Option<&'a Type>),
-            Data(&'a PlutusData),
+            Data(&'a Data),
             Str(&'static str),
         }
 
-        fn push_data_slice<'a>(stack: &mut Vec<Step<'a>>, items: &'a [PlutusData]) {
-            for (idx, item) in items.iter().enumerate().rev() {
-                stack.push(Step::Data(item));
+        fn push_data_list<'a>(stack: &mut Vec<Step<'a>>, items: &'a super::DataList) {
+            let first = stack.len();
+            for (idx, item) in items.iter().enumerate() {
                 if idx > 0 {
                     stack.push(Step::Str(", "));
                 }
+                stack.push(Step::Data(item));
             }
+            stack[first..].reverse();
         }
 
         let mut stack = vec![Step::Constant(self, expected)];
@@ -847,49 +834,34 @@ impl Constant {
                     Self::Bls12_381MlResult(m) => write!(f, "Bls12_381MlResult({m:?})")?,
                     Self::Value(v) => write!(f, "Value({v:?})")?,
                 },
-                Step::Data(data) => match data {
-                    PlutusData::BigInt(bi) => write!(f, "BigInt({bi:?})")?,
-                    PlutusData::BoundedBytes(bs) => write!(f, "BoundedBytes({bs:?})")?,
-                    PlutusData::Array(arr) => {
-                        let (prefix, xs) = match arr {
-                            MaybeIndefArray::Def(xs) => ("Array(Def([", xs.as_slice()),
-                            MaybeIndefArray::Indef(xs) => ("Array(Indef([", xs.as_slice()),
-                        };
-                        f.write_str(prefix)?;
-                        stack.push(Step::Str("]))"));
-                        push_data_slice(&mut stack, xs);
+                Step::Data(data) => match data.view() {
+                    DataView::I(n) => write!(f, "I({n:?})")?,
+                    DataView::B(bs) => write!(f, "B({bs:?})")?,
+                    DataView::List(items) => {
+                        f.write_str("List([")?;
+                        stack.push(Step::Str("])"));
+                        push_data_list(&mut stack, items);
                     }
-                    PlutusData::Map(kvs) => {
-                        let (prefix, pairs) = match kvs {
-                            KeyValuePairs::Def(pairs) => ("Map(Def([", pairs.as_slice()),
-                            KeyValuePairs::Indef(pairs) => ("Map(Indef([", pairs.as_slice()),
-                        };
-                        f.write_str(prefix)?;
-                        stack.push(Step::Str("]))"));
-                        for (idx, (k, v)) in pairs.iter().enumerate().rev() {
-                            stack.push(Step::Str(")"));
-                            stack.push(Step::Data(v));
-                            stack.push(Step::Str(", "));
-                            stack.push(Step::Data(k));
-                            stack.push(Step::Str("("));
+                    DataView::Map(entries) => {
+                        f.write_str("Map([")?;
+                        stack.push(Step::Str("])"));
+                        let first = stack.len();
+                        for (idx, (k, v)) in entries.iter().enumerate() {
                             if idx > 0 {
                                 stack.push(Step::Str(", "));
                             }
+                            stack.push(Step::Str("("));
+                            stack.push(Step::Data(k));
+                            stack.push(Step::Str(", "));
+                            stack.push(Step::Data(v));
+                            stack.push(Step::Str(")"));
                         }
+                        stack[first..].reverse();
                     }
-                    PlutusData::Constr(c) => {
-                        write!(
-                            f,
-                            "Constr(Constr {{ tag: {}, any_constructor: {:?}, fields: ",
-                            c.tag, c.any_constructor
-                        )?;
-                        let (prefix, xs) = match &c.fields {
-                            MaybeIndefArray::Def(xs) => ("Def([", xs.as_slice()),
-                            MaybeIndefArray::Indef(xs) => ("Indef([", xs.as_slice()),
-                        };
-                        f.write_str(prefix)?;
-                        stack.push(Step::Str("]) })"));
-                        push_data_slice(&mut stack, xs);
+                    DataView::Constr(tag, fields) => {
+                        write!(f, "Constr({tag:?}, [")?;
+                        stack.push(Step::Str("])"));
+                        push_data_list(&mut stack, fields);
                     }
                 },
             }
@@ -1063,9 +1035,9 @@ mod tests {
         assert_eq!(list_a, list_b);
         assert_ne!(list_a, list_diff);
 
-        let arr_a = Constant::Array(Arc::clone(&dag_a), Vec::new());
-        let arr_b = Constant::Array(Arc::clone(&dag_b), Vec::new());
-        let arr_diff = Constant::Array(Arc::clone(&dag_diff), Vec::new());
+        let arr_a = Constant::Array(Arc::clone(&dag_a), crate::uplc::ConstantArray::new());
+        let arr_b = Constant::Array(Arc::clone(&dag_b), crate::uplc::ConstantArray::new());
+        let arr_diff = Constant::Array(Arc::clone(&dag_diff), crate::uplc::ConstantArray::new());
         assert_eq!(arr_a, arr_b);
         assert_ne!(arr_a, arr_diff);
 

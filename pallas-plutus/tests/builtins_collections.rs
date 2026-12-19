@@ -6,9 +6,9 @@ use common::default_cost_model_for_testing;
 use dashu_int::IBig;
 use pallas_codec::minicbor;
 use pallas_codec::utils::{Int, KeyValuePairs, MaybeIndefArray};
-use pallas_plutus::uplc::cost::size::{data_size, integer_literally};
+use pallas_plutus::uplc::cost::size::{integer_literally, uplc_data_size};
 use pallas_plutus::uplc::{
-    Constant, ConstantList, CostModel, DefaultFunction, EvalOutcome, ExBudget, MachineError,
+    Constant, ConstantList, CostModel, Data, DefaultFunction, EvalOutcome, ExBudget, MachineError,
     Program, SemanticsVariant, Term, Type,
 };
 use pallas_primitives::{BigInt, BoundedBytes, Constr, PlutusData};
@@ -86,7 +86,11 @@ fn d_constr(tag: u64, any_constructor: Option<u64>, fields: Vec<PlutusData>) -> 
     })
 }
 
-fn serialise_hex(costs: &CostModel, data: PlutusData) -> (String, ExBudget) {
+fn to_data(pd: &PlutusData) -> Data {
+    Data::try_from(pd).expect("valid PlutusData")
+}
+
+fn serialise_hex(costs: &CostModel, data: Data) -> (String, ExBudget) {
     let (res, spent) = eval_ok(
         costs,
         DefaultFunction::SerialiseData,
@@ -228,8 +232,9 @@ fn serialise_data_golden_vectors_and_budget() {
         ),
     ];
 
-    for (data, expected_hex) in cases {
-        let size = data_size(&data);
+    for (plutus_data, expected_hex) in cases {
+        let data = to_data(&plutus_data);
+        let size = uplc_data_size(&data);
         let (actual_hex, spent) = serialise_hex(&costs, data);
         assert_eq!(actual_hex, expected_hex);
         let expected_budget = step_overhead(&costs, DefaultFunction::SerialiseData, 1)
@@ -243,14 +248,13 @@ fn serialise_data_golden_vectors_and_budget() {
     }
 
     // CBOR/DataStability.hs vectors.
-    let auction = d_constr(
-        121,
-        None,
+    let auction = Data::constr(
+        0,
         vec![
-            d_bytes(
-                &hex::decode("bd99a373075d42fe4ac9109515e46303d0940cb9620bf058b87986a9").unwrap(),
+            Data::bytes(
+                hex::decode("bd99a373075d42fe4ac9109515e46303d0940cb9620bf058b87986a9").unwrap(),
             ),
-            d_constr(121, None, vec![]),
+            Data::constr(0, vec![]),
         ],
     );
     assert_eq!(
@@ -258,27 +262,29 @@ fn serialise_data_golden_vectors_and_budget() {
         "d8799f581cbd99a373075d42fe4ac9109515e46303d0940cb9620bf058b87986a9d87980ff"
     );
 
-    let future = d_constr(
-        121,
-        None,
-        vec![d_constr(
-            121,
-            None,
+    let future = Data::constr(
+        0,
+        vec![Data::constr(
+            0,
             vec![
-                d_list(vec![d_constr(
-                    121,
-                    None,
+                Data::list(vec![Data::constr(
+                    0,
                     vec![
-                        d_bytes(&[]),
-                        d_list(vec![d_constr(121, None, vec![d_bytes(&[]), d_int(2123)])]),
+                        Data::bytes(vec![]),
+                        Data::list(vec![Data::constr(
+                            0,
+                            vec![Data::bytes(vec![]), Data::integer(2123)],
+                        )]),
                     ],
                 )]),
-                d_list(vec![d_constr(
-                    121,
-                    None,
+                Data::list(vec![Data::constr(
+                    0,
                     vec![
-                        d_bytes(&[]),
-                        d_list(vec![d_constr(121, None, vec![d_bytes(&[]), d_int(2223)])]),
+                        Data::bytes(vec![]),
+                        Data::list(vec![Data::constr(
+                            0,
+                            vec![Data::bytes(vec![]), Data::integer(2223)],
+                        )]),
                     ],
                 )]),
             ],
@@ -293,7 +299,7 @@ fn serialise_data_golden_vectors_and_budget() {
 #[test]
 fn equals_data_semantics_and_lazy_min_size_budget() {
     let costs = default_cost_model_for_testing();
-    let eq = |a: PlutusData, b: PlutusData| {
+    let eq = |a: Data, b: Data| {
         eval_ok(
             &costs,
             DefaultFunction::EqualsData,
@@ -303,52 +309,70 @@ fn equals_data_semantics_and_lazy_min_size_budget() {
 
     // Def vs Indef ignored.
     assert_eq!(
-        eq(d_list(vec![d_int(1)]), d_list_indef(vec![d_int(1)])).0,
+        eq(
+            to_data(&d_list(vec![d_int(1)])),
+            to_data(&d_list_indef(vec![d_int(1)]))
+        )
+        .0,
         Constant::Bool(true)
     );
     assert_eq!(
         eq(
-            d_map(vec![(d_int(1), d_int(2))]),
-            d_map_indef(vec![(d_int(1), d_int(2))])
+            to_data(&d_map(vec![(d_int(1), d_int(2))])),
+            to_data(&d_map_indef(vec![(d_int(1), d_int(2))]))
         )
         .0,
         Constant::Bool(true)
     );
     // Tag 121 == tag 102 with index 0.
     assert_eq!(
-        eq(d_constr(121, None, vec![]), d_constr(102, Some(0), vec![])).0,
+        eq(
+            to_data(&d_constr(121, None, vec![])),
+            to_data(&d_constr(102, Some(0), vec![]))
+        )
+        .0,
         Constant::Bool(true)
     );
     // Exact integer equality across representations.
-    assert_eq!(eq(d_int(0), d_biguint(&[])).0, Constant::Bool(true));
-    assert_eq!(eq(d_int(0), d_bignint(&[])).0, Constant::Bool(false));
-    assert_eq!(eq(d_int(-1), d_bignint(&[])).0, Constant::Bool(true));
+    assert_eq!(
+        eq(to_data(&d_int(0)), to_data(&d_biguint(&[]))).0,
+        Constant::Bool(true)
+    );
+    assert_eq!(
+        eq(to_data(&d_int(0)), to_data(&d_bignint(&[]))).0,
+        Constant::Bool(false)
+    );
+    assert_eq!(
+        eq(to_data(&d_int(-1)), to_data(&d_bignint(&[]))).0,
+        Constant::Bool(true)
+    );
     let neg_pow64 = PlutusData::BigInt(BigInt::Int(Int(minicbor::data::Int::try_from(
         -(1i128 << 64),
     )
     .unwrap())));
-    assert_eq!(eq(neg_pow64, d_bignint(&[0xff; 8])).0, Constant::Bool(true));
-    // Map entry order is significant.
-    let m1 = d_map(vec![(d_int(1), d_int(2)), (d_int(3), d_int(4))]);
-    let m2 = d_map(vec![(d_int(3), d_int(4)), (d_int(1), d_int(2))]);
-    assert_eq!(eq(m1, m2).0, Constant::Bool(false));
-    // Malformed Constr tags do not panic.
-    let bad1 = d_constr(999, None, vec![]);
-    let bad2 = d_constr(102, None, vec![]);
-    assert_eq!(eq(bad1.clone(), bad1).0, Constant::Bool(true));
     assert_eq!(
-        eq(d_constr(999, None, vec![]), bad2).0,
-        Constant::Bool(false)
+        eq(to_data(&neg_pow64), to_data(&d_bignint(&[0xff; 8]))).0,
+        Constant::Bool(true)
     );
+    // Map entry order is significant.
+    let m1 = Data::map(vec![
+        (Data::integer(1), Data::integer(2)),
+        (Data::integer(3), Data::integer(4)),
+    ]);
+    let m2 = Data::map(vec![
+        (Data::integer(3), Data::integer(4)),
+        (Data::integer(1), Data::integer(2)),
+    ]);
+    assert_eq!(eq(m1, m2).0, Constant::Bool(false));
 
     // Verify MinSize budget uses min(data_size(a), data_size(b)).
-    let small = d_int(0);
-    let big = d_list(vec![d_int(1); 200]);
+    let small = Data::integer(0);
+    let big = Data::list(vec![Data::integer(1); 200]);
     let (_, spent) = eq(small.clone(), big);
     let expected = step_overhead(&costs, DefaultFunction::EqualsData, 2).saturating_add(
         costs
             .builtins
-            .eval_two(DefaultFunction::EqualsData, data_size(&small), 99999)
+            .eval_two(DefaultFunction::EqualsData, uplc_data_size(&small), 99999)
             .unwrap(),
     );
     assert_eq!(spent, expected);
@@ -361,16 +385,16 @@ fn equals_and_serialise_handle_deep_nesting_on_2mib_stack() {
         .spawn(|| {
             let costs = default_cost_model_for_testing();
             let depth = 10_000usize;
-            let build = |leaf: PlutusData| {
+            let build = |leaf: Data| {
                 let mut cur = leaf;
                 for _ in 0..depth {
-                    cur = d_list(vec![cur]);
+                    cur = Data::list(vec![cur]);
                 }
                 Constant::Data(cur)
             };
-            let a = build(d_int(1));
-            let b = build(d_int(1));
-            let c = build(d_int(2));
+            let a = build(Data::integer(1));
+            let b = build(Data::integer(1));
+            let c = build(Data::integer(2));
 
             let (eq_true, _) = eval_ok(
                 &costs,
@@ -397,11 +421,291 @@ fn equals_and_serialise_handle_deep_nesting_on_2mib_stack() {
 }
 
 #[test]
+fn legacy_constr_data_accepts_arbitrary_integer_indices() {
+    let base_costs = default_cost_model_for_testing();
+    let fields = ConstantList::new().cons(Arc::new(Constant::Data(Data::integer(99))));
+    let fields_term = con(Constant::List(Arc::new(Type::Data), fields.clone()));
+
+    let cases: Vec<(IBig, String)> = vec![
+        (IBig::from(-1), "d86682209f1863ff".into()),
+        (
+            IBig::from(1u128 << 64),
+            "d86682c2490100000000000000009f1863ff".into(),
+        ),
+        (
+            IBig::from(-(1i128 << 64)),
+            "d866823bffffffffffffffff9f1863ff".into(),
+        ),
+        (
+            IBig::from(-(1i128 << 64) - 1),
+            "d86682c3490100000000000000009f1863ff".into(),
+        ),
+        (IBig::from(1) << (65 * 8), {
+            let mut s = String::from("d86682c2584201");
+            s.push_str(&"00".repeat(65));
+            s.push_str("9f1863ff");
+            s
+        }),
+    ];
+
+    for v in [
+        SemanticsVariant::A,
+        SemanticsVariant::B,
+        SemanticsVariant::C,
+    ] {
+        let costs = base_costs.clone().with_semantics(v);
+        for (tag, expected_hex) in &cases {
+            let (constructed, _) = eval_ok(
+                &costs,
+                DefaultFunction::ConstrData,
+                vec![con(Constant::Integer(tag.clone())), fields_term.clone()],
+            );
+            let (unpacked, _) = eval_ok(
+                &costs,
+                DefaultFunction::UnConstrData,
+                vec![con(constructed.clone())],
+            );
+            assert_eq!(
+                unpacked,
+                Constant::Pair(
+                    Arc::new(Constant::Integer(tag.clone())),
+                    Arc::new(Constant::List(Arc::new(Type::Data), fields.clone())),
+                ),
+                "{v:?}, tag={tag}"
+            );
+            let (branch, _) = eval_ok(
+                &costs,
+                DefaultFunction::ChooseData,
+                vec![
+                    con(constructed.clone()),
+                    con(Constant::Integer(IBig::from(0))),
+                    con(Constant::Integer(IBig::from(1))),
+                    con(Constant::Integer(IBig::from(2))),
+                    con(Constant::Integer(IBig::from(3))),
+                    con(Constant::Integer(IBig::from(4))),
+                ],
+            );
+            assert_eq!(branch, Constant::Integer(IBig::from(0)));
+
+            let (same, _) = eval_ok(
+                &costs,
+                DefaultFunction::EqualsData,
+                vec![con(constructed.clone()), con(constructed.clone())],
+            );
+            assert_eq!(same, Constant::Bool(true));
+
+            let (diff, _) = eval_ok(
+                &costs,
+                DefaultFunction::EqualsData,
+                vec![
+                    con(constructed.clone()),
+                    con(Constant::Data(Data::constr(
+                        tag + IBig::from(1),
+                        vec![Data::integer(99)],
+                    ))),
+                ],
+            );
+            assert_eq!(diff, Constant::Bool(false));
+
+            let (ser, _) = eval_ok(
+                &costs,
+                DefaultFunction::SerialiseData,
+                vec![con(constructed)],
+            );
+            let Constant::ByteString(ref bytes) = ser else {
+                panic!("expected ByteString");
+            };
+            assert_eq!(&hex::encode(bytes), expected_hex, "{v:?}, tag={tag}");
+        }
+    }
+}
+
+#[test]
+fn multi_index_array_logs_and_precedence_match_reference() {
+    let costs = default_cost_model_for_testing();
+    let arr = con(Constant::Array(
+        Arc::new(Type::Integer),
+        vec![Constant::Integer(IBig::from(42))].into(),
+    ));
+    let idx_list = |xs: Vec<i64>| {
+        con(Constant::List(
+            Arc::new(Type::Integer),
+            xs.into_iter()
+                .map(|i| Constant::Integer(IBig::from(i)))
+                .collect(),
+        ))
+    };
+
+    let bounds = |i: i64| {
+        vec![
+            "multiIndexArray: array index out of bounds".to_string(),
+            format!("Index: {i}"),
+        ]
+    };
+    let count_limit = vec!["multiIndexArray: too many indices (maximum is 1024)".to_string()];
+
+    // Single out-of-bounds indices (-1 and len).
+    for bad in [-1i64, 1] {
+        let out = eval_err(
+            &costs,
+            DefaultFunction::MultiIndexArray,
+            vec![arr.clone(), idx_list(vec![bad])],
+        );
+        assert!(matches!(
+            out.result,
+            Err(MachineError::BuiltinFailure {
+                builtin: DefaultFunction::MultiIndexArray,
+                ..
+            })
+        ));
+        assert_eq!(out.logs, bounds(bad));
+    }
+
+    // 1025 valid indices trigger the count-limit trace.
+    let out = eval_err(
+        &costs,
+        DefaultFunction::MultiIndexArray,
+        vec![arr.clone(), idx_list(vec![0; 1025])],
+    );
+    assert!(matches!(
+        out.result,
+        Err(MachineError::BuiltinFailure {
+            builtin: DefaultFunction::MultiIndexArray,
+            ..
+        })
+    ));
+    assert_eq!(out.logs, count_limit);
+
+    // Invalid index before position 1024 fails with bounds before reaching count limit.
+    let mut early_bad = vec![0i64; 1025];
+    early_bad[0] = -1;
+    let out = eval_err(
+        &costs,
+        DefaultFunction::MultiIndexArray,
+        vec![arr.clone(), idx_list(early_bad)],
+    );
+    assert_eq!(out.logs, bounds(-1));
+
+    let mut bad_at_1023 = vec![0i64; 1025];
+    bad_at_1023[1023] = -2;
+    let out = eval_err(
+        &costs,
+        DefaultFunction::MultiIndexArray,
+        vec![arr.clone(), idx_list(bad_at_1023)],
+    );
+    assert_eq!(out.logs, bounds(-2));
+
+    // Invalid index at position 1024 is preceded by the count-limit guard.
+    let mut bad_at_1024 = vec![0i64; 1025];
+    bad_at_1024[1024] = -1;
+    let out = eval_err(
+        &costs,
+        DefaultFunction::MultiIndexArray,
+        vec![arr.clone(), idx_list(bad_at_1024)],
+    );
+    assert_eq!(out.logs, count_limit);
+
+    // Exactly 1024 valid indices succeed with no logs.
+    let ok = apply_all(
+        DefaultFunction::MultiIndexArray,
+        vec![arr, idx_list(vec![0; 1024])],
+    )
+    .eval(&costs, ExBudget::MAX);
+    assert!(ok.result.is_ok());
+    assert!(ok.logs.is_empty());
+}
+
+#[test]
+fn collection_and_data_wrapping_scales_without_deep_copying() {
+    let costs = default_cost_model_for_testing();
+    let d_ty = Arc::new(Type::Data);
+    let pd_ty = Arc::new(Type::Pair(Arc::clone(&d_ty), Arc::clone(&d_ty)));
+
+    // Repeated singleton wrapping: each step shares the growing tree instead of copying it.
+    let mut cur = Constant::Data(Data::bytes(vec![0xaa; 1024]));
+    for _ in 0..2_000 {
+        let single = con(Constant::List(
+            Arc::clone(&d_ty),
+            ConstantList::new().cons(Arc::new(cur)),
+        ));
+        let (wrapped, spent) = eval_ok(&costs, DefaultFunction::ListData, vec![single]);
+        let expected = step_overhead(&costs, DefaultFunction::ListData, 1).saturating_add(
+            costs
+                .builtins
+                .eval_one(DefaultFunction::ListData, 1)
+                .unwrap(),
+        );
+        assert_eq!(spent, expected);
+        cur = wrapped;
+    }
+
+    // Wrap the deep value via constrData and mapData in constant-charge steps too.
+    let fields = con(Constant::List(
+        Arc::clone(&d_ty),
+        ConstantList::new().cons(Arc::new(cur.clone())),
+    ));
+    let (constr_wrapped, constr_spent) = eval_ok(
+        &costs,
+        DefaultFunction::ConstrData,
+        vec![con(Constant::Integer(IBig::from(0))), fields],
+    );
+    assert_eq!(
+        constr_spent,
+        step_overhead(&costs, DefaultFunction::ConstrData, 2).saturating_add(
+            costs
+                .builtins
+                .eval_two(DefaultFunction::ConstrData, 1, 1)
+                .unwrap()
+        )
+    );
+    let pair = Arc::new(Constant::Pair(Arc::new(cur.clone()), Arc::new(cur.clone())));
+    let entries = con(Constant::List(
+        Arc::clone(&pd_ty),
+        ConstantList::new().cons(pair),
+    ));
+    let (map_wrapped, _) = eval_ok(&costs, DefaultFunction::MapData, vec![entries]);
+
+    // Convert to array, index repeatedly, and multi-index 1024 copies of the deep payload.
+    let big_list = ConstantList::new().cons(Arc::new(cur));
+    let (arr, _) = eval_ok(
+        &costs,
+        DefaultFunction::ListToArray,
+        vec![con(Constant::List(Arc::clone(&d_ty), big_list))],
+    );
+    let (indexed, idx_spent) = eval_ok(
+        &costs,
+        DefaultFunction::IndexArray,
+        vec![con(arr.clone()), con(Constant::Integer(IBig::from(0)))],
+    );
+    assert_eq!(
+        idx_spent,
+        step_overhead(&costs, DefaultFunction::IndexArray, 2).saturating_add(
+            costs
+                .builtins
+                .eval_two(DefaultFunction::IndexArray, 1, 1)
+                .unwrap()
+        )
+    );
+    let idxs = con(Constant::List(
+        Arc::new(Type::Integer),
+        vec![Constant::Integer(IBig::from(0)); 1024].into(),
+    ));
+    let (multi, _) = eval_ok(
+        &costs,
+        DefaultFunction::MultiIndexArray,
+        vec![con(arr), idxs],
+    );
+    assert!(matches!(&multi, Constant::List(_, items) if items.len() == 1024));
+
+    drop((multi, indexed, map_wrapped, constr_wrapped));
+}
+
+#[test]
 fn semantics_variants_bounds_and_failure_cases() {
     let base_costs = default_cost_model_for_testing();
     let empty_data = con(Constant::List(Arc::new(Type::Data), ConstantList::new()));
 
-    // constrData with negative and >= 2^64 tags across D..G vs A..C.
+    // constrData with negative and >= 2^64 tags across D..G fails before charging.
     let neg = con(Constant::Integer(IBig::from(-1)));
     let over = con(Constant::Integer(IBig::from(1u128 << 64)));
     for v in [
@@ -424,35 +728,11 @@ fn semantics_variants_bounds_and_failure_cases() {
             assert_eq!(out.spent, costs.machine.startup);
         }
     }
-    for v in [
-        SemanticsVariant::A,
-        SemanticsVariant::B,
-        SemanticsVariant::C,
-    ] {
-        let costs = base_costs.clone().with_semantics(v);
-        for bad in [&neg, &over] {
-            let out = eval_err(
-                &costs,
-                DefaultFunction::ConstrData,
-                vec![bad.clone(), empty_data.clone()],
-            );
-            assert!(
-                matches!(
-                    out.result,
-                    Err(MachineError::BuiltinFailure {
-                        builtin: DefaultFunction::ConstrData,
-                        ..
-                    })
-                ),
-                "{v:?}"
-            );
-        }
-    }
 
     // indexArray: outside i64 fails with UnliftingError before charging; -1/len fails with BuiltinFailure.
     let arr = con(Constant::Array(
         Arc::new(Type::Integer),
-        vec![Constant::Integer(IBig::from(42))],
+        vec![Constant::Integer(IBig::from(42))].into(),
     ));
     for bad in [IBig::from(i64::MAX) + 1u8, IBig::from(i64::MIN) - 1u8] {
         let out = eval_err(
@@ -478,7 +758,7 @@ fn semantics_variants_bounds_and_failure_cases() {
         ));
     }
 
-    // multiIndexArray: 1024 ok, 1025 fails, empty on empty ok, order/duplicates preserved.
+    // multiIndexArray: empty on empty ok, order/duplicates preserved.
     let idx_list = |xs: Vec<i64>| {
         con(Constant::List(
             Arc::new(Type::Integer),
@@ -487,25 +767,10 @@ fn semantics_variants_bounds_and_failure_cases() {
                 .collect(),
         ))
     };
-    let (ok_1024, _) = eval_ok(
-        &base_costs,
-        DefaultFunction::MultiIndexArray,
-        vec![arr.clone(), idx_list(vec![0; 1024])],
-    );
-    assert!(matches!(&ok_1024, Constant::List(_, items) if items.len() == 1024));
-    let err_1025 = eval_err(
-        &base_costs,
-        DefaultFunction::MultiIndexArray,
-        vec![arr.clone(), idx_list(vec![0; 1025])],
-    );
-    assert!(matches!(
-        err_1025.result,
-        Err(MachineError::BuiltinFailure {
-            builtin: DefaultFunction::MultiIndexArray,
-            ..
-        })
+    let empty_arr = con(Constant::Array(
+        Arc::new(Type::Bool),
+        pallas_plutus::uplc::ConstantArray::new(),
     ));
-    let empty_arr = con(Constant::Array(Arc::new(Type::Bool), vec![]));
     let (ok_empty, _) = eval_ok(
         &base_costs,
         DefaultFunction::MultiIndexArray,
@@ -605,11 +870,14 @@ fn semantics_variants_bounds_and_failure_cases() {
         ),
         (
             DefaultFunction::SerialiseData,
-            vec![con(Constant::Data(d_int(1)))],
+            vec![con(Constant::Data(Data::integer(1)))],
         ),
         (
             DefaultFunction::EqualsData,
-            vec![con(Constant::Data(d_int(1))), con(Constant::Data(d_int(1)))],
+            vec![
+                con(Constant::Data(Data::integer(1))),
+                con(Constant::Data(Data::integer(1))),
+            ],
         ),
         (
             DefaultFunction::DropList,
@@ -625,7 +893,7 @@ fn semantics_variants_bounds_and_failure_cases() {
         );
     }
 
-    // Wrong types, non-constants, mkCons mismatch, malformed Constr.
+    // Wrong types, non-constants, mkCons mismatch.
     assert!(matches!(
         eval_err(
             &base_costs,
@@ -652,25 +920,7 @@ fn semantics_variants_bounds_and_failure_cases() {
         eval_err(
             &base_costs,
             DefaultFunction::UnConstrData,
-            vec![con(Constant::Data(d_int(0)))]
-        )
-        .result,
-        Err(MachineError::BuiltinFailure { .. })
-    ));
-    assert!(matches!(
-        eval_err(
-            &base_costs,
-            DefaultFunction::UnConstrData,
-            vec![con(Constant::Data(d_constr(102, None, vec![])))]
-        )
-        .result,
-        Err(MachineError::BuiltinFailure { .. })
-    ));
-    assert!(matches!(
-        eval_err(
-            &base_costs,
-            DefaultFunction::SerialiseData,
-            vec![con(Constant::Data(d_constr(102, None, vec![])))]
+            vec![con(Constant::Data(Data::integer(0)))]
         )
         .result,
         Err(MachineError::BuiltinFailure { .. })
@@ -679,7 +929,7 @@ fn semantics_variants_bounds_and_failure_cases() {
         eval_err(
             &base_costs,
             DefaultFunction::UnMapData,
-            vec![con(Constant::Data(d_int(0)))]
+            vec![con(Constant::Data(Data::integer(0)))]
         )
         .result,
         Err(MachineError::BuiltinFailure { .. })
@@ -688,7 +938,7 @@ fn semantics_variants_bounds_and_failure_cases() {
         eval_err(
             &base_costs,
             DefaultFunction::UnListData,
-            vec![con(Constant::Data(d_int(0)))]
+            vec![con(Constant::Data(Data::integer(0)))]
         )
         .result,
         Err(MachineError::BuiltinFailure { .. })
@@ -697,7 +947,7 @@ fn semantics_variants_bounds_and_failure_cases() {
         eval_err(
             &base_costs,
             DefaultFunction::UnIData,
-            vec![con(Constant::Data(d_bytes(&[])))]
+            vec![con(Constant::Data(Data::bytes(vec![])))]
         )
         .result,
         Err(MachineError::BuiltinFailure { .. })
@@ -706,7 +956,7 @@ fn semantics_variants_bounds_and_failure_cases() {
         eval_err(
             &base_costs,
             DefaultFunction::UnBData,
-            vec![con(Constant::Data(d_int(0)))]
+            vec![con(Constant::Data(Data::integer(0)))]
         )
         .result,
         Err(MachineError::BuiltinFailure { .. })
@@ -792,8 +1042,8 @@ proptest! {
     #[test]
     fn prop_all_28_builtins_never_panic_and_satisfy_identities(
         sem in arb_semantics(),
-        d1 in arb_plutus_data(2),
-        d2 in arb_plutus_data(2),
+        pd1 in arb_plutus_data(2),
+        pd2 in arb_plutus_data(2),
         n in arb_big_int(),
         bs in prop::collection::vec(any::<u8>(), 0..140),
         ints in prop::collection::vec(any::<i16>().prop_map(IBig::from), 0..10),
@@ -803,6 +1053,15 @@ proptest! {
         let d_ty = Arc::new(Type::Data);
         let pd_ty = Arc::new(Type::Pair(Arc::clone(&d_ty), Arc::clone(&d_ty)));
         let i_ty = Arc::new(Type::Integer);
+        let d1 = to_data(&pd1);
+        let d2 = to_data(&pd2);
+
+        // Data::encode_canonical matches PlutusData::encode_canonical byte-for-byte.
+        let mut expected_cbor = Vec::new();
+        pd1.encode_canonical(&mut minicbor::Encoder::new(&mut expected_cbor)).unwrap();
+        let mut actual_cbor = Vec::new();
+        d1.encode_canonical(&mut minicbor::Encoder::new(&mut actual_cbor)).unwrap();
+        prop_assert_eq!(actual_cbor, expected_cbor);
 
         // Pairs & Lists
         let pair_c = Constant::Pair(Arc::new(Constant::Data(d1.clone())), Arc::new(Constant::Data(d2.clone())));
@@ -862,13 +1121,31 @@ proptest! {
         let (nil_pd, _) = eval_ok(&costs, DefaultFunction::MkNilPairData, vec![con(Constant::Unit)]);
         assert_eq!(nil_pd, Constant::List(Arc::clone(&pd_ty), ConstantList::new()));
         let (p_d, _) = eval_ok(&costs, DefaultFunction::MkPairData, vec![con(Constant::Data(d1.clone())), con(Constant::Data(d2.clone()))]);
-        let dl = Constant::List(d_ty, vec![Constant::Data(d1.clone()), Constant::Data(d2.clone())].into());
+        let dl = Constant::List(Arc::clone(&d_ty), vec![Constant::Data(d1.clone()), Constant::Data(d2.clone())].into());
         let (ld, _) = eval_ok(&costs, DefaultFunction::ListData, vec![con(dl.clone())]);
         assert_eq!(eval_ok(&costs, DefaultFunction::UnListData, vec![con(ld)]).0, dl);
         let ml = Constant::List(pd_ty, vec![p_d].into());
         let (md, _) = eval_ok(&costs, DefaultFunction::MapData, vec![con(ml.clone())]);
         assert_eq!(eval_ok(&costs, DefaultFunction::UnMapData, vec![con(md)]).0, ml);
-        let _ = apply_all(DefaultFunction::ConstrData, vec![con(Constant::Integer(n)), con(dl)]).eval_counting(&costs);
+
+        // constrData: A..C accept any Integer and round-trip; D..G enforce Word64.
+        let constr_res = apply_all(
+            DefaultFunction::ConstrData,
+            vec![con(Constant::Integer(n.clone())), con(dl.clone())],
+        )
+        .eval_counting(&costs);
+        let enforces_u64 = matches!(sem, SemanticsVariant::D | SemanticsVariant::G);
+        if !enforces_u64 || u64::try_from(&n).is_ok() {
+            let constructed = constr_res.result.expect("constrData succeeds").as_constant().unwrap().clone();
+            let (unpacked, _) = eval_ok(&costs, DefaultFunction::UnConstrData, vec![con(constructed)]);
+            assert_eq!(
+                unpacked,
+                Constant::Pair(Arc::new(Constant::Integer(n)), Arc::new(dl))
+            );
+        } else {
+            assert!(matches!(constr_res.result, Err(MachineError::UnliftingError(_))));
+        }
+
         for un in [
             DefaultFunction::UnConstrData,
             DefaultFunction::UnMapData,
@@ -894,7 +1171,7 @@ proptest! {
         assert_cbor_chunks_le_64(encoded);
         let decoded: PlutusData = minicbor::decode(encoded).expect("valid CBOR");
         assert_eq!(
-            eval_ok(&costs, DefaultFunction::EqualsData, vec![con(Constant::Data(decoded)), con(Constant::Data(d1))]).0,
+            eval_ok(&costs, DefaultFunction::EqualsData, vec![con(Constant::Data(to_data(&decoded))), con(Constant::Data(d1))]).0,
             Constant::Bool(true)
         );
     }

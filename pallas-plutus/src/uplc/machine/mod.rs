@@ -13,16 +13,13 @@ mod discharge;
 mod env;
 
 pub use builtins::{BUILTIN_TABLE, BuiltinContext, BuiltinFn, BuiltinTable, lookup_builtin};
-pub(crate) use collections::plutus_data_eq;
 pub use env::Env;
 
 use std::fmt;
 use std::sync::Arc;
 
-use pallas_primitives::PlutusData;
-
 use crate::uplc::cost::{CostModel, ExBudget, MachineCosts, SemanticsVariant};
-use crate::uplc::{Constant, ConstantList, DefaultFunction, Program, Term, Type};
+use crate::uplc::{Constant, Data, DataView, DefaultFunction, Program, Term};
 
 /// Default step slippage batch size (`defaultSlippage` in `Cek.Internal`).
 pub const DEFAULT_SLIPPAGE: u8 = 200;
@@ -521,8 +518,8 @@ enum CaseArgs {
 
 /// Selects the branch and its arguments for `case` on a built-in constant.
 ///
-/// A list's tail and a pair's parts are shared with the constant, but the fields of a
-/// `Data` constructor are copied, so that step takes time proportional to their size.
+/// Every extracted component (a list's tail, a pair's parts, or a `Data`
+/// constructor's field list) is shared with the constant in constant time.
 fn case_constant(
     mode: CaseConstantMode,
     constant: &Constant,
@@ -597,31 +594,20 @@ fn case_constant(
                     "casing on data is not supported".into(),
                 ));
             }
-            let PlutusData::Constr(constr) = data else {
+            let DataView::Constr(tag, fields) = data.view() else {
                 return Err(MachineError::CaseBuiltinError(
                     "casing on data only supports Constr values".into(),
                 ));
-            };
-            let tag = match constr.tag {
-                121..=127 => constr.tag - 121,
-                1280..=1400 => constr.tag - 1280 + 7,
-                102 => constr.any_constructor.ok_or_else(|| {
-                    MachineError::CaseBuiltinError("malformed Data.Constr missing tag".into())
-                })?,
-                other => {
-                    return Err(MachineError::CaseBuiltinError(format!(
-                        "malformed Data.Constr tag {other}"
-                    )));
-                }
             };
             let Some(idx) = usize::try_from(tag).ok().filter(|&i| i < len) else {
                 return Err(MachineError::CaseBuiltinError(format!(
                     "case on Data.Constr {tag} is out of bounds for {len} branch(es)"
                 )));
             };
-            // `PlutusData` owns its children, so the field list is a copy of them.
-            let fields: ConstantList = constr.fields.iter().cloned().map(Constant::Data).collect();
-            let list = CekValue::constant(Constant::List(Arc::new(Type::Data), fields));
+            let list = CekValue::constant(Constant::List(
+                Arc::new(crate::uplc::Type::Data),
+                fields.as_constant_list().clone(),
+            ));
             Ok((Arc::clone(&branches[idx]), CaseArgs::One(list)))
         }
         other => Err(MachineError::CaseBuiltinError(format!(
@@ -1006,8 +992,8 @@ impl Program {
         )
     }
 
-    /// Applies a [`PlutusData`] argument to this program's root term.
-    pub fn apply_data(self, data: PlutusData) -> Self {
+    /// Applies a [`Data`] argument to this program's root term.
+    pub fn apply_data(self, data: Data) -> Self {
         Self {
             version: self.version,
             term: Term::Apply {
