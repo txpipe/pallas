@@ -91,12 +91,29 @@ fn expect_bool(c: Constant) -> bool {
     }
 }
 
-fn is_unlifting_err(res: &Result<Constant, MachineError>) -> bool {
-    matches!(res, Err(MachineError::UnliftingError(_)))
+fn assert_unlifting_err_logs(outcome: &EvalOutcome, expected_logs: &[&str]) {
+    assert!(
+        matches!(outcome.result, Err(MachineError::UnliftingError(_))),
+        "expected UnliftingError, got {:?}",
+        outcome.result
+    );
+    assert_eq!(outcome.logs, expected_logs);
 }
 
-fn is_builtin_failure(res: &Result<Constant, MachineError>, expected: DefaultFunction) -> bool {
-    matches!(res, Err(MachineError::BuiltinFailure { builtin, .. }) if *builtin == expected)
+fn assert_builtin_failure_logs(
+    outcome: &EvalOutcome,
+    expected_fun: DefaultFunction,
+    expected_logs: &[&str],
+) {
+    assert!(
+        matches!(
+            &outcome.result,
+            Err(MachineError::BuiltinFailure { builtin, .. }) if *builtin == expected_fun
+        ),
+        "expected BuiltinFailure({expected_fun}), got {:?}",
+        outcome.result
+    );
+    assert_eq!(outcome.logs, expected_logs);
 }
 
 #[test]
@@ -148,11 +165,8 @@ fn cbytestring_length_bound_varies_by_semantics_variant() {
                 eval_const(*fun, mk_args(at_limit.clone()), &model).is_ok(),
                 "{fun} should accept 65536 bytes in {sem:?}"
             );
-            let res = eval_const(*fun, mk_args(over_limit.clone()), &model);
-            assert!(
-                is_unlifting_err(&res),
-                "{fun} should reject 65537 bytes with UnliftingError in {sem:?}, got {res:?}"
-            );
+            let outcome = call(*fun, mk_args(over_limit.clone()), &model, ExBudget::MAX);
+            assert_unlifting_err_logs(&outcome, &["ByteString overflow"]);
         }
 
         // Unlifting failure happens before charging builtin cost.
@@ -169,10 +183,7 @@ fn cbytestring_length_bound_varies_by_semantics_variant() {
             + arg_count * (testing.machine.apply.cpu + testing.machine.constant.cpu);
         let _ = overhead_args.len();
         let outcome = call(*fun, overhead_args, &testing, ExBudget::MAX);
-        assert!(matches!(
-            outcome.result,
-            Err(MachineError::UnliftingError(_))
-        ));
+        assert_unlifting_err_logs(&outcome, &["ByteString overflow"]);
         // Slippage leaves incomplete step batches uncharged on error, so spent <= expected_fail_cpu.
         assert!(outcome.spent.cpu <= expected_fail_cpu);
         assert!(step_only.result.is_ok());
@@ -227,25 +238,53 @@ fn write_bits_input_length_and_list_unlifting() {
             1
         );
         // Operational bound applies even when the index list is empty.
-        let res = eval_const(
+        let outcome = call(
             DefaultFunction::WriteBits,
             vec![bs(over_limit.clone()), int_list([]), Constant::Bool(true)],
             &model,
+            ExBudget::MAX,
         );
-        assert!(
-            is_builtin_failure(&res, DefaultFunction::WriteBits),
-            "expected BuiltinFailure in {sem:?}, got {res:?}"
+        assert_builtin_failure_logs(
+            &outcome,
+            DefaultFunction::WriteBits,
+            &[
+                "writeBits: input too long (maximum is 4096 bytes)",
+                "Length: 4097",
+            ],
         );
     }
 
-    // Wrong list element type fails unlifting before execution.
+    // Out-of-bounds indices emit reference failure traces.
+    let huge_ix = pow2(100);
+    for (bytes, ix) in [
+        (vec![0u8], IBig::from(-1)),
+        (vec![0u8], IBig::from(8)),
+        (vec![], IBig::ZERO),
+        (vec![0u8], huge_ix),
+    ] {
+        let ix_str = format!("Index: {ix}");
+        let outcome = call(
+            DefaultFunction::WriteBits,
+            vec![bs(bytes), int_list([ix]), Constant::Bool(true)],
+            &unit_model(SemanticsVariant::G),
+            ExBudget::MAX,
+        );
+        assert_builtin_failure_logs(
+            &outcome,
+            DefaultFunction::WriteBits,
+            &["writeBits: index out of bounds", &ix_str],
+        );
+    }
+
+    // Wrong list element type fails structural unlifting before execution with no trace log.
     let bad_list = Constant::List(Arc::new(Type::Bool), vec![].into());
-    let res = eval_const(
+    let outcome = call(
         DefaultFunction::WriteBits,
         vec![bs([0u8]), bad_list, Constant::Bool(true)],
         &unit_model(SemanticsVariant::G),
+        ExBudget::MAX,
     );
-    assert!(is_unlifting_err(&res));
+    assert_unlifting_err_logs(&outcome, &[]);
 
     // Operational failure is charged against budget before returning BuiltinFailure.
     let testing = default_cost_model_for_testing();
@@ -320,16 +359,26 @@ fn shift_and_rotate_semantics_variants_and_bounds() {
             SemanticsVariant::G,
         ] {
             let model = unit_model(sem);
-            assert!(is_unlifting_err(&eval_const(
-                fun,
-                vec![bs([0x81]), Constant::Integer(big_pos.clone())],
-                &model,
-            )));
-            assert!(is_unlifting_err(&eval_const(
-                fun,
-                vec![bs([0x81]), Constant::Integer(big_neg.clone())],
-                &model,
-            )));
+            let pos_log = format!("{big_pos} is not within the bounds of Int64");
+            let neg_log = format!("{big_neg} is not within the bounds of Int64");
+            assert_unlifting_err_logs(
+                &call(
+                    fun,
+                    vec![bs([0x81]), Constant::Integer(big_pos.clone())],
+                    &model,
+                    ExBudget::MAX,
+                ),
+                &[&pos_log],
+            );
+            assert_unlifting_err_logs(
+                &call(
+                    fun,
+                    vec![bs([0x81]), Constant::Integer(big_neg.clone())],
+                    &model,
+                    ExBudget::MAX,
+                ),
+                &[&neg_log],
+            );
             // i64::MIN and i64::MAX must succeed without overflow or panic.
             assert!(eval_const(fun, vec![bs([0x81, 0x24]), int(i64::MIN)], &model).is_ok());
             assert!(eval_const(fun, vec![bs([0x81, 0x24]), int(i64::MAX)], &model).is_ok());
@@ -392,16 +441,77 @@ fn integer_to_byte_string_and_replicate_byte_limits_and_budget() {
     let huge = IBig::from(10u8).pow(100);
     let two_pow_65536 = pow2(65_536);
 
-    // integerToByteString limits checked before any allocation.
-    for (endian, width, value) in [
-        (false, IBig::from(-1), IBig::from(0)),
-        (true, IBig::from(8193), IBig::from(0)),
-        (false, huge.clone(), IBig::from(0)),
-        (true, IBig::from(0), two_pow_65536.clone()),
-        (false, IBig::from(0), IBig::from(-1)),
-        (true, IBig::from(2), IBig::from(0x01_00_00)),
+    // integerToByteString limits and reference failure traces.
+    let huge_req_log = format!("Length requested: {huge}");
+    let neg_big_input = -&two_pow_65536;
+    let neg_big_log = format!("Input: {neg_big_input}");
+    for (endian, width, value, expected_logs) in [
+        (
+            false,
+            IBig::from(-1),
+            IBig::from(0),
+            vec![
+                "integerToByteString: negative length argument",
+                "Length requested: -1",
+            ],
+        ),
+        (
+            true,
+            IBig::from(8193),
+            IBig::from(0),
+            vec![
+                "integerToByteString: requested length is too long (maximum is 8192 bytes)",
+                "Length requested: 8193",
+            ],
+        ),
+        (
+            false,
+            huge.clone(),
+            IBig::from(0),
+            vec![
+                "integerToByteString: requested length is too long (maximum is 8192 bytes)",
+                &huge_req_log,
+            ],
+        ),
+        (
+            true,
+            IBig::from(0),
+            two_pow_65536.clone(),
+            vec![
+                "integerToByteString: input too long (maximum is 2^65536-1)",
+                "Length required: 8193",
+            ],
+        ),
+        (
+            false,
+            IBig::from(0),
+            IBig::from(-1),
+            vec![
+                "integerToByteString: cannot convert negative Integer",
+                "Input: -1",
+            ],
+        ),
+        (
+            false,
+            IBig::from(0),
+            neg_big_input.clone(),
+            vec![
+                "integerToByteString: cannot convert negative Integer",
+                &neg_big_log,
+            ],
+        ),
+        (
+            true,
+            IBig::from(2),
+            IBig::from(0x01_00_00),
+            vec![
+                "integerToByteString: cannot represent Integer in given number of bytes",
+                "Input: 65536",
+                "Bytes requested: 2",
+            ],
+        ),
     ] {
-        let res = eval_const(
+        let outcome = call(
             DefaultFunction::IntegerToByteString,
             vec![
                 Constant::Bool(endian),
@@ -409,11 +519,13 @@ fn integer_to_byte_string_and_replicate_byte_limits_and_budget() {
                 Constant::Integer(value),
             ],
             &unit_model(SemanticsVariant::G),
+            ExBudget::MAX,
         );
-        assert!(is_builtin_failure(
-            &res,
-            DefaultFunction::IntegerToByteString
-        ));
+        assert_builtin_failure_logs(
+            &outcome,
+            DefaultFunction::IntegerToByteString,
+            &expected_logs,
+        );
     }
 
     assert_eq!(
@@ -454,22 +566,45 @@ fn integer_to_byte_string_and_replicate_byte_limits_and_budget() {
         vec![0xff; 8192]
     );
 
-    // replicateByte limits and Word8 unlifting.
-    for len in [IBig::from(-1), IBig::from(8193), huge.clone()] {
-        let res = eval_const(
+    // replicateByte limits, reference failure traces, and Word8 unlifting.
+    let huge_rep_log = format!("Length requested: {huge}");
+    for (len, expected_logs) in [
+        (
+            IBig::from(-1),
+            vec!["replicateByte: negative length requested"],
+        ),
+        (
+            IBig::from(8193),
+            vec![
+                "replicateByte: requested length is too long (maximum is 8192 bytes)",
+                "Length requested: 8193",
+            ],
+        ),
+        (
+            huge.clone(),
+            vec![
+                "replicateByte: requested length is too long (maximum is 8192 bytes)",
+                &huge_rep_log,
+            ],
+        ),
+    ] {
+        let outcome = call(
             DefaultFunction::ReplicateByte,
             vec![Constant::Integer(len), int(0xaa)],
             &unit_model(SemanticsVariant::G),
+            ExBudget::MAX,
         );
-        assert!(is_builtin_failure(&res, DefaultFunction::ReplicateByte));
+        assert_builtin_failure_logs(&outcome, DefaultFunction::ReplicateByte, &expected_logs);
     }
     for bad_byte in [-1i64, 256] {
-        let res = eval_const(
+        let expected_log = format!("{bad_byte} is not within the bounds of Word8");
+        let outcome = call(
             DefaultFunction::ReplicateByte,
             vec![int(4), int(bad_byte)],
             &unit_model(SemanticsVariant::G),
+            ExBudget::MAX,
         );
-        assert!(is_unlifting_err(&res));
+        assert_unlifting_err_logs(&outcome, &[&expected_log]);
     }
 
     // Tight budget below NumBytesCostedAsNumWords cost fails with OutOfBudget before allocation.
@@ -495,23 +630,46 @@ fn integer_to_byte_string_and_replicate_byte_limits_and_budget() {
 fn read_bit_bounds_and_unlifting() {
     let model = unit_model(SemanticsVariant::G);
     let over_i64 = IBig::from(i64::MAX) + IBig::ONE;
-    assert!(is_unlifting_err(&eval_const(
+    let over_i64_log = format!("{over_i64} is not within the bounds of Int64");
+    assert_unlifting_err_logs(
+        &call(
+            DefaultFunction::ReadBit,
+            vec![bs([0xff]), Constant::Integer(over_i64)],
+            &model,
+            ExBudget::MAX,
+        ),
+        &[&over_i64_log],
+    );
+    assert_builtin_failure_logs(
+        &call(
+            DefaultFunction::ReadBit,
+            vec![bs([0xff]), int(-1)],
+            &model,
+            ExBudget::MAX,
+        ),
         DefaultFunction::ReadBit,
-        vec![bs([0xff]), Constant::Integer(over_i64)],
-        &model,
-    )));
-    assert!(is_builtin_failure(
-        &eval_const(DefaultFunction::ReadBit, vec![bs([0xff]), int(-1)], &model),
+        &["readBit: index out of bounds", "Index: -1"],
+    );
+    assert_builtin_failure_logs(
+        &call(
+            DefaultFunction::ReadBit,
+            vec![bs([0xff]), int(8)],
+            &model,
+            ExBudget::MAX,
+        ),
         DefaultFunction::ReadBit,
-    ));
-    assert!(is_builtin_failure(
-        &eval_const(DefaultFunction::ReadBit, vec![bs([0xff]), int(8)], &model),
+        &["readBit: index out of bounds", "Index: 8"],
+    );
+    assert_builtin_failure_logs(
+        &call(
+            DefaultFunction::ReadBit,
+            vec![bs([]), int(0)],
+            &model,
+            ExBudget::MAX,
+        ),
         DefaultFunction::ReadBit,
-    ));
-    assert!(is_builtin_failure(
-        &eval_const(DefaultFunction::ReadBit, vec![bs([]), int(0)], &model),
-        DefaultFunction::ReadBit,
-    ));
+        &["readBit: index out of bounds", "Index: 0"],
+    );
 }
 
 #[test]
@@ -523,16 +681,19 @@ fn exp_mod_integer_guard_order_and_boundaries() {
     let too_small = &min_neg - IBig::ONE;
     let huge = pow2(9000);
 
-    // m <= 0 or m >= 2^8191 fails.
-    for m in [IBig::from(-1), IBig::ZERO, too_big.clone()] {
-        assert!(is_builtin_failure(
-            &eval_const(
-                DefaultFunction::ExpModInteger,
-                vec![int(2), int(3), Constant::Integer(m)],
-                &model,
-            ),
+    // m <= 0 or m >= 2^8191 fails with exact reference trace.
+    for (m, expected_log) in [
+        (IBig::from(-1), "expModInteger: negative modulus"),
+        (IBig::ZERO, "expMod: invalid modulus"),
+        (too_big.clone(), "expMod: invalid modulus"),
+    ] {
+        let outcome = call(
             DefaultFunction::ExpModInteger,
-        ));
+            vec![int(2), int(3), Constant::Integer(m)],
+            &model,
+            ExBudget::MAX,
+        );
+        assert_builtin_failure_logs(&outcome, DefaultFunction::ExpModInteger, &[expected_log]);
     }
 
     // m == 1 returns 0 even when a/e are out of bounds or a == 0 && e < 0.
@@ -542,28 +703,31 @@ fn exp_mod_integer_guard_order_and_boundaries() {
         (IBig::from(2), huge.clone()),
         (-huge.clone(), -huge),
     ] {
-        assert_eq!(
-            expect_int(
-                eval_const(
-                    DefaultFunction::ExpModInteger,
-                    vec![Constant::Integer(a), Constant::Integer(e), int(1)],
-                    &model,
-                )
-                .unwrap()
-            ),
-            IBig::ZERO
+        let outcome = call(
+            DefaultFunction::ExpModInteger,
+            vec![Constant::Integer(a), Constant::Integer(e), int(1)],
+            &model,
+            ExBudget::MAX,
         );
+        assert!(outcome.logs.is_empty());
+        let val = match outcome.result.unwrap().discharge() {
+            Term::Constant(ref c) => Arc::unwrap_or_clone(Arc::clone(c)),
+            other => panic!("expected constant result from ExpModInteger, got {other:?}"),
+        };
+        assert_eq!(expect_int(val), IBig::ZERO);
     }
 
     // a == 0 && e < 0 && m > 1 fails.
-    assert!(is_builtin_failure(
-        &eval_const(
+    assert_builtin_failure_logs(
+        &call(
             DefaultFunction::ExpModInteger,
             vec![int(0), int(-1), int(5)],
-            &model
+            &model,
+            ExBudget::MAX,
         ),
         DefaultFunction::ExpModInteger,
-    ));
+        &["expMod: 0 is not invertible modulo 5"],
+    );
 
     // a/e out of [-2^8191, 2^8191 - 1] fails (even when e == 0).
     for (a, e) in [
@@ -572,14 +736,16 @@ fn exp_mod_integer_guard_order_and_boundaries() {
         (IBig::from(2), too_big),
         (IBig::from(2), too_small),
     ] {
-        assert!(is_builtin_failure(
-            &eval_const(
+        assert_builtin_failure_logs(
+            &call(
                 DefaultFunction::ExpModInteger,
                 vec![Constant::Integer(a), Constant::Integer(e), int(7)],
                 &model,
+                ExBudget::MAX,
             ),
             DefaultFunction::ExpModInteger,
-        ));
+            &["expMod: out of bounds"],
+        );
     }
 
     // Exact boundary values in bounds succeed.
@@ -659,16 +825,19 @@ fn exp_mod_integer_guard_order_and_boundaries() {
         assert_eq!(lhs, UBig::ONE);
     }
 
-    // Non-invertible bases fail for negative exponents.
+    // Non-invertible bases fail for negative exponents with exact reference trace.
     for (a, m) in [(0i64, 5i64), (5, 5), (-5, 5), (6, 9)] {
-        assert!(is_builtin_failure(
-            &eval_const(
+        let expected_log = format!("expMod: {a} is not invertible modulo {m}");
+        assert_builtin_failure_logs(
+            &call(
                 DefaultFunction::ExpModInteger,
                 vec![int(a), int(-1), int(m)],
-                &model
+                &model,
+                ExBudget::MAX,
             ),
             DefaultFunction::ExpModInteger,
-        ));
+            &[&expected_log],
+        );
     }
 }
 

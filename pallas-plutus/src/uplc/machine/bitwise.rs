@@ -85,14 +85,22 @@ fn unlift_int(value: &CekValue) -> Result<&IBig, MachineError> {
     }
 }
 
-fn unlift_i64(value: &CekValue) -> Result<i64, MachineError> {
+fn unlift_i64(ctx: &mut BuiltinContext<'_>, value: &CekValue) -> Result<i64, MachineError> {
     let i = unlift_int(value)?;
-    i64::try_from(i).map_err(|_| unlift_err(format!("{i} is not within the bounds of Int")))
+    i64::try_from(i).map_err(|_| {
+        let msg = format!("{i} is not within the bounds of Int64");
+        ctx.log(msg.clone());
+        unlift_err(msg)
+    })
 }
 
-fn unlift_u8(value: &CekValue) -> Result<u8, MachineError> {
+fn unlift_u8(ctx: &mut BuiltinContext<'_>, value: &CekValue) -> Result<u8, MachineError> {
     let i = unlift_int(value)?;
-    u8::try_from(i).map_err(|_| unlift_err(format!("{i} is not within the bounds of Word8")))
+    u8::try_from(i).map_err(|_| {
+        let msg = format!("{i} is not within the bounds of Word8");
+        ctx.log(msg.clone());
+        unlift_err(msg)
+    })
 }
 
 fn unlift_bytestring(value: &CekValue) -> Result<&[u8], MachineError> {
@@ -102,10 +110,14 @@ fn unlift_bytestring(value: &CekValue) -> Result<&[u8], MachineError> {
     }
 }
 
-fn unlift_cbytestring(value: &CekValue, sem: SemanticsVariant) -> Result<&[u8], MachineError> {
+fn unlift_cbytestring<'a>(
+    ctx: &mut BuiltinContext<'_>,
+    value: &'a CekValue,
+) -> Result<&'a [u8], MachineError> {
     let bs = unlift_bytestring(value)?;
-    if ensurable_bytestring(sem) && bs.len() > MAX_CARDANO_BYTESTRING_LEN {
-        return Err(unlift_err("bytestring overflow"));
+    if ensurable_bytestring(ctx.semantics()) && bs.len() > MAX_CARDANO_BYTESTRING_LEN {
+        ctx.log("ByteString overflow");
+        return Err(unlift_err("ByteString overflow"));
     }
     Ok(bs)
 }
@@ -148,15 +160,16 @@ fn unlift_shift_arg<'a>(
     bs: &[u8],
     arg: &'a CekValue,
 ) -> Result<ShiftArg<'a>, MachineError> {
-    let costs = ctx.builtin_costs();
     if ensurable_bytestring(ctx.semantics()) {
-        let n = unlift_i64(arg)?;
-        let cost = costs.eval_two_lazy(fun, bs, 1u64);
+        let n = unlift_i64(ctx, arg)?;
+        let cost = ctx.builtin_costs().eval_two_lazy(fun, bs, 1u64);
         spend(ctx, fun, cost)?;
         Ok(ShiftArg::Small(n))
     } else {
         let n = unlift_int(arg)?;
-        let cost = costs.eval_two_lazy(fun, bs, IntegerCostedLiterally(n));
+        let cost = ctx
+            .builtin_costs()
+            .eval_two_lazy(fun, bs, IntegerCostedLiterally(n));
         spend(ctx, fun, cost)?;
         Ok(ShiftArg::Big(n))
     }
@@ -180,25 +193,39 @@ pub(super) fn integer_to_byte_string(
     spend(ctx, fun, cost)?;
 
     if width.sign() == Sign::Negative {
+        ctx.log("integerToByteString: negative length argument");
+        ctx.log(format!("Length requested: {width}"));
         return Err(builtin_failure(fun, "negative length argument"));
     }
-    let w = usize::try_from(width)
+    let Some(w) = usize::try_from(width)
         .ok()
         .filter(|&w| w <= MAX_OUTPUT_LENGTH)
-        .ok_or_else(|| builtin_failure(fun, "requested length exceeds 8192 bytes"))?;
+    else {
+        ctx.log(format!(
+            "integerToByteString: requested length is too long (maximum is {MAX_OUTPUT_LENGTH} bytes)"
+        ));
+        ctx.log(format!("Length requested: {width}"));
+        return Err(builtin_failure(fun, "requested length exceeds 8192 bytes"));
+    };
     if input.sign() == Sign::Negative {
+        ctx.log("integerToByteString: cannot convert negative Integer");
+        ctx.log(format!("Input: {input}"));
         return Err(builtin_failure(fun, "cannot convert negative integer"));
     }
-
-    let mag = input.unsigned_abs();
-    if mag.is_zero() {
+    if input.is_zero() {
         return bs_out(vec![0u8; w]);
     }
-    let min_len = mag.bit_len().div_ceil(8);
+    let min_len = input.bit_len().div_ceil(8);
     if w == 0 {
         if min_len > MAX_OUTPUT_LENGTH {
+            ctx.log(format!(
+                "integerToByteString: input too long (maximum is 2^{}-1)",
+                8 * MAX_OUTPUT_LENGTH
+            ));
+            ctx.log(format!("Length required: {min_len}"));
             return Err(builtin_failure(fun, "input exceeds 2^65536 - 1"));
         }
+        let mag = input.unsigned_abs();
         let out = if endianness {
             mag.to_be_bytes()
         } else {
@@ -207,11 +234,15 @@ pub(super) fn integer_to_byte_string(
         return bs_out(out.into_vec());
     }
     if min_len > w {
+        ctx.log("integerToByteString: cannot represent Integer in given number of bytes");
+        ctx.log(format!("Input: {input}"));
+        ctx.log(format!("Bytes requested: {width}"));
         return Err(builtin_failure(
             fun,
             "cannot represent integer in requested number of bytes",
         ));
     }
+    let mag = input.unsigned_abs();
     let mut out = vec![0u8; w];
     if endianness {
         let bytes = mag.to_be_bytes();
@@ -232,7 +263,7 @@ pub(super) fn byte_string_to_integer(
         return Err(unlift_err("wrong argument count"));
     };
     let endianness = unlift_bool(a0)?;
-    let bs = unlift_cbytestring(a1, ctx.semantics())?;
+    let bs = unlift_cbytestring(ctx, a1)?;
     let cost = ctx.builtin_costs().eval_two_lazy(fun, endianness, bs);
     spend(ctx, fun, cost)?;
 
@@ -252,15 +283,12 @@ fn binary_bitwise(
     fun: DefaultFunction,
     op: impl Fn(u8, u8) -> u8,
 ) -> BuiltinResult {
-    let sem = ctx.semantics();
     let [a0, a1, a2] = args.as_slice() else {
         return Err(unlift_err("wrong argument count"));
     };
-    let (should_pad, bs1, bs2) = (
-        unlift_bool(a0)?,
-        unlift_cbytestring(a1, sem)?,
-        unlift_cbytestring(a2, sem)?,
-    );
+    let should_pad = unlift_bool(a0)?;
+    let bs1 = unlift_cbytestring(ctx, a1)?;
+    let bs2 = unlift_cbytestring(ctx, a2)?;
     let cost = ctx
         .builtin_costs()
         .eval_three_lazy(fun, should_pad, bs1, bs2);
@@ -304,7 +332,7 @@ pub(super) fn complement_byte_string(
     let [a0] = args.as_slice() else {
         return Err(unlift_err("wrong argument count"));
     };
-    let bs = unlift_cbytestring(a0, ctx.semantics())?;
+    let bs = unlift_cbytestring(ctx, a0)?;
     let cost = ctx.builtin_costs().eval_one_lazy(fun, bs);
     spend(ctx, fun, cost)?;
     bs_out(bs.iter().map(|&b| !b).collect())
@@ -315,13 +343,15 @@ pub(super) fn read_bit(ctx: &mut BuiltinContext<'_>, args: Vec<CekValue>) -> Bui
     let [a0, a1] = args.as_slice() else {
         return Err(unlift_err("wrong argument count"));
     };
-    let bs = unlift_cbytestring(a0, ctx.semantics())?;
-    let ix = unlift_i64(a1)?;
+    let bs = unlift_cbytestring(ctx, a0)?;
+    let ix = unlift_i64(ctx, a1)?;
     let cost = ctx.builtin_costs().eval_two_lazy(fun, bs, 1u64);
     spend(ctx, fun, cost)?;
 
     let bit_len = (bs.len() as u128) * 8;
     if ix < 0 || (ix as u128) >= bit_len {
+        ctx.log("readBit: index out of bounds");
+        ctx.log(format!("Index: {ix}"));
         return Err(builtin_failure(fun, "index out of bounds"));
     }
     let (byte_ix, mask) = bit_pos(bs.len(), ix as u128);
@@ -346,6 +376,10 @@ pub(super) fn write_bits(ctx: &mut BuiltinContext<'_>, args: Vec<CekValue>) -> B
     spend(ctx, fun, cost)?;
 
     if ensurable_bytestring(ctx.semantics()) && bs.len() > MAX_WRITE_BITS_INPUT_LENGTH {
+        ctx.log(format!(
+            "writeBits: input too long (maximum is {MAX_WRITE_BITS_INPUT_LENGTH} bytes)"
+        ));
+        ctx.log(format!("Length: {}", bs.len()));
         return Err(builtin_failure(fun, "input exceeds 4096 bytes"));
     }
     if indices.is_empty() {
@@ -360,10 +394,11 @@ pub(super) fn write_bits(ctx: &mut BuiltinContext<'_>, args: Vec<CekValue>) -> B
                 "expected integer element in writeBits index list",
             ));
         };
-        let ix = u128::try_from(i)
-            .ok()
-            .filter(|&ix| ix < bit_len)
-            .ok_or_else(|| builtin_failure(fun, "index out of bounds"))?;
+        let Some(ix) = u128::try_from(i).ok().filter(|&ix| ix < bit_len) else {
+            ctx.log("writeBits: index out of bounds");
+            ctx.log(format!("Index: {i}"));
+            return Err(builtin_failure(fun, "index out of bounds"));
+        };
         let (byte_ix, mask) = bit_pos(out.len(), ix);
         if bit {
             out[byte_ix] |= mask;
@@ -379,19 +414,27 @@ pub(super) fn replicate_byte(ctx: &mut BuiltinContext<'_>, args: Vec<CekValue>) 
     let [a0, a1] = args.as_slice() else {
         return Err(unlift_err("wrong argument count"));
     };
-    let (len, byte) = (unlift_int(a0)?, unlift_u8(a1)?);
+    let len = unlift_int(a0)?;
+    let byte = unlift_u8(ctx, a1)?;
     let cost = ctx
         .builtin_costs()
         .eval_two_lazy(fun, NumBytesCostedAsNumWords(len), byte);
     spend(ctx, fun, cost)?;
 
     if len.sign() == Sign::Negative {
+        ctx.log("replicateByte: negative length requested");
         return Err(builtin_failure(fun, "negative length requested"));
     }
-    let n = usize::try_from(len)
+    let Some(n) = usize::try_from(len)
         .ok()
         .filter(|&n| n <= MAX_OUTPUT_LENGTH)
-        .ok_or_else(|| builtin_failure(fun, "requested length exceeds 8192 bytes"))?;
+    else {
+        ctx.log(format!(
+            "replicateByte: requested length is too long (maximum is {MAX_OUTPUT_LENGTH} bytes)"
+        ));
+        ctx.log(format!("Length requested: {len}"));
+        return Err(builtin_failure(fun, "requested length exceeds 8192 bytes"));
+    };
     bs_out(vec![byte; n])
 }
 
@@ -489,7 +532,7 @@ pub(super) fn count_set_bits(ctx: &mut BuiltinContext<'_>, args: Vec<CekValue>) 
     let [a0] = args.as_slice() else {
         return Err(unlift_err("wrong argument count"));
     };
-    let bs = unlift_cbytestring(a0, ctx.semantics())?;
+    let bs = unlift_cbytestring(ctx, a0)?;
     let cost = ctx.builtin_costs().eval_one_lazy(fun, bs);
     spend(ctx, fun, cost)?;
     int_out(IBig::from(
@@ -505,7 +548,7 @@ pub(super) fn find_first_set_bit(
     let [a0] = args.as_slice() else {
         return Err(unlift_err("wrong argument count"));
     };
-    let bs = unlift_cbytestring(a0, ctx.semantics())?;
+    let bs = unlift_cbytestring(ctx, a0)?;
     let cost = ctx.builtin_costs().eval_one_lazy(fun, bs);
     spend(ctx, fun, cost)?;
     for (offset, &byte) in bs.iter().rev().enumerate() {
@@ -539,30 +582,39 @@ pub(super) fn exp_mod_integer(ctx: &mut BuiltinContext<'_>, args: Vec<CekValue>)
     let cost = ctx.builtin_costs().eval_three_lazy(fun, a, e, m);
     spend(ctx, fun, cost)?;
 
-    if m.sign() == Sign::Negative || m.is_zero() || m.bit_len() > EXP_MOD_MAX_BITS {
+    if m.sign() == Sign::Negative {
+        ctx.log("expModInteger: negative modulus");
+        return Err(builtin_failure(fun, "negative modulus"));
+    }
+    if m.is_zero() || m.bit_len() > EXP_MOD_MAX_BITS {
+        ctx.log("expMod: invalid modulus");
         return Err(builtin_failure(fun, "invalid modulus"));
     }
-    let m_ubig = m.unsigned_abs();
-    if m_ubig == UBig::ONE {
+    if *m == IBig::ONE {
         return int_out(IBig::ZERO);
     }
     if a.is_zero() && e.sign() == Sign::Negative {
-        return Err(builtin_failure(fun, "0 is not invertible modulo modulus"));
+        let msg = format!("expMod: 0 is not invertible modulo {m}");
+        ctx.log(msg.clone());
+        return Err(builtin_failure(fun, msg));
     }
     if is_exp_mod_oob(a) || is_exp_mod_oob(e) {
-        return Err(builtin_failure(fun, "argument out of bounds"));
+        ctx.log("expMod: out of bounds");
+        return Err(builtin_failure(fun, "out of bounds"));
     }
     if e.is_zero() {
         return int_out(IBig::ONE);
     }
 
-    let ring = ConstDivisor::new(m_ubig);
+    let ring = ConstDivisor::new(m.unsigned_abs());
     let reduced = ring.reduce(a.clone());
     let exp = e.unsigned_abs();
     let res = if e.sign() == Sign::Negative {
-        let inv = reduced
-            .inv()
-            .ok_or_else(|| builtin_failure(fun, "base is not invertible modulo modulus"))?;
+        let Some(inv) = reduced.inv() else {
+            let msg = format!("expMod: {a} is not invertible modulo {m}");
+            ctx.log(msg.clone());
+            return Err(builtin_failure(fun, msg));
+        };
         inv.pow(&exp).residue()
     } else {
         reduced.pow(&exp).residue()
