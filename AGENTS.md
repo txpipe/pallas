@@ -191,8 +191,7 @@ Where to start for common jobs:
   `ValidationError::UnsupportedEra`. With `phase2`, `phase2::evaluate_tx` returns
   `phase2::error::Error::WrongEra()` for any era after Conway even without
   `pallas-validate/unstable`.
-- `pallas-utxorpc/unstable` maps Dijkstra through the accessors that can hold its types, but
-  `map_pparams` does not take Dijkstra parameters yet.
+- `pallas-utxorpc/unstable` maps Dijkstra through the accessors that can hold its types.
 - `pallas-network/unstable` decodes Dijkstra tx rejections: `ShelleyBasedEra::Dijkstra`,
   `TxValidationError::DijkstraTxValidationError` and the `localtxsubmission::dijkstra` module.
   Without it, a Dijkstra rejection fails to decode. It also adds the `queries_v16::dijkstra`
