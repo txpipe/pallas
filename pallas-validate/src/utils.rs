@@ -853,3 +853,51 @@ pub struct CertState {
     pub pstate: PState,
     pub dstate: DState,
 }
+
+/// Whether a native script holds for a transaction: each `ScriptPubkey` has a
+/// vkey witness for its key hash, and each time lock agrees with the validity
+/// interval (`low_bnd` is `validity_interval_start`, `upp_bnd` is `ttl`).
+///
+/// Only key presence is checked here. The witness signatures themselves are
+/// verified by each era's vkey-witness checks.
+pub(crate) fn eval_native_script(
+    vkey_wits: &[VKeyWitness],
+    native_script: &NativeScript,
+    low_bnd: &Option<u64>,
+    upp_bnd: &Option<u64>,
+) -> bool {
+    match native_script {
+        NativeScript::ScriptAll(scripts) => scripts
+            .iter()
+            .all(|scr| eval_native_script(vkey_wits, scr, low_bnd, upp_bnd)),
+        NativeScript::ScriptAny(scripts) => scripts
+            .iter()
+            .any(|scr| eval_native_script(vkey_wits, scr, low_bnd, upp_bnd)),
+        NativeScript::ScriptPubkey(hash) => vkey_wits.iter().any(|vkey_wit| {
+            pallas_crypto::hash::Hasher::<224>::hash(&vkey_wit.vkey.clone()) == *hash
+        }),
+        NativeScript::ScriptNOfK(val, scripts) => {
+            let count = scripts
+                .iter()
+                .map(|scr| eval_native_script(vkey_wits, scr, low_bnd, upp_bnd))
+                .fold(0i64, |x, y| x + y as i64);
+            count >= *val
+        }
+        NativeScript::InvalidBefore(val) => {
+            match low_bnd {
+                // The script is satisfied when the transaction cannot be applied
+                // before `val`, i.e. its validity interval starts at or after it.
+                Some(time) => val <= time,
+                None => false, // as per mary-ledger.pdf, p.20
+            }
+        }
+        NativeScript::InvalidHereafter(val) => {
+            match upp_bnd {
+                // The script is satisfied when the transaction cannot be applied
+                // at or after `val`, i.e. its validity interval ends at or before it.
+                Some(time) => val >= time,
+                None => false, // as per mary-ledger.pdf, p.20
+            }
+        }
+    }
+}
