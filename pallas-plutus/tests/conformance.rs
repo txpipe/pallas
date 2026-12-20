@@ -17,10 +17,7 @@ const PENDING: &[&str] = &[
     "builtin/semantics/andByteString",
     "builtin/semantics/assetCount",
     "builtin/semantics/bData",
-    "builtin/semantics/blake2b_224",
-    "builtin/semantics/blake2b_256",
-    // BLS12-381 cases awaiting non-BLS builtins (sha2_256, mkCons)
-    "builtin/semantics/bls12_381-cardano-crypto-tests/signature/large-dst",
+    // BLS12-381 cases awaiting non-BLS builtin (mkCons)
     "builtin/semantics/bls12_381_G1_multiScalarMul/multiScalarMul-01",
     "builtin/semantics/bls12_381_G1_multiScalarMul/multiScalarMul-02a",
     "builtin/semantics/bls12_381_G1_multiScalarMul/multiScalarMul-02b",
@@ -86,7 +83,6 @@ const PENDING: &[&str] = &[
     "builtin/semantics/indexArray",
     "builtin/semantics/insertCoin",
     "builtin/semantics/integerToByteString",
-    "builtin/semantics/keccak_256",
     "builtin/semantics/keepPolicies",
     "builtin/semantics/lengthOfArray",
     "builtin/semantics/listData",
@@ -105,11 +101,8 @@ const PENDING: &[&str] = &[
     "builtin/semantics/policies",
     "builtin/semantics/readBit",
     "builtin/semantics/replicateByte",
-    "builtin/semantics/ripemd_160",
     "builtin/semantics/rotateByteString",
     "builtin/semantics/scaleValue",
-    "builtin/semantics/sha2_256",
-    "builtin/semantics/sha3_256",
     "builtin/semantics/shiftByteString",
     "builtin/semantics/sndPair",
     "builtin/semantics/tailList",
@@ -122,15 +115,8 @@ const PENDING: &[&str] = &[
     "builtin/semantics/unionValue",
     "builtin/semantics/valueContains",
     "builtin/semantics/valueData",
-    "builtin/semantics/verifyEcdsaSecp256k1Signature",
-    "builtin/semantics/verifyEd25519Signature",
-    "builtin/semantics/verifySchnorrSecp256k1Signature",
     "builtin/semantics/writeBits",
     "builtin/semantics/xorByteString",
-    // example cases that saturate a built-in function
-    "example/ApplyAdd1",
-    "example/DivideByZero",
-    "example/IfIntegers",
 ];
 
 fn matches_pending_entry(case_name: &str, entry: &str) -> bool {

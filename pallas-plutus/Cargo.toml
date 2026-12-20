@@ -15,7 +15,7 @@ authors.workspace = true
 dashu-int.workspace = true
 hex.workspace = true
 pallas-codec.workspace = true
-pallas-crypto = { workspace = true, features = ["bls12-381"] }
+pallas-crypto = { workspace = true, features = ["bls12-381", "ed25519-dalek", "secp256k1"] }
 pallas-primitives.workspace = true
 thiserror.workspace = true
 

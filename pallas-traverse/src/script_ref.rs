@@ -115,7 +115,9 @@ impl<'b> MultiEraScriptRef<'b> {
             },
             #[cfg(feature = "unstable")]
             Self::Dijkstra(x) => match x.deref() {
-                dijkstra::ScriptRef::NativeScript(s) => s.original_hash(),
+                dijkstra::ScriptRef::NativeScript(s) => {
+                    MultiEraNativeScript::from_dijkstra(s).hash()
+                }
                 dijkstra::ScriptRef::PlutusV1Script(s) => s.compute_hash(),
                 dijkstra::ScriptRef::PlutusV2Script(s) => s.compute_hash(),
                 dijkstra::ScriptRef::PlutusV3Script(s) => s.compute_hash(),
@@ -261,6 +263,69 @@ mod tests {
 
         assert!(tx.outputs()[0].multi_era_script_ref().is_none());
     }
+
+    /// The key of the native reference script on output 1 of mainnet
+    /// transaction `f3bc29c3787014b772be3ede9b0d04683f616f90f2d9bb4f56c28a0489b43eee`.
+    const MAINNET_KEY: &str = "40e3e9c3dcde34a83552f8ef5adc959553603b462eae174fa66d7514";
+    /// The hash mainnet keys that script by.
+    const MAINNET_HASH: &str = "f4d124eaaac12b8958bf62a02a8813d9ea4b87bf94aef009240ecd5f";
+    /// The hash of the native script tag over no script bytes.
+    const NO_BYTES_HASH: &str = "0d94e174732ef9aae73f395ab44507bfa983d65023c11a951f0c32e4";
+
+    fn native_reference_script_hash(native: &str) -> String {
+        let mut e = pallas_codec::minicbor::Encoder::new(Vec::new());
+        e.array(2).unwrap();
+        e.u8(0).unwrap();
+        e.writer_mut()
+            .extend_from_slice(&hex::decode(native).unwrap());
+        let cbor = conway_output_with_script(&e.into_writer());
+        let tx = MultiEraTx::decode_for_era(Era::Conway, &cbor).expect("must decode");
+
+        tx.outputs()[0]
+            .multi_era_script_ref()
+            .expect("readable")
+            .hash()
+            .to_string()
+    }
+
+    #[test]
+    fn a_read_native_reference_script_hashes_the_bytes_it_arrived_in() {
+        assert_eq!(
+            native_reference_script_hash(&format!("8201818200581c{MAINNET_KEY}")),
+            MAINNET_HASH,
+            "the script as mainnet carries it hashes to the hash mainnet keys it by"
+        );
+        assert_eq!(
+            native_reference_script_hash(&format!("82019f8200581c{MAINNET_KEY}ff")),
+            "bffefcf34609c056e83ded08b486018c92e3737d9e6694d1d5e6b236",
+            "the same script with an indefinite length list hashes those bytes"
+        );
+    }
+
+    #[test]
+    fn a_built_native_reference_script_hashes_its_original_bytes() {
+        let built = conway::NativeScript::ScriptAll(vec![conway::NativeScript::ScriptPubkey(
+            MAINNET_KEY.parse().unwrap(),
+        )]);
+        let script = conway::ScriptRef::NativeScript(built.into());
+
+        assert_eq!(
+            MultiEraScriptRef::from_conway(&script).hash().to_string(),
+            NO_BYTES_HASH,
+            "a script built in code holds no original bytes"
+        );
+
+        let conway::ScriptRef::NativeScript(native) = &script else {
+            unreachable!()
+        };
+        assert_eq!(
+            MultiEraNativeScript::from_alonzo_compatible(native)
+                .hash()
+                .to_string(),
+            MAINNET_HASH,
+            "the native script it holds hashes its encoding, as mainnet keys it"
+        );
+    }
 }
 
 #[cfg(all(test, feature = "unstable"))]
@@ -343,6 +408,22 @@ mod dijkstra_tests {
             script.hash(),
             Hasher::<224>::hash_tagged(&native, 0),
             "a native script hashes its own CBOR behind tag 0"
+        );
+    }
+
+    #[test]
+    fn a_built_native_reference_script_hashes_its_encoding() {
+        let built = dijkstra::NativeScript::ScriptAll(vec![dijkstra::NativeScript::ScriptPubkey(
+            "40e3e9c3dcde34a83552f8ef5adc959553603b462eae174fa66d7514"
+                .parse()
+                .unwrap(),
+        )]);
+        let script = dijkstra::ScriptRef::NativeScript(built.into());
+
+        assert_eq!(
+            MultiEraScriptRef::from_dijkstra(&script).hash().to_string(),
+            "f4d124eaaac12b8958bf62a02a8813d9ea4b87bf94aef009240ecd5f",
+            "the clauses every era shares hash as they do on mainnet"
         );
     }
 
