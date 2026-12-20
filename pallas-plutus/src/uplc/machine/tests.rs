@@ -955,7 +955,8 @@ fn apply_data_wraps_program_in_left_associative_applications() {
 fn builtin_table_covers_every_default_function_and_seam_supports_costs_logs_and_variants() {
     assert_eq!(BUILTIN_TABLE.len(), DefaultFunction::ALL.len());
 
-    // Unimplemented entries report BuiltinNotImplemented; implemented value entries reject empty args.
+    // Unimplemented entries report BuiltinNotImplemented; implemented value entries reject empty
+    // args with UnliftingError, and other implemented entries do not report BuiltinNotImplemented.
     let costs = CostModel::unit();
     for &fun in DefaultFunction::ALL {
         let mut tracker = BudgetTracker::new(&costs.machine, ExBudget::MAX, DEFAULT_SLIPPAGE);
@@ -979,6 +980,12 @@ fn builtin_table_covers_every_default_function_and_seam_supports_costs_logs_and_
             assert!(
                 matches!(err, MachineError::UnliftingError(_)),
                 "slot mismatch for {fun}: {err:?}"
+            );
+        } else if matches!(fun.tag(), 0..=17 | 22..=28) {
+            assert_ne!(
+                err,
+                MachineError::BuiltinNotImplemented(fun),
+                "expected implemented slot for {fun}"
             );
         } else {
             assert_eq!(
