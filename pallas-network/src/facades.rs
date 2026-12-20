@@ -251,6 +251,35 @@ impl PeerClient {
         addr: impl ToSocketAddrs,
         magic: u64,
     ) -> Result<VersionTable<VersionData>, Error> {
+        let versions = handshake::n2n::VersionTable::v7_and_above_with_query(magic, true);
+
+        Self::query_versions(addr, versions).await
+    }
+
+    /// Connect, issue a query-mode handshake, and return the peer's advertised
+    /// version table read as [`n2n::ExtendedVersionData`].
+    pub async fn handshake_query_extended(
+        addr: impl ToSocketAddrs,
+        magic: u64,
+    ) -> Result<VersionTable<n2n::ExtendedVersionData>, Error> {
+        let values = handshake::n2n::VersionTable::v7_and_above_with_query(magic, true)
+            .values
+            .into_iter()
+            .map(|(version, data)| (version, n2n::ExtendedVersionData(data)))
+            .collect();
+
+        Self::query_versions(addr, VersionTable { values }).await
+    }
+
+    /// Connect, propose `versions` in a query-mode handshake, and return the peer's version table.
+    async fn query_versions<D>(
+        addr: impl ToSocketAddrs,
+        versions: VersionTable<D>,
+    ) -> Result<VersionTable<D>, Error>
+    where
+        D: std::fmt::Debug + Clone,
+        handshake::Message<D>: pallas_codec::Fragment,
+    {
         let bearer = Bearer::connect_tcp(addr)
             .await
             .map_err(Error::ConnectFailure)?;
@@ -261,8 +290,6 @@ impl PeerClient {
         let mut handshake = handshake::Client::new(channel);
 
         let plexer = plexer.spawn();
-
-        let versions = handshake::n2n::VersionTable::v7_and_above_with_query(magic, true);
 
         let result = match plexer
             .abort_if_cancelled(handshake.handshake(versions))
