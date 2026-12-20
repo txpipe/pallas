@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 
 use pallas_codec::minicbor::{Decode, Decoder, Encode, Encoder, decode, encode};
+use pallas_codec::utils::skip_array_rest;
 
 /// N2N-specific instantiation of the generic handshake version table.
 pub type VersionTable = super::protocol::VersionTable<VersionData>;
@@ -297,6 +298,47 @@ impl<'b> Decode<'b, ()> for VersionData {
     }
 }
 
+/// N2N handshake payload whose decoder reads peer sharing and query from every definite array of four or more fields.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExtendedVersionData(pub VersionData);
+
+impl Encode<()> for ExtendedVersionData {
+    fn encode<W: encode::Write>(
+        &self,
+        e: &mut Encoder<W>,
+        ctx: &mut (),
+    ) -> Result<(), encode::Error<W::Error>> {
+        self.0.encode(e, ctx)
+    }
+}
+
+impl<'b> Decode<'b, ()> for ExtendedVersionData {
+    fn decode(d: &mut Decoder<'b>, _ctx: &mut ()) -> Result<Self, decode::Error> {
+        let len = d.array()?;
+        let network_magic = d.u64()?;
+        let initiator_only_diffusion_mode = d.bool()?;
+        let (peer_sharing, query) = match len {
+            Some(n) if n >= 4 => {
+                let peer_sharing = Some(d.u8()?);
+                let query = Some(d.bool()?);
+                skip_array_rest(d, len, 4)?;
+                (peer_sharing, query)
+            }
+            _ => {
+                skip_array_rest(d, len, 2)?;
+                (None, None)
+            }
+        };
+
+        Ok(Self(VersionData::new(
+            network_magic,
+            initiator_only_diffusion_mode,
+            peer_sharing,
+            query,
+        )))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::protocol::NegotiateVersionData;
@@ -395,5 +437,111 @@ mod tests {
         let theirs = VersionData::new(1, false, Some(1), Some(false));
 
         assert!(ours.negotiate(&theirs).is_err());
+    }
+
+    /// A five-field version 17 payload yields all four fields and consumes every byte.
+    #[test]
+    fn decodes_five_field_extended_version_data_and_consumes_all_bytes() {
+        for (bytes, expected_initiator_only, expected_peer_sharing, expected_query) in [
+            ([0x85, 0x18, 0xa4, 0xf4, 0x01, 0xf4, 0xf4], false, 1, false),
+            ([0x85, 0x18, 0xa4, 0xf4, 0x00, 0xf5, 0xf4], false, 0, true),
+            ([0x85, 0x18, 0xa4, 0xf5, 0x01, 0xf4, 0xf5], true, 1, false),
+        ] {
+            let mut decoder = Decoder::new(&bytes);
+
+            let data: ExtendedVersionData = decoder.decode().unwrap();
+
+            assert_eq!(
+                data,
+                ExtendedVersionData(VersionData::new(
+                    164,
+                    expected_initiator_only,
+                    Some(expected_peer_sharing),
+                    Some(expected_query),
+                ))
+            );
+            assert_eq!(decoder.position(), bytes.len());
+        }
+    }
+
+    /// Malformed five-field payloads return a decode error.
+    #[test]
+    fn refuses_malformed_five_field_extended_version_data() {
+        let cases: &[&[u8]] = &[
+            &[0x85, 0x18, 0xa4, 0xf4, 0xf4, 0xf4, 0xf4],
+            &[0x85, 0x18, 0xa4, 0xf4, 0x19, 0x01, 0x00, 0xf4, 0xf4],
+            &[0x85, 0x18, 0xa4, 0xf4, 0x20, 0xf4, 0xf4],
+            &[0x85, 0x18, 0xa4, 0xf4, 0x01, 0x01, 0xf4],
+            &[0x85, 0x18, 0xa4, 0xf4, 0x01, 0xf4, 0x42, 0xaa],
+            &[0x85, 0x18, 0xa4, 0xf4],
+            &[0x85, 0x18, 0xa4, 0xf4, 0x01],
+            &[0x85, 0x18, 0xa4, 0xf4, 0x01, 0xf4],
+        ];
+
+        for bytes in cases {
+            assert!(
+                Decoder::new(bytes).decode::<ExtendedVersionData>().is_err(),
+                "{bytes:02x?}"
+            );
+        }
+    }
+
+    /// Handshake messages with two- and four-field version data re-encode to their own bytes.
+    #[test]
+    fn extended_version_data_messages_round_trip() {
+        for hex_message in [
+            "8200a10e8400f401f4",
+            "8200a20d8401f501f40e8402f501f4",
+            "83010e8401f401f4",
+            "8200a1078218a4f5",
+        ] {
+            let bytes = hex::decode(hex_message).unwrap();
+
+            let message: super::super::Message<ExtendedVersionData> =
+                pallas_codec::minicbor::decode(&bytes).unwrap();
+
+            assert_eq!(
+                pallas_codec::minicbor::to_vec(&message).unwrap(),
+                bytes,
+                "{hex_message}"
+            );
+        }
+    }
+
+    /// A three-item or indefinite payload leaves peer sharing and query absent and consumes every byte.
+    #[test]
+    fn decodes_short_and_indefinite_extended_version_data_and_consumes_all_bytes() {
+        let cases: &[&[u8]] = &[
+            &[0x83, 0x18, 0xa4, 0xf4, 0x01],
+            &[0x9f, 0x18, 0xa4, 0xf4, 0x01, 0xf4, 0xf4, 0xff],
+        ];
+
+        for bytes in cases {
+            let mut decoder = Decoder::new(bytes);
+
+            let data: ExtendedVersionData = decoder.decode().unwrap();
+
+            assert_eq!(
+                data,
+                ExtendedVersionData(VersionData::new(164, false, None, None)),
+                "{bytes:02x?}"
+            );
+            assert_eq!(decoder.position(), bytes.len(), "{bytes:02x?}");
+        }
+    }
+
+    /// A two-field pre-v11 payload leaves peer sharing and query absent.
+    #[test]
+    fn decodes_two_field_extended_version_data() {
+        let bytes = [0x82, 0x18, 0xa4, 0xf5];
+        let mut decoder = Decoder::new(&bytes);
+
+        let data: ExtendedVersionData = decoder.decode().unwrap();
+
+        assert_eq!(
+            data,
+            ExtendedVersionData(VersionData::new(164, true, None, None))
+        );
+        assert_eq!(decoder.position(), bytes.len());
     }
 }

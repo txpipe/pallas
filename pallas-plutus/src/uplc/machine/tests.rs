@@ -955,36 +955,48 @@ fn apply_data_wraps_program_in_left_associative_applications() {
 fn builtin_table_covers_every_default_function_and_seam_supports_costs_logs_and_variants() {
     assert_eq!(BUILTIN_TABLE.len(), DefaultFunction::ALL.len());
 
-    // Implemented slots reject ill-typed dummy arguments with UnliftingError; remaining
-    // entries still report BuiltinNotImplemented for their exact DefaultFunction.
+    // Every unimplemented default entry reports BuiltinNotImplemented for its exact
+    // DefaultFunction; implemented basic slots reject empty arguments and implemented
+    // bitwise/conversion/expMod slots reject ill-typed dummy arguments with UnliftingError.
     let costs = CostModel::unit();
     for &fun in DefaultFunction::ALL {
         let mut tracker = BudgetTracker::new(&costs.machine, ExBudget::MAX, DEFAULT_SLIPPAGE);
         let mut logs = Vec::new();
         let mut ctx = BuiltinContext::new(&costs, &mut tracker, &mut logs);
-        let args = vec![CekValue::constant(Constant::Unit); fun.arity()];
-        let err = lookup_builtin(fun)(&mut ctx, args).unwrap_err();
-        match fun {
+        let is_basic = matches!(fun.tag(), 0..=17 | 22..=28);
+        let is_bitwise = matches!(
+            fun,
             DefaultFunction::IntegerToByteString
-            | DefaultFunction::ByteStringToInteger
-            | DefaultFunction::AndByteString
-            | DefaultFunction::OrByteString
-            | DefaultFunction::XorByteString
-            | DefaultFunction::ComplementByteString
-            | DefaultFunction::ReadBit
-            | DefaultFunction::WriteBits
-            | DefaultFunction::ReplicateByte
-            | DefaultFunction::ShiftByteString
-            | DefaultFunction::RotateByteString
-            | DefaultFunction::CountSetBits
-            | DefaultFunction::FindFirstSetBit
-            | DefaultFunction::ExpModInteger => {
-                assert!(
-                    matches!(err, MachineError::UnliftingError(_)),
-                    "expected UnliftingError for implemented builtin {fun}, got {err:?}"
+                | DefaultFunction::ByteStringToInteger
+                | DefaultFunction::AndByteString
+                | DefaultFunction::OrByteString
+                | DefaultFunction::XorByteString
+                | DefaultFunction::ComplementByteString
+                | DefaultFunction::ReadBit
+                | DefaultFunction::WriteBits
+                | DefaultFunction::ReplicateByte
+                | DefaultFunction::ShiftByteString
+                | DefaultFunction::RotateByteString
+                | DefaultFunction::CountSetBits
+                | DefaultFunction::FindFirstSetBit
+                | DefaultFunction::ExpModInteger
+        );
+        if is_bitwise {
+            let args = vec![CekValue::constant(Constant::Unit); fun.arity()];
+            let err = lookup_builtin(fun)(&mut ctx, args).unwrap_err();
+            assert!(
+                matches!(err, MachineError::UnliftingError(_)),
+                "expected UnliftingError for implemented builtin {fun}, got {err:?}"
+            );
+        } else {
+            let err = lookup_builtin(fun)(&mut ctx, Vec::new()).unwrap_err();
+            if is_basic {
+                assert_ne!(
+                    err,
+                    MachineError::BuiltinNotImplemented(fun),
+                    "expected implemented slot for {fun}"
                 );
-            }
-            _ => {
+            } else {
                 assert_eq!(
                     err,
                     MachineError::BuiltinNotImplemented(fun),
