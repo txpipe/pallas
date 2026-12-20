@@ -934,7 +934,8 @@ fn apply_data_wraps_program_in_left_associative_applications() {
 fn builtin_table_covers_every_default_function_and_seam_supports_costs_logs_and_variants() {
     assert_eq!(BUILTIN_TABLE.len(), DefaultFunction::ALL.len());
 
-    // Every unimplemented default entry reports BuiltinNotImplemented for its exact DefaultFunction.
+    // Every unimplemented default entry reports BuiltinNotImplemented for its exact
+    // DefaultFunction; implemented entries do not.
     let costs = CostModel::unit();
     for &fun in DefaultFunction::ALL {
         if matches!(
@@ -973,11 +974,21 @@ fn builtin_table_covers_every_default_function_and_seam_supports_costs_logs_and_
         let mut tracker = BudgetTracker::new(&costs.machine, ExBudget::MAX, DEFAULT_SLIPPAGE);
         let mut logs = Vec::new();
         let mut ctx = BuiltinContext::new(&costs, &mut tracker, &mut logs);
-        assert_eq!(
-            lookup_builtin(fun)(&mut ctx, Vec::new()).unwrap_err(),
-            MachineError::BuiltinNotImplemented(fun),
-            "slot mismatch for {fun}"
-        );
+        let implemented = matches!(fun.tag(), 0..=17 | 22..=28);
+        let err = lookup_builtin(fun)(&mut ctx, Vec::new()).unwrap_err();
+        if implemented {
+            assert_ne!(
+                err,
+                MachineError::BuiltinNotImplemented(fun),
+                "expected implemented slot for {fun}"
+            );
+        } else {
+            assert_eq!(
+                err,
+                MachineError::BuiltinNotImplemented(fun),
+                "slot mismatch for {fun}"
+            );
+        }
     }
 
     // Exercise the seam with custom mock implementations (logging, costing, semantics, out-of-budget).

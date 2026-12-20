@@ -3,6 +3,8 @@
 //! Each [`DefaultFunction`] maps to one [`BuiltinFn`] entry in [`BUILTIN_TABLE`]
 //! indexed by its 7-bit flat tag (`DefaultFunction::tag`).
 
+mod basic;
+
 use crate::uplc::DefaultFunction;
 use crate::uplc::cost::{BuiltinCosts, CostModel, ExBudget, SemanticsVariant};
 
@@ -76,39 +78,39 @@ fn unimplemented_builtin<const TAG: u8>(
 /// Default built-in function dispatch table indexed by `DefaultFunction::tag()`.
 pub const BUILTIN_TABLE: BuiltinTable = [
     // Batch 1: Integers (0..=9)
-    unimplemented_builtin::<{ DefaultFunction::AddInteger as u8 }>,
-    unimplemented_builtin::<{ DefaultFunction::SubtractInteger as u8 }>,
-    unimplemented_builtin::<{ DefaultFunction::MultiplyInteger as u8 }>,
-    unimplemented_builtin::<{ DefaultFunction::DivideInteger as u8 }>,
-    unimplemented_builtin::<{ DefaultFunction::QuotientInteger as u8 }>,
-    unimplemented_builtin::<{ DefaultFunction::RemainderInteger as u8 }>,
-    unimplemented_builtin::<{ DefaultFunction::ModInteger as u8 }>,
-    unimplemented_builtin::<{ DefaultFunction::EqualsInteger as u8 }>,
-    unimplemented_builtin::<{ DefaultFunction::LessThanInteger as u8 }>,
-    unimplemented_builtin::<{ DefaultFunction::LessThanEqualsInteger as u8 }>,
+    basic::add_integer,
+    basic::subtract_integer,
+    basic::multiply_integer,
+    basic::divide_integer,
+    basic::quotient_integer,
+    basic::remainder_integer,
+    basic::mod_integer,
+    basic::equals_integer,
+    basic::less_than_integer,
+    basic::less_than_equals_integer,
     // Batch 1: Bytestrings (10..=17)
-    unimplemented_builtin::<{ DefaultFunction::AppendByteString as u8 }>,
-    unimplemented_builtin::<{ DefaultFunction::ConsByteString as u8 }>,
-    unimplemented_builtin::<{ DefaultFunction::SliceByteString as u8 }>,
-    unimplemented_builtin::<{ DefaultFunction::LengthOfByteString as u8 }>,
-    unimplemented_builtin::<{ DefaultFunction::IndexByteString as u8 }>,
-    unimplemented_builtin::<{ DefaultFunction::EqualsByteString as u8 }>,
-    unimplemented_builtin::<{ DefaultFunction::LessThanByteString as u8 }>,
-    unimplemented_builtin::<{ DefaultFunction::LessThanEqualsByteString as u8 }>,
+    basic::append_bytestring,
+    basic::cons_bytestring,
+    basic::slice_bytestring,
+    basic::length_of_bytestring,
+    basic::index_bytestring,
+    basic::equals_bytestring,
+    basic::less_than_bytestring,
+    basic::less_than_equals_bytestring,
     // Batch 1: Cryptography and hashes (18..=21)
     unimplemented_builtin::<{ DefaultFunction::Sha2_256 as u8 }>,
     unimplemented_builtin::<{ DefaultFunction::Sha3_256 as u8 }>,
     unimplemented_builtin::<{ DefaultFunction::Blake2b256 as u8 }>,
     unimplemented_builtin::<{ DefaultFunction::VerifyEd25519Signature as u8 }>,
     // Batch 1: Strings (22..=25)
-    unimplemented_builtin::<{ DefaultFunction::AppendString as u8 }>,
-    unimplemented_builtin::<{ DefaultFunction::EqualsString as u8 }>,
-    unimplemented_builtin::<{ DefaultFunction::EncodeUtf8 as u8 }>,
-    unimplemented_builtin::<{ DefaultFunction::DecodeUtf8 as u8 }>,
+    basic::append_string,
+    basic::equals_string,
+    basic::encode_utf8,
+    basic::decode_utf8,
     // Batch 1: Bool, Unit, Tracing (26..=28)
-    unimplemented_builtin::<{ DefaultFunction::IfThenElse as u8 }>,
-    unimplemented_builtin::<{ DefaultFunction::ChooseUnit as u8 }>,
-    unimplemented_builtin::<{ DefaultFunction::Trace as u8 }>,
+    basic::if_then_else,
+    basic::choose_unit,
+    basic::trace,
     // Batch 1: Pairs (29..=30)
     collections::fst_pair,
     collections::snd_pair,
