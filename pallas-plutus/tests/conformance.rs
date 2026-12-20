@@ -16,8 +16,6 @@ const PENDING: &[&str] = &[
     // builtin/semantics folders
     "builtin/semantics/assetCount",
     "builtin/semantics/bData",
-    "builtin/semantics/blake2b_224",
-    "builtin/semantics/blake2b_256",
     "builtin/semantics/bls12_381-cardano-crypto-tests",
     "builtin/semantics/bls12_381_G1_add",
     "builtin/semantics/bls12_381_G1_compress",
@@ -51,7 +49,6 @@ const PENDING: &[&str] = &[
     "builtin/semantics/iData",
     "builtin/semantics/indexArray",
     "builtin/semantics/insertCoin",
-    "builtin/semantics/keccak_256",
     "builtin/semantics/keepPolicies",
     "builtin/semantics/lengthOfArray",
     "builtin/semantics/listData",
@@ -67,10 +64,7 @@ const PENDING: &[&str] = &[
     "builtin/semantics/multiIndexArray",
     "builtin/semantics/nullList",
     "builtin/semantics/policies",
-    "builtin/semantics/ripemd_160",
     "builtin/semantics/scaleValue",
-    "builtin/semantics/sha2_256",
-    "builtin/semantics/sha3_256",
     "builtin/semantics/sndPair",
     "builtin/semantics/tailList",
     "builtin/semantics/unBData",
@@ -82,13 +76,6 @@ const PENDING: &[&str] = &[
     "builtin/semantics/unionValue",
     "builtin/semantics/valueContains",
     "builtin/semantics/valueData",
-    "builtin/semantics/verifyEcdsaSecp256k1Signature",
-    "builtin/semantics/verifyEd25519Signature",
-    "builtin/semantics/verifySchnorrSecp256k1Signature",
-    // example cases that saturate a built-in function
-    "example/ApplyAdd1",
-    "example/DivideByZero",
-    "example/IfIntegers",
 ];
 
 fn matches_pending_entry(case_name: &str, entry: &str) -> bool {

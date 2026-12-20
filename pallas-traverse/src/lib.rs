@@ -632,10 +632,12 @@ pub enum MultiEraScriptRef<'b> {
 /// The `AlonzoCompatible` variant carries the type every era through Conway
 /// shares. The `unstable` build adds a Dijkstra variant with a seventh clause.
 ///
-/// Each variant keeps a [`KeepRaw`], so a script read from a witness set or a
-/// reference script carries the bytes it arrived in and gives the hash the
-/// ledger keys it by. A script read from auxiliary data carries none, because
-/// the auxiliary data types hold a decoded script.
+/// Each variant holds a [`KeepRaw`]. A script decoded from a witness set, a
+/// reference script or auxiliary data through
+/// [`MultiEraTx::multi_era_aux_native_scripts_with_bytes`] holds the bytes it
+/// was decoded from and hashes them as the ledger does. A script built or
+/// changed in code, or returned by the deprecated
+/// `multi_era_aux_native_scripts`, holds none and hashes its encoding.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub enum MultiEraNativeScript<'b> {
