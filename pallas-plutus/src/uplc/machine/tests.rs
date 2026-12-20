@@ -934,8 +934,8 @@ fn apply_data_wraps_program_in_left_associative_applications() {
 fn builtin_table_covers_every_default_function_and_seam_supports_costs_logs_and_variants() {
     assert_eq!(BUILTIN_TABLE.len(), DefaultFunction::ALL.len());
 
-    // Every unimplemented default entry reports BuiltinNotImplemented for its exact
-    // DefaultFunction; implemented entries do not.
+    // Implemented entries validate/dispatch rather than returning BuiltinNotImplemented;
+    // remaining entries report BuiltinNotImplemented for their exact DefaultFunction.
     let costs = CostModel::unit();
     for &fun in DefaultFunction::ALL {
         if matches!(
@@ -974,9 +974,27 @@ fn builtin_table_covers_every_default_function_and_seam_supports_costs_logs_and_
         let mut tracker = BudgetTracker::new(&costs.machine, ExBudget::MAX, DEFAULT_SLIPPAGE);
         let mut logs = Vec::new();
         let mut ctx = BuiltinContext::new(&costs, &mut tracker, &mut logs);
-        let implemented = matches!(fun.tag(), 0..=17 | 22..=28);
         let err = lookup_builtin(fun)(&mut ctx, Vec::new()).unwrap_err();
-        if implemented {
+        if matches!(
+            fun,
+            DefaultFunction::Sha2_256
+                | DefaultFunction::Sha3_256
+                | DefaultFunction::Blake2b224
+                | DefaultFunction::Blake2b256
+                | DefaultFunction::Keccak256
+                | DefaultFunction::Ripemd160
+                | DefaultFunction::VerifyEd25519Signature
+                | DefaultFunction::VerifyEcdsaSecp256k1Signature
+                | DefaultFunction::VerifySchnorrSecp256k1Signature
+        ) {
+            match err {
+                MachineError::UnliftingError(msg) => assert!(
+                    msg.contains(fun.name()),
+                    "slot mismatch for {fun}: got {msg:?}"
+                ),
+                other => panic!("expected UnliftingError for {fun}, got {other:?}"),
+            }
+        } else if matches!(fun.tag(), 0..=17 | 22..=28) {
             assert_ne!(
                 err,
                 MachineError::BuiltinNotImplemented(fun),

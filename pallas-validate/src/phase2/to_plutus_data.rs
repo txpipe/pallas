@@ -19,7 +19,7 @@ use pallas_primitives::conway::{
     ScriptRef, StakeCredential, TransactionInput, TransactionOutput, Value, Vote, Voter,
     VotingProcedure,
 };
-use pallas_traverse::{ComputeHash, OriginalHash};
+use pallas_traverse::{ComputeHash, MultiEraNativeScript};
 
 pub fn convert_tag_to_constr(tag: u64) -> Option<u64> {
     if (121..=127).contains(&tag) {
@@ -518,10 +518,11 @@ impl ToPlutusData for ScriptRef<'_> {
         match &self {
             // The ledger hashes a native script's bytes as written, which a
             // re-encoding need not reproduce.
-            ScriptRef::NativeScript(native_script) if !native_script.raw_cbor().is_empty() => {
-                native_script.original_hash().to_plutus_data()
+            ScriptRef::NativeScript(native_script) => {
+                MultiEraNativeScript::from_alonzo_compatible(native_script)
+                    .hash()
+                    .to_plutus_data()
             }
-            ScriptRef::NativeScript(native_script) => native_script.compute_hash().to_plutus_data(),
             ScriptRef::PlutusV1Script(plutus_v1) => plutus_v1.compute_hash().to_plutus_data(),
             ScriptRef::PlutusV2Script(plutus_v2) => plutus_v2.compute_hash().to_plutus_data(),
             ScriptRef::PlutusV3Script(plutus_v3) => plutus_v3.compute_hash().to_plutus_data(),
@@ -1547,6 +1548,17 @@ mod tests {
             Hasher::<224>::hash_tagged(&[0x82, 0x05, 0x00], 0),
             committed,
             "the re-encoding hashes differently"
+        );
+    }
+
+    #[test]
+    fn a_reference_native_script_built_in_code_hashes_its_encoding() {
+        let built = pallas_primitives::conway::NativeScript::InvalidHereafter(0);
+        let script = ScriptRef::NativeScript(KeepRaw::from(built));
+
+        assert_eq!(
+            script.to_plutus_data(),
+            Hasher::<224>::hash_tagged(&[0x82, 0x05, 0x00], 0).to_plutus_data()
         );
     }
 }
