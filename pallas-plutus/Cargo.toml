@@ -20,4 +20,5 @@ thiserror.workspace = true
 [dev-dependencies]
 flate2 = "1"
 hex.workspace = true
+proptest.workspace = true
 tar = "0.4"
