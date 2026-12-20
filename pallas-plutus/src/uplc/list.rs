@@ -18,17 +18,25 @@ enum ListKind {
     Integer,
 }
 
-fn constant_kind(c: &Constant) -> ListKind {
+fn constant_kind_and_data_summary(c: &Constant) -> (ListKind, i64, i64) {
     match c {
-        Constant::Data(_) => ListKind::Data,
-        Constant::Pair(k, v)
-            if matches!(k.as_ref(), Constant::Data(_))
-                && matches!(v.as_ref(), Constant::Data(_)) =>
-        {
-            ListKind::DataPair
-        }
-        Constant::Integer(_) => ListKind::Integer,
-        _ => ListKind::Mixed,
+        Constant::Data(d) => (
+            ListKind::Data,
+            d.cached_memory_usage(),
+            d.cached_node_count(),
+        ),
+        Constant::Pair(k, v) => match (k.as_ref(), v.as_ref()) {
+            (Constant::Data(kd), Constant::Data(vd)) => (
+                ListKind::DataPair,
+                kd.cached_memory_usage()
+                    .saturating_add(vd.cached_memory_usage()),
+                kd.cached_node_count()
+                    .saturating_add(vd.cached_node_count()),
+            ),
+            _ => (ListKind::Mixed, 0, 0),
+        },
+        Constant::Integer(_) => (ListKind::Integer, 0, 0),
+        _ => (ListKind::Mixed, 0, 0),
     }
 }
 
@@ -39,6 +47,10 @@ struct Cell {
     /// Number of elements from this cell to the end of the list.
     len: usize,
     kind: ListKind,
+    /// Saturating sum of `Data` memory usage across elements (or pair entries), or `0`.
+    data_size: i64,
+    /// Saturating sum of `Data` node counts across elements (or pair entries), or `0`.
+    data_nodes: i64,
 }
 
 /// Elements of a `list` constant: an immutable singly linked list.
@@ -66,18 +78,34 @@ impl ConstantList {
 
     /// Returns the list made of `head` followed by this list, which it shares.
     pub fn cons(&self, head: Arc<Constant>) -> Self {
-        let head_kind = constant_kind(&head);
-        let kind = match &self.0 {
-            None => head_kind,
-            Some(cell) if cell.kind == head_kind => head_kind,
-            Some(_) => ListKind::Mixed,
+        let (head_kind, head_size, head_nodes) = constant_kind_and_data_summary(&head);
+        let (kind, data_size, data_nodes) = match &self.0 {
+            None => (head_kind, head_size, head_nodes),
+            Some(cell) if cell.kind == head_kind => (
+                head_kind,
+                head_size.saturating_add(cell.data_size),
+                head_nodes.saturating_add(cell.data_nodes),
+            ),
+            Some(_) => (ListKind::Mixed, 0, 0),
         };
         Self(Some(Arc::new(Cell {
             head,
             tail: self.clone(),
             len: self.len().saturating_add(1),
             kind,
+            data_size,
+            data_nodes,
         })))
+    }
+
+    /// Returns the saturating sum of `Data` memory usage across all elements (or pair entries).
+    pub(crate) fn data_size(&self) -> i64 {
+        self.0.as_ref().map_or(0, |cell| cell.data_size)
+    }
+
+    /// Returns the saturating sum of `Data` node counts across all elements (or pair entries).
+    pub(crate) fn data_nodes(&self) -> i64 {
+        self.0.as_ref().map_or(0, |cell| cell.data_nodes)
     }
 
     /// Returns `true` if every element is [`Constant::Data`].

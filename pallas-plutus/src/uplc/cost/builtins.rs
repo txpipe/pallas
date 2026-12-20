@@ -301,6 +301,16 @@ impl BuiltinCosts {
         self.get_one(fun).map(|f| f.eval_lazy(x))
     }
 
+    #[inline]
+    pub(crate) fn eval_one_lazy_bounded(
+        &self,
+        fun: DefaultFunction,
+        x: impl ExMemoryUsage,
+        limit: Option<(i128, i128)>,
+    ) -> Option<ExBudget> {
+        self.get_one(fun).map(|f| f.eval_lazy_bounded(x, limit))
+    }
+
     /// Evaluates a two-argument builtin's cost from precomputed sizes `(x, y)`, returning `None`
     /// if absent or mismatched.
     ///
@@ -323,6 +333,17 @@ impl BuiltinCosts {
         y: impl ExMemoryUsage,
     ) -> Option<ExBudget> {
         self.get_two(fun).map(|f| f.eval_lazy(x, y))
+    }
+
+    #[inline]
+    pub(crate) fn eval_two_lazy_bounded(
+        &self,
+        fun: DefaultFunction,
+        x: impl ExMemoryUsage,
+        y: impl ExMemoryUsage,
+        limit: Option<(i128, i128)>,
+    ) -> Option<ExBudget> {
+        self.get_two(fun).map(|f| f.eval_lazy_bounded(x, y, limit))
     }
 
     /// Evaluates a three-argument builtin's cost from precomputed sizes `(x, y, z)`, returning

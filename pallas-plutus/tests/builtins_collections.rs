@@ -6,7 +6,9 @@ use common::default_cost_model_for_testing;
 use dashu_int::IBig;
 use pallas_codec::minicbor;
 use pallas_codec::utils::{Int, KeyValuePairs, MaybeIndefArray};
-use pallas_plutus::uplc::cost::size::{integer_literally, uplc_data_size};
+use pallas_plutus::uplc::cost::size::{
+    SizeStream, integer_literally, uplc_data_node_count, uplc_data_size,
+};
 use pallas_plutus::uplc::{
     Constant, ConstantList, CostModel, Data, DefaultFunction, EvalOutcome, ExBudget, MachineError,
     Program, SemanticsVariant, Term, Type,
@@ -1056,6 +1058,16 @@ proptest! {
         let d1 = to_data(&pd1);
         let d2 = to_data(&pd2);
 
+        // Cached Data summaries match full stream sums.
+        prop_assert_eq!(
+            uplc_data_size(&d1),
+            SizeStream::uplc_data(&d1).fold(0i64, i64::saturating_add)
+        );
+        prop_assert_eq!(
+            uplc_data_node_count(&d1),
+            SizeStream::uplc_data_nodes(&d1).fold(0i64, i64::saturating_add)
+        );
+
         // Data::encode_canonical matches PlutusData::encode_canonical byte-for-byte.
         let mut expected_cbor = Vec::new();
         pd1.encode_canonical(&mut minicbor::Encoder::new(&mut expected_cbor)).unwrap();
@@ -1174,5 +1186,152 @@ proptest! {
             eval_ok(&costs, DefaultFunction::EqualsData, vec![con(Constant::Data(to_data(&decoded))), con(Constant::Data(d1))]).0,
             Constant::Bool(true)
         );
+    }
+}
+
+#[test]
+fn shared_data_dag_costing_rejects_under_restricting_budget() {
+    let costs = default_cost_model_for_testing();
+    let app = |f: Term, a: Term| Term::Apply {
+        function: Arc::new(f),
+        argument: Arc::new(a),
+    };
+    let app_b = |fun: DefaultFunction, args: Vec<Term>| {
+        let mut t = Term::Builtin(fun);
+        for _ in 0..fun.force_count() {
+            t = Term::Force(Arc::new(t));
+        }
+        args.into_iter().fold(t, app)
+    };
+    let let_in = |body: Term, val: Term| app(Term::Lambda(Arc::new(body)), val);
+
+    // Build a 64-level shared Data DAG via UPLC builtins:
+    // listData(mkCons(d, mkCons(d, mkNilData(())))), constrData, and mapData.
+    let make_dag = |wrap: fn(Term) -> Term| {
+        let nil = app_b(DefaultFunction::MkNilData, vec![con(Constant::Unit)]);
+        let mut term = wrap(Term::Var(1));
+        for _ in 0..64 {
+            let pair = app_b(
+                DefaultFunction::MkCons,
+                vec![
+                    Term::Var(1),
+                    app_b(DefaultFunction::MkCons, vec![Term::Var(1), nil.clone()]),
+                ],
+            );
+            term = let_in(term, app_b(DefaultFunction::ListData, vec![pair]));
+        }
+        let_in(
+            term,
+            app_b(
+                DefaultFunction::IData,
+                vec![con(Constant::Integer(IBig::from(0)))],
+            ),
+        )
+    };
+
+    // Also build a 64-level constrData and mapData DAG.
+    let make_constr_dag = |wrap: fn(Term) -> Term| {
+        let nil = app_b(DefaultFunction::MkNilData, vec![con(Constant::Unit)]);
+        let mut term = wrap(Term::Var(1));
+        for _ in 0..64 {
+            let fields = app_b(
+                DefaultFunction::MkCons,
+                vec![
+                    Term::Var(1),
+                    app_b(DefaultFunction::MkCons, vec![Term::Var(1), nil.clone()]),
+                ],
+            );
+            term = let_in(
+                term,
+                app_b(
+                    DefaultFunction::ConstrData,
+                    vec![con(Constant::Integer(IBig::from(0))), fields],
+                ),
+            );
+        }
+        let_in(
+            term,
+            app_b(
+                DefaultFunction::IData,
+                vec![con(Constant::Integer(IBig::from(0)))],
+            ),
+        )
+    };
+
+    let make_map_dag = |wrap: fn(Term) -> Term| {
+        let nil = app_b(DefaultFunction::MkNilPairData, vec![con(Constant::Unit)]);
+        let mut term = wrap(Term::Var(1));
+        for _ in 0..64 {
+            let entry = app_b(
+                DefaultFunction::MkPairData,
+                vec![Term::Var(1), Term::Var(1)],
+            );
+            let entries = app_b(
+                DefaultFunction::MkCons,
+                vec![
+                    entry.clone(),
+                    app_b(DefaultFunction::MkCons, vec![entry, nil.clone()]),
+                ],
+            );
+            term = let_in(term, app_b(DefaultFunction::MapData, vec![entries]));
+        }
+        let_in(
+            term,
+            app_b(
+                DefaultFunction::IData,
+                vec![con(Constant::Integer(IBig::from(0)))],
+            ),
+        )
+    };
+
+    let budget = ExBudget::new(10_000_000_000, 10_000_000);
+    let ser_wrap = |d: Term| Term::Apply {
+        function: Arc::new(Term::Builtin(DefaultFunction::SerialiseData)),
+        argument: Arc::new(d),
+    };
+    let eq_self_wrap = |d: Term| Term::Apply {
+        function: Arc::new(Term::Apply {
+            function: Arc::new(Term::Builtin(DefaultFunction::EqualsData)),
+            argument: Arc::new(d.clone()),
+        }),
+        argument: Arc::new(d),
+    };
+    let eq_small_wrap = |d: Term| Term::Apply {
+        function: Arc::new(Term::Apply {
+            function: Arc::new(Term::Builtin(DefaultFunction::EqualsData)),
+            argument: Arc::new(d),
+        }),
+        argument: Arc::new(con(Constant::Data(Data::integer(0)))),
+    };
+
+    type WrapFn = fn(Term) -> Term;
+    type DagBuilder<'a> = &'a dyn Fn(WrapFn) -> Term;
+    let builders: [DagBuilder<'_>; 3] = [&make_dag, &make_constr_dag, &make_map_dag];
+    for builder in builders {
+        for wrap in [ser_wrap as WrapFn, eq_self_wrap] {
+            let prog = Program {
+                version: (1, 1, 0),
+                term: builder(wrap),
+            };
+            let out = prog.eval(&costs, budget);
+            assert_eq!(out.result.unwrap_err(), MachineError::OutOfBudget);
+        }
+
+        let prog = Program {
+            version: (1, 1, 0),
+            term: builder(eq_small_wrap),
+        };
+        let out = prog.eval(&costs, budget);
+        assert_eq!(
+            out.result.unwrap().as_constant().unwrap(),
+            &Constant::Bool(false)
+        );
+        // Check exact EqualsData budget matches MinSize(5, 5) via a reference single-step run.
+        let ref_costs = costs
+            .builtins
+            .eval_two(DefaultFunction::EqualsData, 5, 5)
+            .unwrap();
+        assert!(out.spent.cpu >= ref_costs.cpu && out.spent.cpu < budget.cpu);
+        assert!(out.spent.mem >= ref_costs.mem && out.spent.mem < budget.mem);
     }
 }

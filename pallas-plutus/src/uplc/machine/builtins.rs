@@ -52,6 +52,11 @@ impl<'a> BuiltinContext<'a> {
         self.budget.spend(cost)
     }
 
+    #[inline]
+    pub(super) fn restricting_remaining(&self) -> Option<(i128, i128)> {
+        self.budget.restricting_remaining()
+    }
+
     /// Appends a message to the script's trace log.
     pub fn log(&mut self, message: impl Into<String>) {
         self.logs.push(message.into());

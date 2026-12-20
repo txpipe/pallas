@@ -22,6 +22,7 @@ use pallas_primitives::{BigInt, BoundedBytes, Constr, PlutusData};
 
 use super::list::ConstantListIter;
 use super::{Constant, ConstantList};
+use crate::uplc::cost::size::{bytestring_size, integer_size};
 
 const CBOR_BYTES_CHUNK_SIZE: usize = 64;
 
@@ -424,6 +425,29 @@ impl Data {
 
     pub(crate) fn is_leaf(&self) -> bool {
         matches!(self.0, DataRepr::I(_) | DataRepr::B(_))
+    }
+
+    pub(crate) fn cached_memory_usage(&self) -> i64 {
+        match &self.0 {
+            DataRepr::Constr { fields, .. } => {
+                4i64.saturating_add(fields.as_constant_list().data_size())
+            }
+            DataRepr::Map(entries) => 4i64.saturating_add(entries.as_constant_list().data_size()),
+            DataRepr::List(items) => 4i64.saturating_add(items.as_constant_list().data_size()),
+            DataRepr::I(int) => 4i64.saturating_add(integer_size(expect_int(int))),
+            DataRepr::B(bs) => 4i64.saturating_add(bytestring_size(expect_bs(bs))),
+        }
+    }
+
+    pub(crate) fn cached_node_count(&self) -> i64 {
+        match &self.0 {
+            DataRepr::Constr { fields, .. } => {
+                1i64.saturating_add(fields.as_constant_list().data_nodes())
+            }
+            DataRepr::Map(entries) => 1i64.saturating_add(entries.as_constant_list().data_nodes()),
+            DataRepr::List(items) => 1i64.saturating_add(items.as_constant_list().data_nodes()),
+            DataRepr::I(_) | DataRepr::B(_) => 1,
+        }
     }
 
     pub(crate) fn detach_into(&mut self, pending: &mut Vec<Arc<Constant>>) {

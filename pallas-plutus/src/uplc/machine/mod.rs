@@ -448,6 +448,12 @@ impl BudgetTracker {
     }
 
     #[inline]
+    pub(super) fn restricting_remaining(&self) -> Option<(i128, i128)> {
+        self.restricting
+            .then_some((self.remaining_cpu, self.remaining_mem))
+    }
+
+    #[inline]
     fn step(&mut self, kind: StepKind) -> Result<(), MachineError> {
         self.counts[kind as usize] += 1;
         self.pending_steps += 1;

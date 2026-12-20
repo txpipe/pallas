@@ -833,12 +833,12 @@ pub fn value_max_depth(value: &Value) -> i64 {
 /// Charges `4` per node plus the integer or byte-string payload size for `I` and `B` leaves.
 /// Constructor tags are not counted.
 pub fn uplc_data_size(data: &Data) -> i64 {
-    SizeStream::uplc_data(data).fold(0i64, i64::saturating_add)
+    data.cached_memory_usage()
 }
 
 /// Node count of a runtime [`Data`] tree (`DataNodeCount`), counting `1` per node.
 pub fn uplc_data_node_count(data: &Data) -> i64 {
-    SizeStream::uplc_data_nodes(data).fold(0i64, i64::saturating_add)
+    data.cached_node_count()
 }
 
 /// Default memory-usage size measure of any UPLC [`Constant`].
@@ -865,6 +865,12 @@ pub trait ExMemoryUsage {
     /// Returns this value's costing size as a saturating `i64`.
     fn memory_usage(&self) -> i64;
 
+    /// Returns the exact saturating total size in O(1) when available without traversal.
+    #[inline]
+    fn known_memory_usage(&self) -> Option<i64> {
+        None
+    }
+
     /// Returns an incremental stream of size chunks whose saturating sum equals
     /// [`Self::memory_usage`].
     ///
@@ -880,6 +886,11 @@ impl<T: ExMemoryUsage + ?Sized> ExMemoryUsage for &T {
     #[inline]
     fn memory_usage(&self) -> i64 {
         (**self).memory_usage()
+    }
+
+    #[inline]
+    fn known_memory_usage(&self) -> Option<i64> {
+        (**self).known_memory_usage()
     }
 
     #[inline]
@@ -973,6 +984,11 @@ impl ExMemoryUsage for Data {
     }
 
     #[inline]
+    fn known_memory_usage(&self) -> Option<i64> {
+        Some(self.cached_memory_usage())
+    }
+
+    #[inline]
     fn memory_usage_stream(&self) -> SizeStream<'_> {
         SizeStream::uplc_data(self)
     }
@@ -994,6 +1010,16 @@ impl ExMemoryUsage for Constant {
     #[inline]
     fn memory_usage(&self) -> i64 {
         constant_size(self)
+    }
+
+    #[inline]
+    fn known_memory_usage(&self) -> Option<i64> {
+        match self {
+            Constant::Data(d) => Some(d.cached_memory_usage()),
+            Constant::List(_, items) => Some(usize_to_sat_i64(items.len())),
+            Constant::String(_) | Constant::Value(_) => None,
+            other => Some(constant_size(other)),
+        }
     }
 
     #[inline]

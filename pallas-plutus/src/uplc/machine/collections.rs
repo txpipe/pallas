@@ -47,7 +47,12 @@ fn charge_one(
     fun: F,
     x: impl ExMemoryUsage,
 ) -> Result<(), MachineError> {
-    charge(ctx, fun, ctx.builtin_costs().eval_one_lazy(fun, x))
+    let limit = ctx.restricting_remaining();
+    charge(
+        ctx,
+        fun,
+        ctx.builtin_costs().eval_one_lazy_bounded(fun, x, limit),
+    )
 }
 
 fn charge_two(
@@ -56,7 +61,12 @@ fn charge_two(
     x: impl ExMemoryUsage,
     y: impl ExMemoryUsage,
 ) -> Result<(), MachineError> {
-    charge(ctx, fun, ctx.builtin_costs().eval_two_lazy(fun, x, y))
+    let limit = ctx.restricting_remaining();
+    charge(
+        ctx,
+        fun,
+        ctx.builtin_costs().eval_two_lazy_bounded(fun, x, y, limit),
+    )
 }
 
 fn charge_three(
@@ -726,5 +736,246 @@ mod tests {
         assert_eq!(arcs.len(), 2);
         assert!(Arc::ptr_eq(arcs[0], &data_b));
         assert!(Arc::ptr_eq(arcs[1], &data_i));
+    }
+
+    fn build_shared_dags(levels: usize) -> [Data; 3] {
+        let mut list_dag = Data::integer(0);
+        let mut constr_dag = Data::integer(0);
+        let mut map_dag = Data::integer(0);
+        for _ in 0..levels {
+            let l_arc = Arc::new(Constant::Data(list_dag));
+            let l_pair = ConstantList::new().cons(Arc::clone(&l_arc)).cons(l_arc);
+            list_dag = Data::list(crate::uplc::DataList::from_constant_list(l_pair).expect("data"));
+
+            let c_arc = Arc::new(Constant::Data(constr_dag));
+            let c_pair = ConstantList::new().cons(Arc::clone(&c_arc)).cons(c_arc);
+            constr_dag = Data::from_constr_parts(
+                Arc::new(Constant::Integer(IBig::from(0))),
+                crate::uplc::DataList::from_constant_list(c_pair).expect("data"),
+            );
+
+            let m_arc = Arc::new(Constant::Data(map_dag));
+            let m_entry = Arc::new(Constant::Pair(Arc::clone(&m_arc), m_arc));
+            let m_pair = ConstantList::new().cons(Arc::clone(&m_entry)).cons(m_entry);
+            map_dag =
+                Data::map(crate::uplc::DataPairList::from_constant_list(m_pair).expect("pairs"));
+        }
+        [list_dag, constr_dag, map_dag]
+    }
+
+    fn apply_builtin(fun: F, args: Vec<Constant>) -> crate::uplc::Program {
+        let mut term = crate::uplc::Term::Builtin(fun);
+        for arg in args {
+            term = crate::uplc::Term::Apply {
+                function: Arc::new(term),
+                argument: Arc::new(crate::uplc::Term::Constant(Arc::new(arg))),
+            };
+        }
+        crate::uplc::Program {
+            version: (1, 1, 0),
+            term,
+        }
+    }
+
+    #[test]
+    fn cached_data_summaries_match_streams_across_variants() {
+        use crate::uplc::cost::size::SizeStream;
+
+        let leaf_i = Data::integer(IBig::from(-123_456_789_012_345_678_901i128));
+        let leaf_b = Data::bytes(vec![0x5a; 73]);
+        let list = Data::list(vec![leaf_i.clone(), leaf_b.clone()]);
+        let constr = Data::constr(IBig::from(1u128 << 70), vec![list.clone(), leaf_i.clone()]);
+        let map = Data::map(vec![
+            (leaf_i.clone(), leaf_b.clone()),
+            (constr.clone(), list.clone()),
+        ]);
+
+        for d in [&leaf_i, &leaf_b, &list, &constr, &map] {
+            let expected_size = SizeStream::uplc_data(d).fold(0i64, i64::saturating_add);
+            let expected_nodes = SizeStream::uplc_data_nodes(d).fold(0i64, i64::saturating_add);
+            assert_eq!(d.cached_memory_usage(), expected_size);
+            assert_eq!(d.cached_node_count(), expected_nodes);
+        }
+    }
+
+    #[test]
+    fn data_builtins_bound_admission_work_and_cache_zero_chunks_on_shared_dags() {
+        use crate::uplc::cost::BuiltinCostingFun;
+        use crate::uplc::cost::function::{
+            CostingFun, ModelOneArgument, ModelTwoArguments, OneVariableLinear, chunks_cached,
+            reset_chunk_cache_counter,
+        };
+        use crate::uplc::cost::size::{data_nodes_visited, reset_visit_counters};
+
+        let mut costs = CostModel::unit();
+        costs
+            .builtins
+            .set(
+                F::SerialiseData,
+                Some(BuiltinCostingFun::One(CostingFun::new(
+                    ModelOneArgument::LinearInX(OneVariableLinear {
+                        intercept: 955_506,
+                        slope: 213_312,
+                    }),
+                    ModelOneArgument::LinearInX(OneVariableLinear {
+                        intercept: 0,
+                        slope: 2,
+                    }),
+                ))),
+            )
+            .unwrap();
+        costs
+            .builtins
+            .set(
+                F::EqualsData,
+                Some(BuiltinCostingFun::Two(CostingFun::new(
+                    ModelTwoArguments::MinSize(OneVariableLinear {
+                        intercept: 898_148,
+                        slope: 27_279,
+                    }),
+                    ModelTwoArguments::ConstantCost(1),
+                ))),
+            )
+            .unwrap();
+
+        let restricting = ExBudget::new(100_000_000, 100_000_000);
+        let small = Data::integer(0);
+        for dag in build_shared_dags(64) {
+            // serialiseData rejects with OutOfBudget in O(1) with zero visits/caching.
+            reset_visit_counters();
+            reset_chunk_cache_counter();
+            let out = apply_builtin(F::SerialiseData, vec![Constant::Data(dag.clone())])
+                .eval(&costs, restricting);
+            assert_eq!(out.result.unwrap_err(), MachineError::OutOfBudget);
+            assert_eq!(data_nodes_visited(), 0);
+            assert_eq!(chunks_cached(), 0);
+
+            // equalsData(dag, dag) rejects with OutOfBudget in O(1) with zero visits/caching.
+            reset_visit_counters();
+            reset_chunk_cache_counter();
+            let out = apply_builtin(
+                F::EqualsData,
+                vec![Constant::Data(dag.clone()), Constant::Data(dag.clone())],
+            )
+            .eval(&costs, restricting);
+            assert_eq!(out.result.unwrap_err(), MachineError::OutOfBudget);
+            assert_eq!(data_nodes_visited(), 0);
+            assert_eq!(chunks_cached(), 0);
+
+            // equalsData(dag, small) succeeds with exact budget and zero visits/caching.
+            reset_visit_counters();
+            reset_chunk_cache_counter();
+            let ok = apply_builtin(
+                F::EqualsData,
+                vec![Constant::Data(dag), Constant::Data(small.clone())],
+            )
+            .eval(&costs, restricting);
+            assert_eq!(
+                ok.result.unwrap().as_constant().unwrap(),
+                &Constant::Bool(false)
+            );
+            assert_eq!(data_nodes_visited(), 0);
+            assert_eq!(chunks_cached(), 0);
+            let expected_eq = costs.builtins.eval_two(F::EqualsData, 5, 5).unwrap();
+            assert_eq!(
+                ok.spent,
+                costs
+                    .machine
+                    .startup
+                    .saturating_add(costs.machine.builtin)
+                    .saturating_add(costs.machine.apply)
+                    .saturating_add(costs.machine.constant)
+                    .saturating_add(costs.machine.apply)
+                    .saturating_add(costs.machine.constant)
+                    .saturating_add(expected_eq)
+            );
+        }
+
+        // Custom negative-intercept monotone models still bound admission work via early abort.
+        let mut neg_costs = CostModel::unit();
+        neg_costs
+            .builtins
+            .set(
+                F::SerialiseData,
+                Some(BuiltinCostingFun::One(CostingFun::new(
+                    ModelOneArgument::LinearInX(OneVariableLinear {
+                        intercept: -1_000,
+                        slope: 1_000_000,
+                    }),
+                    ModelOneArgument::LinearInX(OneVariableLinear {
+                        intercept: 0,
+                        slope: 2,
+                    }),
+                ))),
+            )
+            .unwrap();
+        neg_costs
+            .builtins
+            .set(
+                F::EqualsData,
+                Some(BuiltinCostingFun::Two(CostingFun::new(
+                    ModelTwoArguments::MinSize(OneVariableLinear {
+                        intercept: -1_000,
+                        slope: 1_000_000,
+                    }),
+                    ModelTwoArguments::ConstantCost(1),
+                ))),
+            )
+            .unwrap();
+
+        let tight = ExBudget::new(10_000_000, 10_000_000);
+        for dag in build_shared_dags(64) {
+            reset_visit_counters();
+            reset_chunk_cache_counter();
+            let out = apply_builtin(F::SerialiseData, vec![Constant::Data(dag.clone())])
+                .eval(&neg_costs, tight);
+            assert_eq!(out.result.unwrap_err(), MachineError::OutOfBudget);
+            assert!(
+                data_nodes_visited() <= 20,
+                "serialiseData visited={}",
+                data_nodes_visited()
+            );
+            assert_eq!(chunks_cached(), 0);
+
+            reset_visit_counters();
+            reset_chunk_cache_counter();
+            let out = apply_builtin(
+                F::EqualsData,
+                vec![Constant::Data(dag.clone()), Constant::Data(dag)],
+            )
+            .eval(&neg_costs, tight);
+            assert_eq!(out.result.unwrap_err(), MachineError::OutOfBudget);
+            assert!(
+                data_nodes_visited() <= 40,
+                "equalsData visited={}",
+                data_nodes_visited()
+            );
+            assert_eq!(chunks_cached(), 0);
+        }
+
+        // Normal valid serialiseData succeeds with exact budget and zero visits/caching.
+        let normal = Data::list(vec![Data::integer(42), Data::bytes(vec![1, 2, 3])]);
+        let normal_sz = normal.cached_memory_usage();
+        reset_visit_counters();
+        reset_chunk_cache_counter();
+        let ok =
+            apply_builtin(F::SerialiseData, vec![Constant::Data(normal)]).eval(&costs, restricting);
+        assert!(ok.result.is_ok());
+        assert_eq!(data_nodes_visited(), 0);
+        assert_eq!(chunks_cached(), 0);
+        let expected_ser = costs
+            .builtins
+            .eval_one(F::SerialiseData, normal_sz)
+            .unwrap();
+        assert_eq!(
+            ok.spent,
+            costs
+                .machine
+                .startup
+                .saturating_add(costs.machine.builtin)
+                .saturating_add(costs.machine.apply)
+                .saturating_add(costs.machine.constant)
+                .saturating_add(expected_ser)
+        );
     }
 }
