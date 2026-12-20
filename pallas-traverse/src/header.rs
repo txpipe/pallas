@@ -8,7 +8,7 @@ use pallas_primitives::{alonzo, babbage, byron};
 #[cfg(feature = "unstable")]
 use pallas_primitives::dijkstra;
 
-use crate::{Era, Error, MultiEraHeader, OriginalHash, wellknown::GenesisValues};
+use crate::{Era, Error, MultiEraHeader, OriginalHash, probe, wellknown::GenesisValues};
 
 impl<'b> MultiEraHeader<'b> {
     /// Decode a header given the era tag of the chainsync header envelope.
@@ -49,6 +49,27 @@ impl<'b> MultiEraHeader<'b> {
                 Ok(MultiEraHeader::BabbageCompatible(Cow::Owned(header)))
             }
         }
+    }
+
+    /// Decode a block header from wrapped block bytes, reading only the header.
+    pub fn decode_from_block(cbor: &'b [u8]) -> Result<Self, Error> {
+        let header = match probe::block_era(cbor) {
+            probe::Outcome::EpochBoundary => MultiEraHeader::EpochBoundary(block_header(cbor)?),
+            probe::Outcome::Matched(era) => match era {
+                Era::Byron => MultiEraHeader::Byron(block_header(cbor)?),
+                Era::Shelley | Era::Allegra | Era::Mary | Era::Alonzo => {
+                    MultiEraHeader::ShelleyCompatible(block_header(cbor)?)
+                }
+                Era::Babbage | Era::Conway => {
+                    MultiEraHeader::BabbageCompatible(block_header(cbor)?)
+                }
+                #[cfg(feature = "unstable")]
+                Era::Dijkstra => MultiEraHeader::Dijkstra(block_header(cbor)?),
+            },
+            probe::Outcome::Inconclusive => return Err(Error::unknown_cbor(cbor)),
+        };
+
+        Ok(header)
     }
 
     /// The era whose header rule carries this value. The two shared shapes
@@ -243,6 +264,21 @@ impl<'b> MultiEraHeader<'b> {
             _ => None,
         }
     }
+}
+
+fn block_header<'b, T>(cbor: &'b [u8]) -> Result<Cow<'b, T>, Error>
+where
+    T: Clone + minicbor::Decode<'b, ()>,
+{
+    let mut decoder = minicbor::Decoder::new(cbor);
+    decoder.array().map_err(Error::invalid_cbor)?;
+    decoder.u16().map_err(Error::invalid_cbor)?;
+    if decoder.array().map_err(Error::invalid_cbor)? == Some(0) {
+        return Err(Error::invalid_cbor("empty block array"));
+    }
+    let header = decoder.decode().map_err(Error::invalid_cbor)?;
+
+    Ok(Cow::Owned(header))
 }
 
 #[cfg(test)]
@@ -483,6 +519,174 @@ mod tests {
                 MultiEraHeader::decode(tag, None, &raw).unwrap().era(),
                 era,
                 "envelope tag {tag}"
+            );
+        }
+    }
+
+    fn fixture_blocks() -> Vec<Vec<u8>> {
+        let mut blocks: Vec<Vec<u8>> = [
+            include_str!("../../test_data/genesis.block"),
+            include_str!("../../test_data/byron1.block"),
+            include_str!("../../test_data/shelley1.block"),
+            include_str!("../../test_data/allegra1.block"),
+            include_str!("../../test_data/mary1.block"),
+            include_str!("../../test_data/alonzo1.block"),
+            include_str!("../../test_data/babbage1.block"),
+            include_str!("../../test_data/conway1.block"),
+        ]
+        .into_iter()
+        .map(|text| hex::decode(text.trim()).unwrap())
+        .collect();
+        #[cfg(feature = "unstable")]
+        blocks.push(hex::decode(include_str!("../../test_data/dijkstra8.block").trim()).unwrap());
+
+        let mut indefinite_conway =
+            hex::decode(include_str!("../../test_data/conway1.block").trim()).unwrap();
+        assert_eq!(indefinite_conway[2], 0x85);
+        indefinite_conway[2] = 0x9f;
+        indefinite_conway.push(0xff);
+        blocks.push(indefinite_conway);
+
+        blocks
+    }
+
+    fn block_with_invalid_body(cbor: &[u8], header: &[u8]) -> Vec<u8> {
+        let mut decoder = minicbor::Decoder::new(cbor);
+        decoder.array().unwrap();
+        decoder.u16().unwrap();
+        decoder.array().unwrap();
+        let header_start = decoder.position();
+        let header_end = header_start + header.len();
+        assert_eq!(&cbor[header_start..header_end], header);
+        [&cbor[..header_end], &[0xff]].concat()
+    }
+
+    #[test]
+    fn a_block_whose_body_will_not_decode_still_gives_its_header() {
+        for cbor in fixture_blocks() {
+            let block = MultiEraBlock::decode(&cbor).unwrap();
+            let expected = block.header();
+            let broken = block_with_invalid_body(&cbor, expected.cbor());
+            assert!(
+                MultiEraBlock::decode(&broken).is_err(),
+                "the block decoder refuses invalid body bytes for {:?}",
+                block.era()
+            );
+
+            let decoded = MultiEraHeader::decode_from_block(&broken).unwrap();
+
+            assert_eq!(
+                (
+                    decoded.era(),
+                    decoded.cbor(),
+                    decoded.slot(),
+                    decoded.hash(),
+                    decoded.number(),
+                ),
+                (
+                    expected.era(),
+                    expected.cbor(),
+                    expected.slot(),
+                    expected.hash(),
+                    expected.number(),
+                ),
+                "{:?}",
+                block.era()
+            );
+        }
+    }
+
+    #[test]
+    fn bytes_with_no_known_block_wrapper_give_no_header() {
+        let mut unknown_tag =
+            hex::decode(include_str!("../../test_data/conway1.block").trim()).unwrap();
+        assert_eq!(unknown_tag[1], 7);
+        unknown_tag[1] = 9;
+
+        for bytes in [b"not a block".to_vec(), unknown_tag] {
+            let err = MultiEraHeader::decode_from_block(&bytes)
+                .expect_err("an unknown block wrapper must return an error");
+            match err {
+                Error::UnknownCbor(payload) => assert_eq!(payload, hex::encode(&bytes)),
+                other => panic!("expected UnknownCbor, got {other:?}"),
+            }
+        }
+    }
+
+    #[cfg(not(feature = "unstable"))]
+    #[test]
+    fn a_dijkstra_block_gives_unknown_cbor_without_the_feature() {
+        let cbor = hex::decode(include_str!("../../test_data/dijkstra8.block").trim()).unwrap();
+        assert!(
+            matches!(MultiEraBlock::decode(&cbor), Err(Error::UnknownCbor(_))),
+            "MultiEraBlock refuses a Dijkstra block without the unstable feature"
+        );
+
+        let err = MultiEraHeader::decode_from_block(&cbor)
+            .expect_err("a Dijkstra block must not decode without the unstable feature");
+
+        match err {
+            Error::UnknownCbor(payload) => assert_eq!(payload, hex::encode(&cbor)),
+            other => panic!("expected UnknownCbor, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_block_with_a_missing_or_malformed_header_gives_invalid_cbor() {
+        let header = header_of(include_str!("../../test_data/conway1.block"));
+
+        #[allow(unused_mut)]
+        let mut cases = vec![
+            [&[0x82, 0x07, 0x80][..], &header].concat(),
+            [&[0x82, 0x07, 0x9f, 0xff][..], &header].concat(),
+            vec![0x82, 0x07, 0x01],
+            vec![0x82, 0x00],
+            vec![0x82, 0x01],
+            vec![0x82, 0x02],
+            vec![0x82, 0x07],
+            vec![0x82, 0x07, 0x85],
+            vec![0x82, 0x07, 0x85, 0x01],
+            [&[0x82, 0x07, 0x85][..], &header[..header.len() / 2]].concat(),
+        ];
+        #[cfg(feature = "unstable")]
+        cases.push(vec![0x82, 0x08]);
+
+        for block in cases {
+            assert!(
+                matches!(MultiEraBlock::decode(&block), Err(Error::InvalidCbor(_))),
+                "MultiEraBlock refuses the same input with InvalidCbor"
+            );
+            let err = MultiEraHeader::decode_from_block(&block)
+                .expect_err("a wrapped block without a valid header must return an error");
+            assert!(matches!(err, Error::InvalidCbor(_)), "{err:?}");
+        }
+    }
+
+    #[test]
+    fn the_header_decoded_from_a_block_is_the_header_of_that_block() {
+        for cbor in fixture_blocks() {
+            let block = MultiEraBlock::decode(&cbor).unwrap();
+            let expected = block.header();
+
+            let header = MultiEraHeader::decode_from_block(&cbor).unwrap();
+
+            assert_eq!(
+                (
+                    header.era(),
+                    header.cbor(),
+                    header.slot(),
+                    header.hash(),
+                    header.number(),
+                ),
+                (
+                    expected.era(),
+                    expected.cbor(),
+                    expected.slot(),
+                    expected.hash(),
+                    expected.number(),
+                ),
+                "{:?}",
+                block.era()
             );
         }
     }
