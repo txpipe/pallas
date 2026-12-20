@@ -4,6 +4,7 @@
 //! indexed by its 7-bit flat tag (`DefaultFunction::tag`).
 
 mod basic;
+mod crypto;
 
 use crate::uplc::DefaultFunction;
 use crate::uplc::cost::{BuiltinCosts, CostModel, ExBudget, SemanticsVariant};
@@ -97,10 +98,10 @@ pub const BUILTIN_TABLE: BuiltinTable = [
     basic::less_than_bytestring,
     basic::less_than_equals_bytestring,
     // Batch 1: Cryptography and hashes (18..=21)
-    unimplemented_builtin::<{ DefaultFunction::Sha2_256 as u8 }>,
-    unimplemented_builtin::<{ DefaultFunction::Sha3_256 as u8 }>,
-    unimplemented_builtin::<{ DefaultFunction::Blake2b256 as u8 }>,
-    unimplemented_builtin::<{ DefaultFunction::VerifyEd25519Signature as u8 }>,
+    crypto::sha2_256,
+    crypto::sha3_256,
+    crypto::blake2b_256,
+    crypto::verify_ed25519_signature,
     // Batch 1: Strings (22..=25)
     basic::append_string,
     basic::equals_string,
@@ -138,8 +139,8 @@ pub const BUILTIN_TABLE: BuiltinTable = [
     // Batch 2 (51)
     unimplemented_builtin::<{ DefaultFunction::SerialiseData as u8 }>,
     // Batch 3: Secp256k1 (52..=53)
-    unimplemented_builtin::<{ DefaultFunction::VerifyEcdsaSecp256k1Signature as u8 }>,
-    unimplemented_builtin::<{ DefaultFunction::VerifySchnorrSecp256k1Signature as u8 }>,
+    crypto::verify_ecdsa_secp256k1_signature,
+    crypto::verify_schnorr_secp256k1_signature,
     // Batch 4: BLS12-381 G1 (54..=60)
     unimplemented_builtin::<{ DefaultFunction::Bls12_381G1Add as u8 }>,
     unimplemented_builtin::<{ DefaultFunction::Bls12_381G1Neg as u8 }>,
@@ -161,8 +162,8 @@ pub const BUILTIN_TABLE: BuiltinTable = [
     unimplemented_builtin::<{ DefaultFunction::Bls12_381MulMlResult as u8 }>,
     unimplemented_builtin::<{ DefaultFunction::Bls12_381FinalVerify as u8 }>,
     // Batch 4: Additional hashes and conversions (71..=74)
-    unimplemented_builtin::<{ DefaultFunction::Keccak256 as u8 }>,
-    unimplemented_builtin::<{ DefaultFunction::Blake2b224 as u8 }>,
+    crypto::keccak_256,
+    crypto::blake2b_224,
     unimplemented_builtin::<{ DefaultFunction::IntegerToByteString as u8 }>,
     unimplemented_builtin::<{ DefaultFunction::ByteStringToInteger as u8 }>,
     // Batch 5: Logical, bitwise, and RIPEMD-160 (75..=86)
@@ -177,7 +178,7 @@ pub const BUILTIN_TABLE: BuiltinTable = [
     unimplemented_builtin::<{ DefaultFunction::RotateByteString as u8 }>,
     unimplemented_builtin::<{ DefaultFunction::CountSetBits as u8 }>,
     unimplemented_builtin::<{ DefaultFunction::FindFirstSetBit as u8 }>,
-    unimplemented_builtin::<{ DefaultFunction::Ripemd160 as u8 }>,
+    crypto::ripemd_160,
     // Batch 6: ExpMod, DropList, Arrays, BLS MSM, Values (87..=100)
     unimplemented_builtin::<{ DefaultFunction::ExpModInteger as u8 }>,
     unimplemented_builtin::<{ DefaultFunction::DropList as u8 }>,
