@@ -1315,6 +1315,124 @@ impl ModelTwoArguments {
         }
     }
 
+    fn eval_known_fast<X: ExMemoryUsage + ?Sized, Y: ExMemoryUsage + ?Sized>(
+        &self,
+        x: &X,
+        y: &Y,
+    ) -> Option<i64> {
+        match *self {
+            Self::ConstantCost(c) => Some(c),
+            Self::LinearInX(f) => {
+                if f.slope == 0 {
+                    Some(f.intercept)
+                } else if f.is_non_negative() {
+                    x.known_memory_usage().map(|tx| f.eval(tx))
+                } else {
+                    None
+                }
+            }
+            Self::LinearInY(f) => {
+                if f.slope == 0 {
+                    Some(f.intercept)
+                } else if f.is_non_negative() {
+                    y.known_memory_usage().map(|ty| f.eval(ty))
+                } else {
+                    None
+                }
+            }
+            Self::LinearInY2(s) => {
+                let f = OneVariableLinear {
+                    intercept: s.intercept,
+                    slope: s.slope,
+                };
+                if f.slope == 0 {
+                    Some(f.intercept)
+                } else if f.is_non_negative() {
+                    y.known_memory_usage().map(|ty| f.eval(ty))
+                } else {
+                    None
+                }
+            }
+            Self::QuadraticInY(f) => {
+                if f.c1 == 0 && f.c2 == 0 {
+                    Some(f.c0)
+                } else if f.is_non_negative() {
+                    y.known_memory_usage().map(|ty| f.eval(ty))
+                } else {
+                    None
+                }
+            }
+            Self::MinSize(f) => {
+                if f.slope == 0 {
+                    Some(f.intercept)
+                } else if f.is_non_negative() {
+                    x.known_memory_usage()
+                        .zip(y.known_memory_usage())
+                        .map(|(tx, ty)| f.eval(tx.min(ty)))
+                } else {
+                    None
+                }
+            }
+            Self::AddedSizes(f) => {
+                if f.slope == 0 {
+                    Some(f.intercept)
+                } else if f.is_non_negative() {
+                    x.known_memory_usage()
+                        .zip(y.known_memory_usage())
+                        .map(|(tx, ty)| f.eval(tx.saturating_add(ty)))
+                } else {
+                    None
+                }
+            }
+            Self::LinearInXAndY(f) => {
+                if f.slope1 == 0 && f.slope2 == 0 {
+                    Some(f.intercept)
+                } else if f.is_non_negative() {
+                    x.known_memory_usage()
+                        .zip(y.known_memory_usage())
+                        .map(|(tx, ty)| f.eval(tx, ty))
+                } else {
+                    None
+                }
+            }
+            Self::SubtractedSizes(_)
+            | Self::MultipliedSizes(_)
+            | Self::MaxSize(_)
+            | Self::LinearOnDiagonal(_)
+            | Self::ConstOffDiagonal(_)
+            | Self::ConstAboveDiagonal(_)
+            | Self::ConstBelowDiagonal(_)
+            | Self::QuadraticInXAndY(_)
+            | Self::WithInteractionInXAndY(_)
+            | Self::AboveAndBelowDiagonal(_) => x
+                .known_memory_usage()
+                .zip(y.known_memory_usage())
+                .map(|(tx, ty)| self.eval(tx, ty)),
+        }
+    }
+
+    fn initial_stream_cost(&self) -> i64 {
+        match *self {
+            Self::ConstantCost(c) => c,
+            Self::LinearInX(f) | Self::LinearInY(f) | Self::AddedSizes(f) | Self::MinSize(f) => {
+                f.intercept
+            }
+            Self::LinearInY2(s) => s.intercept,
+            Self::LinearInXAndY(f) => f.intercept,
+            Self::QuadraticInY(f) => f.c0,
+            Self::SubtractedSizes(_)
+            | Self::MultipliedSizes(_)
+            | Self::MaxSize(_)
+            | Self::LinearOnDiagonal(_)
+            | Self::ConstOffDiagonal(_)
+            | Self::ConstAboveDiagonal(_)
+            | Self::ConstBelowDiagonal(_)
+            | Self::QuadraticInXAndY(_)
+            | Self::WithInteractionInXAndY(_)
+            | Self::AboveAndBelowDiagonal(_) => 0,
+        }
+    }
+
     fn eval_args_bounded<X: ExMemoryUsage, Y: ExMemoryUsage>(
         &self,
         x: &mut LazyArg<'_, X>,
@@ -1474,7 +1592,11 @@ impl CostingFun<ModelTwoArguments> {
             if let Some((_, rem_mem)) = limit
                 && i128::from(m) > rem_mem
             {
-                return ExBudget::new(0, m);
+                let cpu = self
+                    .cpu
+                    .eval_known_fast(&x, &y)
+                    .unwrap_or_else(|| self.cpu.initial_stream_cost());
+                return ExBudget::new(cpu, m);
             }
             let mut x = LazyArg::new(&x, false);
             let mut y = LazyArg::new(&y, false);
@@ -1506,7 +1628,11 @@ impl CostingFun<ModelTwoArguments> {
         if let Some((rem_cpu, _)) = limit
             && i128::from(cpu) > rem_cpu
         {
-            return ExBudget::new(cpu, 0);
+            let memory = self
+                .memory
+                .eval_known_fast(x.value, y.value)
+                .unwrap_or_else(|| self.memory.initial_stream_cost());
+            return ExBudget::new(cpu, memory);
         }
         x.stop_caching_new_chunks();
         y.stop_caching_new_chunks();
@@ -3558,6 +3684,196 @@ mod tests {
         assert_eq!(
             cf4.eval_lazy(&small_data, &small_data, &small_data, &flat_big),
             cf4.eval(0, 0, 0, 250_004)
+        );
+        assert_eq!(chunks_cached(), 0);
+    }
+
+    #[test]
+    fn early_denial_preserves_known_and_constant_costs_without_expansion() {
+        use std::sync::Arc;
+
+        use dashu_int::IBig;
+        use pallas_codec::utils::MaybeIndefArray;
+        use pallas_primitives::{BigInt, Int, PlutusData};
+
+        use super::super::size::{
+            IntegerCostedLiterally, data_nodes_visited, reset_visit_counters,
+        };
+        use crate::uplc::{Constant, ConstantList, Data, DataList};
+
+        fn shared_data_dag(levels: usize) -> Data {
+            let mut cur = Data::integer(0);
+            for _ in 0..levels {
+                let node = Arc::new(Constant::Data(cur));
+                let pair = ConstantList::new().cons(Arc::clone(&node)).cons(node);
+                cur = Data::list(DataList::from_constant_list(pair).expect("data"));
+            }
+            cur
+        }
+
+        let small = Data::integer(0);
+        let dag = shared_data_dag(64);
+        let leaf = PlutusData::BigInt(BigInt::Int(Int::from(0)));
+        let flat_big = PlutusData::Array(MaybeIndefArray::Def(vec![leaf; 50_000]));
+
+        // MinSize + ConstantCost on scalar Data preserves full CPU charge on memory denial.
+        let cf_min_const = CostingFun::new(
+            ModelTwoArguments::MinSize(OneVariableLinear {
+                intercept: 898_148,
+                slope: 27_279,
+            }),
+            ModelTwoArguments::ConstantCost(1),
+        );
+        reset_visit_counters();
+        reset_chunk_cache_counter();
+        assert_eq!(
+            cf_min_const.eval_lazy_bounded(&small, &small, Some((10_000_000_000, 0))),
+            cf_min_const.eval(5, 5)
+        );
+        assert_eq!(data_nodes_visited(), 0);
+        assert_eq!(chunks_cached(), 0);
+
+        // MinSize + ConstantCost on 64-level shared Data DAG uses cached O(1) summary.
+        reset_visit_counters();
+        reset_chunk_cache_counter();
+        assert_eq!(
+            cf_min_const.eval_lazy_bounded(&dag, &dag, Some((10_000_000_000, 0))),
+            cf_min_const.eval(i64::MAX, i64::MAX)
+        );
+        assert_eq!(data_nodes_visited(), 0);
+        assert_eq!(chunks_cached(), 0);
+
+        // MinSize + ConstantCost on uncached 50,000-node PlutusData returns intercept without traversal.
+        reset_visit_counters();
+        reset_chunk_cache_counter();
+        assert_eq!(
+            cf_min_const.eval_lazy_bounded(&flat_big, &flat_big, Some((10_000_000_000, 0))),
+            ExBudget::new(898_148, 1)
+        );
+        assert_eq!(data_nodes_visited(), 0);
+        assert_eq!(chunks_cached(), 0);
+
+        // ConstantCost + ConstantCost preserves CPU charge on memory denial.
+        let cf_const = CostingFun::new(
+            ModelTwoArguments::ConstantCost(123_456),
+            ModelTwoArguments::ConstantCost(7),
+        );
+        assert_eq!(
+            cf_const.eval_lazy_bounded(&flat_big, &flat_big, Some((10_000_000_000, 0))),
+            ExBudget::new(123_456, 7)
+        );
+
+        // LinearInX + ConstantCost with IntegerCostedLiterally preserves exact CPU charge.
+        let cf_lin_const = CostingFun::new(
+            ModelTwoArguments::LinearInX(OneVariableLinear {
+                intercept: 116_711,
+                slope: 1_957,
+            }),
+            ModelTwoArguments::ConstantCost(1),
+        );
+        let ten = IBig::from(10);
+        assert_eq!(
+            cf_lin_const.eval_lazy_bounded(
+                IntegerCostedLiterally(&ten),
+                &small,
+                Some((10_000_000_000, 0)),
+            ),
+            cf_lin_const.eval(10, 0)
+        );
+
+        // General fallback 2-arg pair preserves known memory cost on tight CPU limit.
+        let cf_fallback = CostingFun::new(
+            ModelTwoArguments::MaxSize(OneVariableLinear {
+                intercept: 1_000,
+                slope: 100,
+            }),
+            ModelTwoArguments::AddedSizes(OneVariableLinear {
+                intercept: 7,
+                slope: 3,
+            }),
+        );
+        let i_val = IBig::from(1);
+        reset_visit_counters();
+        reset_chunk_cache_counter();
+        assert_eq!(
+            cf_fallback.eval_lazy_bounded(&small, &i_val, Some((0, 10_000))),
+            ExBudget::new(1_500, 7 + 3 * (5 + 1))
+        );
+        assert_eq!(data_nodes_visited(), 0);
+        assert_eq!(chunks_cached(), 0);
+
+        // General fallback on uncached PlutusData returns memory intercept without traversing for memory.
+        reset_visit_counters();
+        reset_chunk_cache_counter();
+        let fallback_uncached =
+            cf_fallback.eval_lazy_bounded(&flat_big, &flat_big, Some((0, 10_000)));
+        assert_eq!(fallback_uncached.mem, 7);
+        assert!(fallback_uncached.cpu > 0);
+        assert_eq!(data_nodes_visited(), 50_001 * 2);
+
+        // Mixed-sign paired quadratic on cached Data::list([Data::integer(0)]) ([4, 5]) must stream.
+        let two_node = Data::list(vec![Data::integer(0)]);
+        let expected_quad = ref_scale_quadratic(0, -1, i64::MAX, &[4, 5]);
+        assert_eq!(expected_quad, i64::MAX);
+        let quad_mixed = OneVariableQuadratic {
+            c0: 0,
+            c1: -1,
+            c2: i64::MAX,
+        };
+        let cf1_quad_mixed = CostingFun::new(
+            ModelOneArgument::QuadraticInX(quad_mixed),
+            ModelOneArgument::LinearInX(OneVariableLinear {
+                intercept: 2,
+                slope: 3,
+            }),
+        );
+        reset_chunk_cache_counter();
+        assert_eq!(
+            cf1_quad_mixed.eval_lazy(&two_node),
+            ExBudget::new(expected_quad, 29)
+        );
+        assert_eq!(chunks_cached(), 0);
+        reset_chunk_cache_counter();
+        assert_eq!(
+            cf1_quad_mixed.eval_lazy_bounded(&two_node, Some((i64::MAX as i128, 100))),
+            ExBudget::new(expected_quad, 29)
+        );
+        assert_eq!(chunks_cached(), 0);
+
+        let cf2_quad_y_lin = CostingFun::new(
+            ModelTwoArguments::QuadraticInY(quad_mixed),
+            ModelTwoArguments::LinearInY(OneVariableLinear {
+                intercept: 2,
+                slope: 3,
+            }),
+        );
+        reset_chunk_cache_counter();
+        assert_eq!(
+            cf2_quad_y_lin.eval_lazy(&small, &two_node),
+            ExBudget::new(expected_quad, 29)
+        );
+        assert_eq!(chunks_cached(), 0);
+        reset_chunk_cache_counter();
+        assert_eq!(
+            cf2_quad_y_lin.eval_lazy_bounded(&small, &two_node, Some((i64::MAX as i128, 100))),
+            ExBudget::new(expected_quad, 29)
+        );
+        assert_eq!(chunks_cached(), 0);
+
+        let cf2_quad_y_const = CostingFun::new(
+            ModelTwoArguments::QuadraticInY(quad_mixed),
+            ModelTwoArguments::ConstantCost(1),
+        );
+        reset_chunk_cache_counter();
+        assert_eq!(
+            cf2_quad_y_const.eval_lazy(&small, &two_node),
+            ExBudget::new(expected_quad, 1)
+        );
+        assert_eq!(chunks_cached(), 0);
+        reset_chunk_cache_counter();
+        assert_eq!(
+            cf2_quad_y_const.eval_lazy_bounded(&small, &two_node, Some((i64::MAX as i128, 100))),
+            ExBudget::new(expected_quad, 1)
         );
         assert_eq!(chunks_cached(), 0);
     }

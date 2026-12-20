@@ -1335,3 +1335,137 @@ fn shared_data_dag_costing_rejects_under_restricting_budget() {
         assert!(out.spent.mem >= ref_costs.mem && out.spent.mem < budget.mem);
     }
 }
+
+#[test]
+fn early_memory_denial_records_full_known_builtin_cost() {
+    let costs = default_cost_model_for_testing();
+    let mem_only = ExBudget::new(10_000_000_000, costs.machine.startup.mem);
+    let cpu_only = ExBudget::new(costs.machine.startup.cpu, 10_000_000_000);
+
+    // equalsData(I(0), I(0)) under memory-only denial records full CPU and memory charge.
+    let eq_prog = apply_all(
+        DefaultFunction::EqualsData,
+        vec![
+            con(Constant::Data(Data::integer(0))),
+            con(Constant::Data(Data::integer(0))),
+        ],
+    );
+    let out = eq_prog.eval(&costs, mem_only);
+    assert_eq!(out.result.unwrap_err(), MachineError::OutOfBudget);
+    assert_eq!(
+        out.spent,
+        costs.machine.startup.saturating_add(
+            costs
+                .builtins
+                .eval_two(DefaultFunction::EqualsData, 5, 5)
+                .unwrap()
+        )
+    );
+
+    // Constant-cost 2-arg builtins preserve CPU charge under memory-only denial.
+    let nil_data = con(Constant::List(Arc::new(Type::Data), ConstantList::new()));
+    let d0 = con(Constant::Data(Data::integer(0)));
+    let arr3 = con(Constant::Array(
+        Arc::new(Type::Integer),
+        [10, 20, 30]
+            .into_iter()
+            .map(|n| Constant::Integer(IBig::from(n)))
+            .collect(),
+    ));
+    for (fun, args, x_sz, y_sz) in [
+        (
+            DefaultFunction::MkCons,
+            vec![d0.clone(), nil_data.clone()],
+            5,
+            0,
+        ),
+        (
+            DefaultFunction::ConstrData,
+            vec![con(Constant::Integer(IBig::from(0))), nil_data],
+            1,
+            0,
+        ),
+        (
+            DefaultFunction::MkPairData,
+            vec![d0.clone(), d0.clone()],
+            5,
+            5,
+        ),
+        (
+            DefaultFunction::IndexArray,
+            vec![arr3.clone(), con(Constant::Integer(IBig::from(0)))],
+            3,
+            1,
+        ),
+    ] {
+        let out = apply_all(fun, args).eval(&costs, mem_only);
+        assert_eq!(out.result.unwrap_err(), MachineError::OutOfBudget);
+        assert_eq!(
+            out.spent,
+            costs
+                .machine
+                .startup
+                .saturating_add(costs.builtins.eval_two(fun, x_sz, y_sz).unwrap())
+        );
+    }
+
+    // dropList with count 10 preserves exact CPU charge under memory-only denial.
+    let int_list = con(Constant::List(
+        Arc::new(Type::Integer),
+        [1, 2, 3]
+            .into_iter()
+            .map(|n| Constant::Integer(IBig::from(n)))
+            .collect(),
+    ));
+    let out = apply_all(
+        DefaultFunction::DropList,
+        vec![con(Constant::Integer(IBig::from(10))), int_list],
+    )
+    .eval(&costs, mem_only);
+    assert_eq!(out.result.unwrap_err(), MachineError::OutOfBudget);
+    assert_eq!(
+        out.spent,
+        costs.machine.startup.saturating_add(
+            costs
+                .builtins
+                .eval_two(DefaultFunction::DropList, 10, 3)
+                .unwrap()
+        )
+    );
+
+    // serialiseData(I(0)) preserves full charge under both memory-only and CPU-only denial.
+    for budget in [mem_only, cpu_only] {
+        let out = apply_all(DefaultFunction::SerialiseData, vec![d0.clone()]).eval(&costs, budget);
+        assert_eq!(out.result.unwrap_err(), MachineError::OutOfBudget);
+        assert_eq!(
+            out.spent,
+            costs.machine.startup.saturating_add(
+                costs
+                    .builtins
+                    .eval_one(DefaultFunction::SerialiseData, 5)
+                    .unwrap()
+            )
+        );
+    }
+
+    // multiIndexArray preserves exact charge under memory-only denial.
+    let idx_list = con(Constant::List(
+        Arc::new(Type::Integer),
+        [0, 2]
+            .into_iter()
+            .map(|n| Constant::Integer(IBig::from(n)))
+            .collect(),
+    ));
+    let out =
+        apply_all(DefaultFunction::MultiIndexArray, vec![arr3, idx_list]).eval(&costs, mem_only);
+    assert_eq!(out.result.unwrap_err(), MachineError::OutOfBudget);
+    assert_eq!(
+        out.spent,
+        costs.machine.startup.saturating_add(
+            costs
+                .builtins
+                .eval_two(DefaultFunction::MultiIndexArray, 3, 2)
+                .unwrap()
+        )
+    );
+}

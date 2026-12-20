@@ -922,6 +922,11 @@ macro_rules! impl_memory_usage {
                     let $v = self;
                     $body
                 }
+
+                #[inline]
+                fn known_memory_usage(&self) -> Option<i64> {
+                    Some(self.memory_usage())
+                }
             }
         )*
     };
@@ -1035,7 +1040,7 @@ impl ExMemoryUsage for Constant {
 }
 
 macro_rules! define_size_wrapper {
-    ($( #[doc = $doc:expr] $name:ident($inner:ty) => $func:ident $(, stream => $stream:ident)? ),* $(,)?) => {
+    ($( #[doc = $doc:expr] $name:ident($inner:ty) => $func:ident $(, $tag:ident $(=> $stream:ident)? )? ),* $(,)?) => {
         $(
             #[doc = $doc]
             #[derive(Debug, Clone, Copy)]
@@ -1048,31 +1053,40 @@ macro_rules! define_size_wrapper {
                 }
 
                 $(
-                    #[inline]
-                    fn memory_usage_stream(&self) -> SizeStream<'_> {
-                        SizeStream::$stream(self.0)
-                    }
+                    define_size_wrapper!(@extra $tag $(=> $stream)?);
                 )?
             }
         )*
+    };
+    (@extra known) => {
+        #[inline]
+        fn known_memory_usage(&self) -> Option<i64> {
+            Some(self.memory_usage())
+        }
+    };
+    (@extra stream => $stream:ident) => {
+        #[inline]
+        fn memory_usage_stream(&self) -> SizeStream<'_> {
+            SizeStream::$stream(self.0)
+        }
     };
 }
 
 define_size_wrapper! {
     /// Wrapper costing an integer byte count as 8-byte words (`NumBytesCostedAsNumWords`).
-    NumBytesCostedAsNumWords(IBig) => num_bytes_as_words,
+    NumBytesCostedAsNumWords(IBig) => num_bytes_as_words, known,
     /// Wrapper costing an integer by its literal absolute value (`IntegerCostedLiterally`).
-    IntegerCostedLiterally(IBig) => integer_literally,
+    IntegerCostedLiterally(IBig) => integer_literally, known,
     /// Wrapper costing a UTF-8 string by `byte_len / 4` (`TextCostedByByteLength`).
-    TextCostedByByteLength(str) => text_byte_length_size,
+    TextCostedByByteLength(str) => text_byte_length_size, known,
     /// Wrapper costing `PlutusData` by its node count (`DataNodeCount`).
     DataNodeCount(PlutusData) => data_node_count, stream => data_nodes,
     /// Wrapper costing a `Value` by its total `(currency, token)` count (`ValueTotalSize`).
     ValueTotalSize(Value) => value_total_size, stream => value_total,
     /// Wrapper costing a `Value` by its policy count (`ValueOuterSize`).
-    ValueOuterSize(Value) => value_outer_size,
+    ValueOuterSize(Value) => value_outer_size, known,
     /// Wrapper costing a `Value` by its outer map depth (`ValueOuterDepth`).
-    ValueOuterDepth(Value) => value_outer_depth,
+    ValueOuterDepth(Value) => value_outer_depth, known,
     /// Wrapper costing a `Value` by `log(outer) + log(max_inner)` (`ValueMaxDepth`).
     ValueMaxDepth(Value) => value_max_depth,
 }
