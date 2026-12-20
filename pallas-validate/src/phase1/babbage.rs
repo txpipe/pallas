@@ -7,21 +7,24 @@ use crate::utils::{
     ValidationError::{self, *},
     ValidationResult, add_minted_value, add_values, aux_data_from_babbage_tx,
     compute_native_script_hash, compute_plutus_v1_script_hash, compute_plutus_v2_script_hash,
-    empty_value, get_babbage_tx_size, get_lovelace_from_alonzo_val, get_payment_part,
-    get_shelley_address, get_val_size_in_words, is_byron_address, lovelace_diff_or_fail,
-    mk_alonzo_vk_wits_check_list, values_are_equal, verify_signature,
+    empty_value, eval_native_script, get_babbage_tx_size, get_lovelace_from_alonzo_val,
+    get_payment_part, get_shelley_address, get_val_size_in_words, is_byron_address,
+    lovelace_diff_or_fail, mk_alonzo_vk_wits_check_list, sort_reward_accounts, values_are_equal,
+    verify_signature,
 };
-use pallas_addresses::{ScriptHash, ShelleyAddress, ShelleyPaymentPart};
+use pallas_addresses::{
+    Address, ScriptHash, ShelleyAddress, ShelleyPaymentPart, StakeAddress, StakePayload,
+};
 use pallas_codec::{
     minicbor::{Encoder, encode},
     utils::{Bytes, KeepRaw},
 };
 use pallas_primitives::{
-    AddrKeyhash, Hash, PlutusData, PlutusScript, PolicyId, TransactionInput,
-    alonzo::{RedeemerPointer, RedeemerTag},
+    AddrKeyhash, Hash, PlutusData, PlutusScript, PolicyId, StakeCredential, TransactionInput,
+    alonzo::{NativeScript, RedeemerPointer, RedeemerTag},
     babbage::{
-        DatumOption, Language, Mint, Redeemer, RequiredSigners, ScriptRef, TransactionBody,
-        TransactionOutput, Tx, VKeyWitness, Value, WitnessSet,
+        Certificate, DatumOption, Language, Mint, Redeemer, RequiredSigners, ScriptRef,
+        TransactionBody, TransactionOutput, Tx, VKeyWitness, Value, WitnessSet,
     },
 };
 use pallas_traverse::{MultiEraInput, MultiEraOutput, OriginalHash};
@@ -140,7 +143,7 @@ fn check_fee(
     prot_pps: &BabbageProtParams,
 ) -> ValidationResult {
     check_min_fee(tx_body, size, prot_pps)?;
-    if presence_of_plutus_scripts(mtx) {
+    if needs_phase_2_checks(mtx) {
         check_collaterals(tx_body, utxos, prot_pps)?
     }
     Ok(())
@@ -157,6 +160,21 @@ fn check_min_fee(
         return Err(PostAlonzo(FeeBelowMin));
     }
     Ok(())
+}
+
+/// Whether the collateral and execution-unit checks apply: the tx carries
+/// Plutus scripts in its witness set, or has redeemers.
+///
+/// The ledger checks collateral whenever a tx has redeemers
+/// (`babbageFeesOK`), which also covers a tx whose Plutus scripts all come
+/// from reference inputs, and so are not in its witness set.
+fn needs_phase_2_checks(mtx: &Tx) -> bool {
+    let has_redeemers = mtx
+        .transaction_witness_set
+        .redeemer
+        .as_ref()
+        .is_some_and(|redeemers| !redeemers.is_empty());
+    presence_of_plutus_scripts(mtx) || has_redeemers
 }
 
 fn presence_of_plutus_scripts(mtx: &Tx) -> bool {
@@ -412,7 +430,7 @@ fn check_tx_size(size: &u32, prot_pps: &BabbageProtParams) -> ValidationResult {
 
 fn check_tx_ex_units(mtx: &Tx, prot_pps: &BabbageProtParams) -> ValidationResult {
     let tx_wits: &WitnessSet = &mtx.transaction_witness_set;
-    if presence_of_plutus_scripts(mtx) {
+    if needs_phase_2_checks(mtx) {
         match &tx_wits.redeemer {
             Some(redeemers_vec) => {
                 let mut steps: u64 = 0;
@@ -491,6 +509,18 @@ fn check_witness_set(mtx: &Tx, utxos: &UTxOs) -> ValidationResult {
     let tx_body: &TransactionBody = &mtx.transaction_body;
     let tx_wits: &WitnessSet = &mtx.transaction_witness_set;
     let vkey_wits: &Option<Vec<VKeyWitness>> = &tx_wits.vkeywitness;
+    check_script_witnesses(tx_body, tx_wits, utxos)?;
+    check_required_signers(&tx_body.required_signers, vkey_wits, tx_hash)?;
+    check_vkey_input_wits(mtx, &tx_wits.vkeywitness, utxos)
+}
+
+// The script half of the witness-set checks: every needed script is present,
+// datums match, and redeemers match the phase-2 scripts that need them.
+fn check_script_witnesses(
+    tx_body: &TransactionBody,
+    tx_wits: &WitnessSet,
+    utxos: &UTxOs,
+) -> ValidationResult {
     let native_scripts: Vec<PolicyId> = match &tx_wits.native_script {
         Some(scripts) => scripts
             .clone()
@@ -515,6 +545,9 @@ fn check_witness_set(mtx: &Tx, utxos: &UTxOs) -> ValidationResult {
             .collect(),
         None => Vec::new(),
     };
+    // Script-presence checks need every reference script, native included: a
+    // native script supplied only by reference input still satisfies the
+    // spending and minting requirements.
     let reference_scripts: Vec<PolicyId> = get_reference_script_hashes(tx_body, utxos);
     check_needed_scripts(
         tx_body,
@@ -524,22 +557,25 @@ fn check_witness_set(mtx: &Tx, utxos: &UTxOs) -> ValidationResult {
         &plutus_v2_scripts,
         &reference_scripts,
     )?;
+    check_native_scripts(tx_body, tx_wits, utxos)?;
     check_datums(tx_body, utxos, &tx_wits.plutus_data)?;
+    // Redeemer pointers are only built for phase-2 scripts, so the Plutus-only
+    // view of the reference inputs is what `check_redeemers` needs.
+    let plutus_reference_scripts: Vec<PolicyId> =
+        get_plutus_reference_script_hashes(tx_body, utxos);
     check_redeemers(
         &plutus_v1_scripts,
         &plutus_v2_scripts,
-        &reference_scripts,
+        &plutus_reference_scripts,
         tx_body,
         tx_wits,
         utxos,
-    )?;
-    check_required_signers(&tx_body.required_signers, vkey_wits, tx_hash)?;
-    check_vkey_input_wits(mtx, &tx_wits.vkeywitness, utxos)
+    )
 }
 
-// Each minting policy or script hash in a script input address can be matched
-// to a script in the transaction witness set, except when it can be found in a
-// reference input
+// Each minting policy, script hash in a script input address, and script
+// credential in a withdrawal or certificate can be matched to a script in the
+// transaction witness set, except when it can be found in a reference input
 fn check_needed_scripts(
     tx_body: &TransactionBody,
     utxos: &UTxOs,
@@ -581,6 +617,13 @@ fn check_needed_scripts(
         &mut filtered_plutus_v2_scripts,
         reference_scripts,
     )?;
+    check_withdrawal_and_certificate_scripts(
+        tx_body,
+        &mut filtered_native_scripts,
+        &mut filtered_plutus_v1_scripts,
+        &mut filtered_plutus_v2_scripts,
+        reference_scripts,
+    )?;
     for (covered, _) in filtered_native_scripts.iter() {
         if !covered {
             return Err(PostAlonzo(UnneededNativeScript));
@@ -599,16 +642,36 @@ fn check_needed_scripts(
     Ok(())
 }
 
+/// The reference-script hashes a tx supplies, in reference-input order.
+///
+/// Native and Plutus scripts alike: this list answers "is this script available
+/// to the tx", and a native script reached through a reference input is.
 fn get_reference_script_hashes(tx_body: &TransactionBody, utxos: &UTxOs) -> Vec<PolicyId> {
-    let mut res: Vec<PolicyId> = Vec::new();
-    if let Some(reference_inputs) = &tx_body.reference_inputs {
-        for input in reference_inputs.iter() {
-            if let Some(script_hash) = get_script_hash_from_reference_input(input, utxos) {
-                res.push(script_hash)
-            }
-        }
-    }
-    res
+    tx_body
+        .reference_inputs
+        .iter()
+        .flatten()
+        .filter_map(|input| get_script_hash_from_reference_input(input, utxos))
+        .collect()
+}
+
+/// The Plutus reference-script hashes a tx supplies, in reference-input order.
+///
+/// Native reference scripts are skipped: `is_phase_2_script` matches on hash
+/// alone, so a native script in this list would be read as a phase-2 script
+/// and get a redeemer pointer it has no redeemer for.
+fn get_plutus_reference_script_hashes(tx_body: &TransactionBody, utxos: &UTxOs) -> Vec<PolicyId> {
+    tx_body
+        .reference_inputs
+        .iter()
+        .flatten()
+        .filter_map(
+            |input| match get_script_from_reference_input(input, utxos)? {
+                (ScriptKind::Plutus, script_hash) => Some(script_hash),
+                (ScriptKind::Native(_), _) => None,
+            },
+        )
+        .collect()
 }
 
 fn check_input_scripts(
@@ -649,6 +712,106 @@ fn check_input_scripts(
     Ok(())
 }
 
+// Each native script the transaction needs, whether it comes in the witness
+// set or by reference input, holds against the vkey witnesses and the validity
+// interval. Native scripts are settled here in phase 1: they take no redeemer.
+//
+// A native script that is not needed is not evaluated. The witness set cannot
+// hold one (`check_needed_scripts` rejects it as unneeded), but a reference
+// input can carry any script without the transaction using it.
+fn check_native_scripts(
+    tx_body: &TransactionBody,
+    tx_wits: &WitnessSet,
+    utxos: &UTxOs,
+) -> ValidationResult {
+    let needed: Vec<ScriptHash> = get_needed_script_hashes(tx_body, utxos)?;
+    let vkey_wits: &[VKeyWitness] = tx_wits.vkeywitness.as_deref().unwrap_or_default();
+    let witness_scripts = tx_wits
+        .native_script
+        .iter()
+        .flatten()
+        .map(|script| (compute_native_script_hash(script), script.deref()));
+    let reference_scripts = tx_body
+        .reference_inputs
+        .iter()
+        .flatten()
+        .filter_map(
+            |input| match get_script_from_reference_input(input, utxos)? {
+                (ScriptKind::Native(script), script_hash) => Some((script_hash, script)),
+                (ScriptKind::Plutus, _) => None,
+            },
+        );
+    for (script_hash, script) in witness_scripts.chain(reference_scripts) {
+        if needed.contains(&script_hash)
+            && !eval_native_script(
+                vkey_wits,
+                script,
+                &tx_body.validity_interval_start,
+                &tx_body.ttl,
+            )
+        {
+            return Err(PostAlonzo(ScriptDenial));
+        }
+    }
+    Ok(())
+}
+
+// Each script credential a withdrawal or certificate is authorized by must be
+// provided, by the witness set or a reference input. Witness-set scripts that
+// match are marked as used, so they are not reported as unneeded.
+fn check_withdrawal_and_certificate_scripts(
+    tx_body: &TransactionBody,
+    native_scripts: &mut [(bool, PolicyId)],
+    plutus_v1_scripts: &mut [(bool, PolicyId)],
+    plutus_v2_scripts: &mut [(bool, PolicyId)],
+    reference_scripts: &[PolicyId],
+) -> ValidationResult {
+    let needed: Vec<ScriptHash> = get_withdrawal_script_hashes(tx_body)?
+        .into_iter()
+        .chain(get_certificate_script_hashes(tx_body))
+        .flatten()
+        .collect();
+    for hash in needed {
+        let mut covered = reference_scripts.contains(&hash);
+        for (script_covered, script_hash) in native_scripts
+            .iter_mut()
+            .chain(plutus_v1_scripts.iter_mut())
+            .chain(plutus_v2_scripts.iter_mut())
+        {
+            if *script_hash == hash {
+                covered = true;
+                *script_covered = true;
+            }
+        }
+        if !covered {
+            return Err(PostAlonzo(ScriptWitnessMissing));
+        }
+    }
+    Ok(())
+}
+
+// The script hashes the transaction must satisfy: those locking its spent
+// inputs, its minting policies, and the script credentials its withdrawals and
+// certificates are authorized by.
+fn get_needed_script_hashes(
+    tx_body: &TransactionBody,
+    utxos: &UTxOs,
+) -> Result<Vec<ScriptHash>, ValidationError> {
+    let input_scripts = tx_body
+        .inputs
+        .iter()
+        .filter_map(|input| get_script_hash_from_input(input, utxos));
+    let minting_policies = tx_body.mint.iter().flat_map(|mint| mint.keys().copied());
+    let credential_scripts = get_withdrawal_script_hashes(tx_body)?
+        .into_iter()
+        .chain(get_certificate_script_hashes(tx_body))
+        .flatten();
+    Ok(input_scripts
+        .chain(minting_policies)
+        .chain(credential_scripts)
+        .collect())
+}
+
 fn get_script_hashes_from_inputs(
     tx_body: &TransactionBody,
     utxos: &UTxOs,
@@ -683,38 +846,50 @@ fn get_script_hash_from_reference_input(
     ref_input: &TransactionInput,
     utxos: &UTxOs,
 ) -> Option<PolicyId> {
+    get_script_from_reference_input(ref_input, utxos).map(|(_, script_hash)| script_hash)
+}
+
+/// Whether a reference script is evaluated in phase 1 (native) or phase 2
+/// (Plutus).
+///
+/// The kind has to travel with the hash because `is_phase_2_script` matches on
+/// hash alone, and a native and a Plutus script are otherwise
+/// indistinguishable once hashed into the same list. A native script also
+/// carries the script itself, which phase 1 has to evaluate.
+enum ScriptKind<'u> {
+    Native(&'u NativeScript),
+    Plutus,
+}
+
+/// The kind and hash of the script a reference input carries, if any.
+fn get_script_from_reference_input<'u>(
+    ref_input: &'u TransactionInput,
+    utxos: &'u UTxOs,
+) -> Option<(ScriptKind<'u>, PolicyId)> {
     match utxos
         .get(&MultiEraInput::from_alonzo_compatible(ref_input))
         .and_then(MultiEraOutput::as_babbage)
     {
-        Some(TransactionOutput::Legacy(_)) => None,
         Some(TransactionOutput::PostAlonzo(output)) => {
-            if let Some(script_ref_cborwrap) = &output.script_ref {
-                match script_ref_cborwrap.clone().unwrap() {
-                    ScriptRef::NativeScript(native_script) => {
-                        // First, the NativeScript header.
-                        let mut val_to_hash: Vec<u8> = vec![0];
-                        // Then, the CBOR content.
-                        val_to_hash.extend_from_slice(native_script.raw_cbor());
-                        return Some(pallas_crypto::hash::Hasher::<224>::hash(&val_to_hash));
-                    }
-                    ScriptRef::PlutusV1Script(plutus_v1_script) => {
-                        // First, the PlutusV1Script header.
-                        let mut val_to_hash: Vec<u8> = vec![1];
-                        // Then, the CBOR content.
-                        val_to_hash.extend_from_slice(plutus_v1_script.as_ref());
-                        return Some(pallas_crypto::hash::Hasher::<224>::hash(&val_to_hash));
-                    }
-                    ScriptRef::PlutusV2Script(plutus_v2_script) => {
-                        // First, the PlutusV2Script header.
-                        let mut val_to_hash: Vec<u8> = vec![2];
-                        // Then, the CBOR content.
-                        val_to_hash.extend_from_slice(plutus_v2_script.as_ref());
-                        return Some(pallas_crypto::hash::Hasher::<224>::hash(&val_to_hash));
-                    }
+            let script_ref_cborwrap = output.script_ref.as_ref()?;
+            // A script hash is Blake2b-224 over the language tag followed by the
+            // script's CBOR content.
+            let (kind, tag, content): (ScriptKind, u8, &[u8]) = match &script_ref_cborwrap.0 {
+                ScriptRef::NativeScript(native_script) => (
+                    ScriptKind::Native(native_script),
+                    0,
+                    native_script.raw_cbor(),
+                ),
+                ScriptRef::PlutusV1Script(plutus_v1_script) => {
+                    (ScriptKind::Plutus, 1, plutus_v1_script.as_ref())
                 }
-            }
-            None
+                ScriptRef::PlutusV2Script(plutus_v2_script) => {
+                    (ScriptKind::Plutus, 2, plutus_v2_script.as_ref())
+                }
+            };
+            let mut val_to_hash: Vec<u8> = vec![tag];
+            val_to_hash.extend_from_slice(content);
+            Some((kind, pallas_crypto::hash::Hasher::<224>::hash(&val_to_hash)))
         }
         _ => None,
     }
@@ -933,7 +1108,7 @@ fn check_redeemers(
         reference_scripts,
         tx_body,
         utxos,
-    );
+    )?;
     redeemer_pointers_coincide(&redeemer_pointers, &plutus_scripts)
 }
 
@@ -950,15 +1125,24 @@ fn mk_plutus_script_redeemer_pointers(
     reference_scripts: &[PolicyId],
     tx_body: &TransactionBody,
     utxos: &UTxOs,
-) -> Vec<RedeemerPointer> {
+) -> Result<Vec<RedeemerPointer>, ValidationError> {
     let mut res: Vec<RedeemerPointer> = Vec::new();
     let sorted_inputs: &Vec<TransactionInput> = &sort_inputs(&tx_body.inputs);
     for (index, input) in sorted_inputs.iter().enumerate() {
-        if get_script_hash_from_input(input, utxos).is_some() {
-            res.push(RedeemerPointer {
-                tag: RedeemerTag::Spend,
-                index: index as u32,
-            })
+        if let Some(script_hash) = get_script_hash_from_input(input, utxos) {
+            // Only a Plutus-locked input takes a redeemer; a native-script
+            // input is settled in phase 1 and has none.
+            if is_phase_2_script(
+                &script_hash,
+                plutus_v1_scripts,
+                plutus_v2_scripts,
+                reference_scripts,
+            ) {
+                res.push(RedeemerPointer {
+                    tag: RedeemerTag::Spend,
+                    index: index as u32,
+                })
+            }
         }
     }
     if let Some(mint) = &tx_body.mint {
@@ -976,7 +1160,103 @@ fn mk_plutus_script_redeemer_pointers(
             }
         }
     }
-    res
+    // Withdrawal keys are unique, so a withdrawal's index is its position.
+    let withdrawals = get_withdrawal_script_hashes(tx_body)?
+        .into_iter()
+        .enumerate();
+    let certificates = certificate_redeemer_indexes(tx_body)
+        .into_iter()
+        .zip(get_certificate_script_hashes(tx_body));
+    let purposes = withdrawals
+        .map(|entry| (RedeemerTag::Reward, entry))
+        .chain(certificates.map(|entry| (RedeemerTag::Cert, entry)));
+    for (tag, (index, script_hash)) in purposes {
+        if let Some(script_hash) = script_hash
+            && is_phase_2_script(
+                &script_hash,
+                plutus_v1_scripts,
+                plutus_v2_scripts,
+                reference_scripts,
+            )
+        {
+            res.push(RedeemerPointer {
+                tag,
+                index: index as u32,
+            })
+        }
+    }
+    Ok(res)
+}
+
+/// The `Cert` redeemer index of each certificate, in certificate order.
+///
+/// The ledger finds a certificate's index by searching the certificate list
+/// for the first equal certificate (`indexOf` over a `StrictSeq`), and Babbage
+/// allows a certificate to repeat. A repeated certificate therefore shares the
+/// index of its first occurrence, while distinct certificates keep their own
+/// positions.
+fn certificate_redeemer_indexes(tx_body: &TransactionBody) -> Vec<usize> {
+    let certificates: &[Certificate] = tx_body.certificates.as_deref().unwrap_or_default();
+    certificates
+        .iter()
+        .enumerate()
+        .map(|(position, certificate)| {
+            certificates
+                .iter()
+                .position(|earlier| earlier == certificate)
+                .unwrap_or(position)
+        })
+        .collect()
+}
+
+/// The script credential behind each withdrawal, in the order `Reward`
+/// redeemer indexes count in, or `None` for a key credential.
+///
+/// That order is the ledger's order of reward accounts (`sort_reward_accounts`),
+/// not the order of the encoded reward-account bytes the map is keyed by.
+fn get_withdrawal_script_hashes(
+    tx_body: &TransactionBody,
+) -> Result<Vec<Option<ScriptHash>>, ValidationError> {
+    let mut reward_accounts: Vec<StakeAddress> = tx_body
+        .withdrawals
+        .iter()
+        .flatten()
+        .map(
+            |(reward_account, _)| match Address::from_bytes(reward_account) {
+                Ok(Address::Stake(stake_address)) => Ok(stake_address),
+                _ => Err(PostAlonzo(InputDecoding)),
+            },
+        )
+        .collect::<Result<_, _>>()?;
+    reward_accounts.sort_by(sort_reward_accounts);
+    Ok(reward_accounts
+        .iter()
+        .map(|stake_address| match stake_address.payload() {
+            StakePayload::Script(script_hash) => Some(*script_hash),
+            StakePayload::Stake(_) => None,
+        })
+        .collect())
+}
+
+/// The script credential each certificate needs a witness from, in
+/// certificate order, which is the order `Cert` redeemer indexes count in.
+///
+/// Only stake deregistration and stake delegation are authorized by their
+/// credential. Stake registration needs no witness before Conway, and the
+/// remaining certificates are signed by pool or genesis keys.
+fn get_certificate_script_hashes(tx_body: &TransactionBody) -> Vec<Option<ScriptHash>> {
+    tx_body
+        .certificates
+        .iter()
+        .flatten()
+        .map(|certificate| match certificate {
+            Certificate::StakeDeregistration(StakeCredential::ScriptHash(script_hash))
+            | Certificate::StakeDelegation(StakeCredential::ScriptHash(script_hash), _) => {
+                Some(*script_hash)
+            }
+            _ => None,
+        })
+        .collect()
 }
 
 // Lexicographical sorting for PolicyID's.
@@ -1583,5 +1863,700 @@ fn option_vec_is_empty<T>(option_vec: &Option<Vec<T>>) -> bool {
     match option_vec {
         Some(vec) => vec.is_empty(),
         None => true,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pallas_codec::minicbor;
+    use pallas_codec::utils::CborWrap;
+    use pallas_primitives::{ExUnits, alonzo::NativeScript, babbage::PostAlonzoTransactionOutput};
+    use std::collections::{BTreeMap, HashMap};
+
+    fn tx_input(byte: u8) -> TransactionInput {
+        TransactionInput {
+            transaction_id: Hash::from([byte; 32]),
+            index: 0,
+        }
+    }
+
+    // Enterprise mainnet address paying to the given script hash.
+    fn script_address(script_hash: &PolicyId) -> Vec<u8> {
+        let mut address = vec![0x71];
+        address.extend_from_slice(script_hash.as_ref());
+        address
+    }
+
+    // Enterprise mainnet address paying to a key hash.
+    fn key_address() -> Vec<u8> {
+        vec![0x61; 29]
+    }
+
+    fn output_cbor(address: Vec<u8>, script_ref: Option<ScriptRef>) -> Vec<u8> {
+        let output = PostAlonzoTransactionOutput {
+            address: Bytes::from(address),
+            value: Value::Coin(2_000_000),
+            datum_option: None,
+            script_ref: script_ref.map(CborWrap),
+        };
+        let mut buf = Vec::new();
+        minicbor::encode(&output, &mut buf).expect("output encodes");
+        buf
+    }
+
+    // A vkey witness for a test key. `check_script_witnesses` only looks at
+    // which keys are present; signatures are verified by the vkey checks.
+    fn signer() -> VKeyWitness {
+        VKeyWitness {
+            vkey: Bytes::from(vec![0x55; 32]),
+            signature: Bytes::from(vec![0x00; 64]),
+        }
+    }
+
+    fn signer_key_hash() -> AddrKeyhash {
+        pallas_crypto::hash::Hasher::<224>::hash(&signer().vkey)
+    }
+
+    fn native_cbor(script: &NativeScript) -> Vec<u8> {
+        let mut buf = Vec::new();
+        minicbor::encode(script, &mut buf).expect("native script encodes");
+        buf
+    }
+
+    // A native script that holds only when `signer()` has witnessed the tx.
+    fn native_script_cbor() -> Vec<u8> {
+        native_cbor(&NativeScript::ScriptPubkey(signer_key_hash()))
+    }
+
+    fn signed(mut wits: WitnessSet<'_>) -> WitnessSet<'_> {
+        wits.vkeywitness = Some(vec![signer()]);
+        wits
+    }
+
+    fn plutus_v2_script() -> PlutusScript<2> {
+        PlutusScript::<2>(Bytes::from(vec![0x01, 0x02, 0x03]))
+    }
+
+    fn body<'a>(
+        inputs: Vec<TransactionInput>,
+        reference_inputs: Vec<TransactionInput>,
+        mint: Option<Mint>,
+    ) -> TransactionBody<'a> {
+        TransactionBody {
+            inputs,
+            outputs: vec![],
+            fee: 0,
+            ttl: None,
+            certificates: None,
+            withdrawals: None,
+            update: None,
+            auxiliary_data_hash: None,
+            validity_interval_start: None,
+            mint,
+            script_data_hash: None,
+            collateral: None,
+            required_signers: None,
+            network_id: None,
+            collateral_return: None,
+            total_collateral: None,
+            reference_inputs: Some(reference_inputs).filter(|refs| !refs.is_empty()),
+        }
+    }
+
+    fn witnesses<'a>(
+        native_script: Option<Vec<KeepRaw<'a, NativeScript>>>,
+        redeemer: Option<Vec<Redeemer>>,
+    ) -> WitnessSet<'a> {
+        WitnessSet {
+            vkeywitness: None,
+            native_script,
+            bootstrap_witness: None,
+            plutus_v1_script: None,
+            plutus_data: None,
+            redeemer,
+            plutus_v2_script: None,
+        }
+    }
+
+    fn redeemer(tag: RedeemerTag, index: u32) -> Redeemer {
+        Redeemer {
+            tag,
+            index,
+            data: minicbor::decode(&[0x00]).expect("plutus data decodes"),
+            ex_units: ExUnits { mem: 0, steps: 0 },
+        }
+    }
+
+    fn mint_one(policy: PolicyId) -> Mint {
+        BTreeMap::from([(policy, BTreeMap::from([(Bytes::from(vec![0x41]), 1)]))])
+    }
+
+    // A native script reached only through a reference input must stay out of
+    // the Plutus-only list (no redeemer pointer for it) while remaining in the
+    // full list answered by `get_reference_script_hashes`.
+    #[test]
+    fn plutus_reference_scripts_skip_native() {
+        let native_bytes = native_script_cbor();
+        let native: KeepRaw<NativeScript> = minicbor::decode(&native_bytes).unwrap();
+        let native_hash = compute_native_script_hash(&native);
+        let plutus_hash = compute_plutus_v2_script_hash(&plutus_v2_script());
+
+        let native_out_bytes =
+            output_cbor(key_address(), Some(ScriptRef::NativeScript(native.clone())));
+        let plutus_out_bytes = output_cbor(
+            key_address(),
+            Some(ScriptRef::PlutusV2Script(plutus_v2_script())),
+        );
+        let native_out: TransactionOutput = minicbor::decode(&native_out_bytes).unwrap();
+        let plutus_out: TransactionOutput = minicbor::decode(&plutus_out_bytes).unwrap();
+
+        let (native_ref, plutus_ref) = (tx_input(0xAA), tx_input(0xBB));
+        let utxos: UTxOs = HashMap::from([
+            (
+                MultiEraInput::from_alonzo_compatible(&native_ref),
+                MultiEraOutput::from_babbage(&native_out),
+            ),
+            (
+                MultiEraInput::from_alonzo_compatible(&plutus_ref),
+                MultiEraOutput::from_babbage(&plutus_out),
+            ),
+        ]);
+        let tx_body = body(vec![], vec![native_ref.clone(), plutus_ref.clone()], None);
+
+        assert_eq!(
+            get_plutus_reference_script_hashes(&tx_body, &utxos),
+            vec![plutus_hash],
+            "only the Plutus reference script is listed",
+        );
+        assert_eq!(
+            get_reference_script_hashes(&tx_body, &utxos),
+            vec![native_hash, plutus_hash],
+            "the full list keeps both, in reference-input order",
+        );
+    }
+
+    // Minting under a native policy supplied by reference input needs no
+    // redeemer. Before the fix this failed with `RedeemerMissing`.
+    #[test]
+    fn native_reference_policy_mints_without_redeemer() {
+        let native_bytes = native_script_cbor();
+        let native: KeepRaw<NativeScript> = minicbor::decode(&native_bytes).unwrap();
+        let policy = compute_native_script_hash(&native);
+
+        let ref_out_bytes = output_cbor(key_address(), Some(ScriptRef::NativeScript(native)));
+        let ref_out: TransactionOutput = minicbor::decode(&ref_out_bytes).unwrap();
+        let ref_input = tx_input(0xAA);
+        let utxos: UTxOs = HashMap::from([(
+            MultiEraInput::from_alonzo_compatible(&ref_input),
+            MultiEraOutput::from_babbage(&ref_out),
+        )]);
+        let tx_body = body(vec![], vec![ref_input.clone()], Some(mint_one(policy)));
+
+        let result = check_script_witnesses(&tx_body, &signed(witnesses(None, None)), &utxos);
+        assert!(result.is_ok(), "unexpected {result:?}");
+
+        // The policy is still evaluated: without the key it requires, the
+        // mint is denied.
+        let unsigned = check_script_witnesses(&tx_body, &witnesses(None, None), &utxos);
+        assert!(
+            matches!(unsigned, Err(PostAlonzo(ScriptDenial))),
+            "unexpected {unsigned:?}",
+        );
+    }
+
+    // A native minting policy in the witness set is evaluated too. Before
+    // this check a witness-set policy was accepted on presence alone.
+    #[test]
+    fn native_witness_policy_is_evaluated() {
+        let native_bytes = native_script_cbor();
+        let native: KeepRaw<NativeScript> = minicbor::decode(&native_bytes).unwrap();
+        let policy = compute_native_script_hash(&native);
+        let utxos: UTxOs = HashMap::new();
+        let tx_body = body(vec![], vec![], Some(mint_one(policy)));
+
+        let signed_mint = check_script_witnesses(
+            &tx_body,
+            &signed(witnesses(Some(vec![native.clone()]), None)),
+            &utxos,
+        );
+        assert!(signed_mint.is_ok(), "unexpected {signed_mint:?}");
+
+        let unsigned_mint =
+            check_script_witnesses(&tx_body, &witnesses(Some(vec![native]), None), &utxos);
+        assert!(
+            matches!(unsigned_mint, Err(PostAlonzo(ScriptDenial))),
+            "unexpected {unsigned_mint:?}",
+        );
+    }
+
+    // Spending from a native-script address needs no redeemer, whether the
+    // script comes in the witness set or by reference input. Before the fix
+    // both failed with `RedeemerMissing`.
+    #[test]
+    fn native_script_input_spends_without_redeemer() {
+        let native_bytes = native_script_cbor();
+        let native: KeepRaw<NativeScript> = minicbor::decode(&native_bytes).unwrap();
+        let script_hash = compute_native_script_hash(&native);
+
+        let locked_out_bytes = output_cbor(script_address(&script_hash), None);
+        let locked_out: TransactionOutput = minicbor::decode(&locked_out_bytes).unwrap();
+        let ref_out_bytes =
+            output_cbor(key_address(), Some(ScriptRef::NativeScript(native.clone())));
+        let ref_out: TransactionOutput = minicbor::decode(&ref_out_bytes).unwrap();
+
+        let (locked_input, ref_input) = (tx_input(0xAA), tx_input(0xBB));
+        let utxos: UTxOs = HashMap::from([
+            (
+                MultiEraInput::from_alonzo_compatible(&locked_input),
+                MultiEraOutput::from_babbage(&locked_out),
+            ),
+            (
+                MultiEraInput::from_alonzo_compatible(&ref_input),
+                MultiEraOutput::from_babbage(&ref_out),
+            ),
+        ]);
+
+        let in_witness_set_tx = body(vec![locked_input.clone()], vec![], None);
+        let in_witness_set = check_script_witnesses(
+            &in_witness_set_tx,
+            &signed(witnesses(Some(vec![native.clone()]), None)),
+            &utxos,
+        );
+        assert!(in_witness_set.is_ok(), "witness set: {in_witness_set:?}");
+
+        let by_reference_tx = body(vec![locked_input.clone()], vec![ref_input.clone()], None);
+        let by_reference =
+            check_script_witnesses(&by_reference_tx, &signed(witnesses(None, None)), &utxos);
+        assert!(by_reference.is_ok(), "reference input: {by_reference:?}");
+
+        // Without the key the script requires, the spend is denied in both
+        // cases.
+        let unsigned_witness_set = check_script_witnesses(
+            &in_witness_set_tx,
+            &witnesses(Some(vec![native]), None),
+            &utxos,
+        );
+        assert!(
+            matches!(unsigned_witness_set, Err(PostAlonzo(ScriptDenial))),
+            "unsigned, witness set: {unsigned_witness_set:?}",
+        );
+        let unsigned_by_reference =
+            check_script_witnesses(&by_reference_tx, &witnesses(None, None), &utxos);
+        assert!(
+            matches!(unsigned_by_reference, Err(PostAlonzo(ScriptDenial))),
+            "unsigned, reference input: {unsigned_by_reference:?}",
+        );
+    }
+
+    // Time locks in a needed native script are checked against the validity
+    // interval: `InvalidHereafter(100)` holds only when the tx's ttl is at or
+    // before slot 100.
+    #[test]
+    fn native_script_time_lock_follows_validity_interval() {
+        let native_bytes = native_cbor(&NativeScript::InvalidHereafter(100));
+        let native: KeepRaw<NativeScript> = minicbor::decode(&native_bytes).unwrap();
+        let script_hash = compute_native_script_hash(&native);
+        let locked_out_bytes = output_cbor(script_address(&script_hash), None);
+        let locked_out: TransactionOutput = minicbor::decode(&locked_out_bytes).unwrap();
+        let locked_input = tx_input(0xAA);
+        let utxos: UTxOs = HashMap::from([(
+            MultiEraInput::from_alonzo_compatible(&locked_input),
+            MultiEraOutput::from_babbage(&locked_out),
+        )]);
+        let wits = witnesses(Some(vec![native]), None);
+        let spend_with_ttl = |ttl: Option<u64>| {
+            let mut tx_body = body(vec![locked_input.clone()], vec![], None);
+            tx_body.ttl = ttl;
+            check_script_witnesses(&tx_body, &wits, &utxos)
+        };
+
+        let within = spend_with_ttl(Some(100));
+        assert!(within.is_ok(), "ttl at the lock: {within:?}");
+        let after = spend_with_ttl(Some(101));
+        assert!(
+            matches!(after, Err(PostAlonzo(ScriptDenial))),
+            "ttl after the lock: {after:?}",
+        );
+        let unbounded = spend_with_ttl(None);
+        assert!(
+            matches!(unbounded, Err(PostAlonzo(ScriptDenial))),
+            "no ttl: {unbounded:?}",
+        );
+    }
+
+    // A reference input may carry a native script the tx does not use. That
+    // script is not evaluated, so one that would fail does not deny the tx.
+    #[test]
+    fn unused_native_reference_script_is_not_evaluated() {
+        let native_bytes = native_script_cbor();
+        let native: KeepRaw<NativeScript> = minicbor::decode(&native_bytes).unwrap();
+        let ref_out_bytes = output_cbor(key_address(), Some(ScriptRef::NativeScript(native)));
+        let ref_out: TransactionOutput = minicbor::decode(&ref_out_bytes).unwrap();
+        let ref_input = tx_input(0xBB);
+        let utxos: UTxOs = HashMap::from([(
+            MultiEraInput::from_alonzo_compatible(&ref_input),
+            MultiEraOutput::from_babbage(&ref_out),
+        )]);
+
+        // Unsigned, so the script would fail if it were evaluated.
+        let result = check_script_witnesses(
+            &body(vec![], vec![ref_input.clone()], None),
+            &witnesses(None, None),
+            &utxos,
+        );
+        assert!(result.is_ok(), "unexpected {result:?}");
+    }
+
+    // The Spend guard must still demand a redeemer for a Plutus-locked input,
+    // here with the script supplied by reference input.
+    #[test]
+    fn plutus_script_input_still_needs_redeemer() {
+        let script_hash = compute_plutus_v2_script_hash(&plutus_v2_script());
+
+        let locked_out_bytes = output_cbor(script_address(&script_hash), None);
+        let locked_out: TransactionOutput = minicbor::decode(&locked_out_bytes).unwrap();
+        let ref_out_bytes = output_cbor(
+            key_address(),
+            Some(ScriptRef::PlutusV2Script(plutus_v2_script())),
+        );
+        let ref_out: TransactionOutput = minicbor::decode(&ref_out_bytes).unwrap();
+
+        let (locked_input, ref_input) = (tx_input(0xAA), tx_input(0xBB));
+        let utxos: UTxOs = HashMap::from([
+            (
+                MultiEraInput::from_alonzo_compatible(&locked_input),
+                MultiEraOutput::from_babbage(&locked_out),
+            ),
+            (
+                MultiEraInput::from_alonzo_compatible(&ref_input),
+                MultiEraOutput::from_babbage(&ref_out),
+            ),
+        ]);
+        let tx_body = body(vec![locked_input.clone()], vec![ref_input.clone()], None);
+
+        let missing = check_script_witnesses(&tx_body, &witnesses(None, None), &utxos);
+        assert!(
+            matches!(missing, Err(PostAlonzo(RedeemerMissing))),
+            "unexpected {missing:?}",
+        );
+
+        let with_redeemer = check_script_witnesses(
+            &tx_body,
+            &witnesses(None, Some(vec![redeemer(RedeemerTag::Spend, 0)])),
+            &utxos,
+        );
+        assert!(with_redeemer.is_ok(), "unexpected {with_redeemer:?}");
+    }
+
+    // Mainnet reward account for a script or a key credential.
+    fn reward_account(script: bool, hash: &Hash<28>) -> Bytes {
+        let mut bytes = vec![if script { 0xF1 } else { 0xE1 }];
+        bytes.extend_from_slice(hash.as_ref());
+        Bytes::from(bytes)
+    }
+
+    fn withdraw_from<'a>(
+        accounts: Vec<Bytes>,
+        reference_inputs: Vec<TransactionInput>,
+    ) -> TransactionBody<'a> {
+        let mut tx_body = body(vec![], reference_inputs, None);
+        tx_body.withdrawals = Some(accounts.into_iter().map(|account| (account, 0)).collect());
+        tx_body
+    }
+
+    fn certify<'a>(
+        certificates: Vec<Certificate>,
+        reference_inputs: Vec<TransactionInput>,
+    ) -> TransactionBody<'a> {
+        let mut tx_body = body(vec![], reference_inputs, None);
+        tx_body.certificates = Some(certificates);
+        tx_body
+    }
+
+    fn with_plutus_v2(mut wits: WitnessSet<'_>) -> WitnessSet<'_> {
+        wits.plutus_v2_script = Some(vec![plutus_v2_script()]);
+        wits
+    }
+
+    // A Plutus withdrawal validates with its `Reward` redeemer, whether the
+    // script comes in the witness set or by reference input, and is rejected
+    // without it. Before the fix the first failed with `UnneededPlutusV2Script`
+    // and the second with `UnneededRedeemer`.
+    #[test]
+    fn plutus_withdrawal_needs_its_reward_redeemer() {
+        let script_hash = compute_plutus_v2_script_hash(&plutus_v2_script());
+        let ref_out_bytes = output_cbor(
+            key_address(),
+            Some(ScriptRef::PlutusV2Script(plutus_v2_script())),
+        );
+        let ref_out: TransactionOutput = minicbor::decode(&ref_out_bytes).unwrap();
+        let ref_input = tx_input(0xBB);
+        let utxos: UTxOs = HashMap::from([(
+            MultiEraInput::from_alonzo_compatible(&ref_input),
+            MultiEraOutput::from_babbage(&ref_out),
+        )]);
+        let account = reward_account(true, &script_hash);
+        let reward_redeemer = || Some(vec![redeemer(RedeemerTag::Reward, 0)]);
+
+        let in_witness_set = check_script_witnesses(
+            &withdraw_from(vec![account.clone()], vec![]),
+            &with_plutus_v2(witnesses(None, reward_redeemer())),
+            &utxos,
+        );
+        assert!(in_witness_set.is_ok(), "witness set: {in_witness_set:?}");
+
+        let by_reference_tx = withdraw_from(vec![account], vec![ref_input.clone()]);
+        let by_reference = check_script_witnesses(
+            &by_reference_tx,
+            &witnesses(None, reward_redeemer()),
+            &utxos,
+        );
+        assert!(by_reference.is_ok(), "reference input: {by_reference:?}");
+
+        let missing = check_script_witnesses(&by_reference_tx, &witnesses(None, None), &utxos);
+        assert!(
+            matches!(missing, Err(PostAlonzo(RedeemerMissing))),
+            "unexpected {missing:?}",
+        );
+    }
+
+    // `Reward` indexes count reward accounts in the ledger's order, where a
+    // script credential sorts before a key credential on the same network,
+    // although its encoded bytes (0xF1..) sort after (0xE1..).
+    #[test]
+    fn reward_redeemer_index_follows_ledger_order() {
+        let script_hash = compute_plutus_v2_script_hash(&plutus_v2_script());
+        let key_account = reward_account(false, &Hash::from([0x22; 28]));
+        let script_account = reward_account(true, &script_hash);
+        let utxos: UTxOs = HashMap::new();
+        let tx_body = withdraw_from(vec![key_account, script_account], vec![]);
+
+        assert_eq!(
+            get_withdrawal_script_hashes(&tx_body).unwrap(),
+            vec![Some(script_hash), None],
+        );
+
+        let index_0 = check_script_witnesses(
+            &tx_body,
+            &with_plutus_v2(witnesses(
+                None,
+                Some(vec![redeemer(RedeemerTag::Reward, 0)]),
+            )),
+            &utxos,
+        );
+        assert!(index_0.is_ok(), "unexpected {index_0:?}");
+
+        let index_1 = check_script_witnesses(
+            &tx_body,
+            &with_plutus_v2(witnesses(
+                None,
+                Some(vec![redeemer(RedeemerTag::Reward, 1)]),
+            )),
+            &utxos,
+        );
+        assert!(
+            matches!(index_1, Err(PostAlonzo(UnneededRedeemer))),
+            "unexpected {index_1:?}",
+        );
+    }
+
+    // A native-script withdrawal or certificate needs no redeemer, and its
+    // script is evaluated. Before the fix a native script in the witness set
+    // failed with `UnneededNativeScript`.
+    #[test]
+    fn native_withdrawal_and_certificate_scripts_are_evaluated() {
+        let native_bytes = native_script_cbor();
+        let native: KeepRaw<NativeScript> = minicbor::decode(&native_bytes).unwrap();
+        let script_hash = compute_native_script_hash(&native);
+        let ref_out_bytes =
+            output_cbor(key_address(), Some(ScriptRef::NativeScript(native.clone())));
+        let ref_out: TransactionOutput = minicbor::decode(&ref_out_bytes).unwrap();
+        let ref_input = tx_input(0xBB);
+        let utxos: UTxOs = HashMap::from([(
+            MultiEraInput::from_alonzo_compatible(&ref_input),
+            MultiEraOutput::from_babbage(&ref_out),
+        )]);
+        let account = reward_account(true, &script_hash);
+        let delegation = Certificate::StakeDelegation(
+            StakeCredential::ScriptHash(script_hash),
+            Hash::from([0x33; 28]),
+        );
+
+        let cases = [
+            (
+                "withdrawal, witness set",
+                withdraw_from(vec![account.clone()], vec![]),
+                Some(vec![native.clone()]),
+            ),
+            (
+                "withdrawal, reference input",
+                withdraw_from(vec![account], vec![ref_input.clone()]),
+                None,
+            ),
+            (
+                "certificate, witness set",
+                certify(vec![delegation.clone()], vec![]),
+                Some(vec![native.clone()]),
+            ),
+            (
+                "certificate, reference input",
+                certify(vec![delegation], vec![ref_input.clone()]),
+                None,
+            ),
+        ];
+        for (case, tx_body, native_scripts) in cases {
+            let signed_result = check_script_witnesses(
+                &tx_body,
+                &signed(witnesses(native_scripts.clone(), None)),
+                &utxos,
+            );
+            assert!(signed_result.is_ok(), "{case}, signed: {signed_result:?}");
+
+            let unsigned_result =
+                check_script_witnesses(&tx_body, &witnesses(native_scripts, None), &utxos);
+            assert!(
+                matches!(unsigned_result, Err(PostAlonzo(ScriptDenial))),
+                "{case}, unsigned: {unsigned_result:?}",
+            );
+        }
+    }
+
+    // `Cert` indexes count every certificate, including ones that need no
+    // witness, and a Plutus-authorized certificate needs its redeemer. Before
+    // the fix any `Cert` redeemer failed with `UnneededRedeemer`.
+    #[test]
+    fn plutus_certificate_needs_its_cert_redeemer() {
+        let script_hash = compute_plutus_v2_script_hash(&plutus_v2_script());
+        let credential = || StakeCredential::ScriptHash(script_hash);
+        let utxos: UTxOs = HashMap::new();
+        // Registration needs no witness, so only the delegation at index 1
+        // takes a redeemer.
+        let tx_body = certify(
+            vec![
+                Certificate::StakeRegistration(credential()),
+                Certificate::StakeDelegation(credential(), Hash::from([0x33; 28])),
+            ],
+            vec![],
+        );
+
+        let index_1 = check_script_witnesses(
+            &tx_body,
+            &with_plutus_v2(witnesses(None, Some(vec![redeemer(RedeemerTag::Cert, 1)]))),
+            &utxos,
+        );
+        assert!(index_1.is_ok(), "unexpected {index_1:?}");
+
+        let index_0 = check_script_witnesses(
+            &tx_body,
+            &with_plutus_v2(witnesses(None, Some(vec![redeemer(RedeemerTag::Cert, 0)]))),
+            &utxos,
+        );
+        assert!(
+            matches!(index_0, Err(PostAlonzo(UnneededRedeemer))),
+            "unexpected {index_0:?}",
+        );
+
+        let deregistration = certify(vec![Certificate::StakeDeregistration(credential())], vec![]);
+        let missing = check_script_witnesses(
+            &deregistration,
+            &with_plutus_v2(witnesses(None, None)),
+            &utxos,
+        );
+        assert!(
+            matches!(missing, Err(PostAlonzo(RedeemerMissing))),
+            "unexpected {missing:?}",
+        );
+    }
+
+    // A certificate repeated in the list shares the `Cert` index of its first
+    // occurrence, as the ledger's `indexOf` over the certificate sequence
+    // finds the first equal certificate. A certificate that differs, here only
+    // in the pool, keeps its own position.
+    #[test]
+    fn repeated_certificate_shares_first_cert_index() {
+        let script_hash = compute_plutus_v2_script_hash(&plutus_v2_script());
+        let delegate_to = |pool: u8| {
+            Certificate::StakeDelegation(
+                StakeCredential::ScriptHash(script_hash),
+                Hash::from([pool; 28]),
+            )
+        };
+        let utxos: UTxOs = HashMap::new();
+        let tx_body = certify(
+            vec![delegate_to(0x33), delegate_to(0x33), delegate_to(0x44)],
+            vec![],
+        );
+        assert_eq!(certificate_redeemer_indexes(&tx_body), vec![0, 0, 2]);
+
+        let with_redeemers = |indexes: &[u32]| {
+            let redeemers = indexes
+                .iter()
+                .map(|index| redeemer(RedeemerTag::Cert, *index))
+                .collect();
+            check_script_witnesses(
+                &tx_body,
+                &with_plutus_v2(witnesses(None, Some(redeemers))),
+                &utxos,
+            )
+        };
+
+        let first_and_distinct = with_redeemers(&[0, 2]);
+        assert!(
+            first_and_distinct.is_ok(),
+            "unexpected {first_and_distinct:?}"
+        );
+
+        let one_per_position = with_redeemers(&[0, 1, 2]);
+        assert!(
+            matches!(one_per_position, Err(PostAlonzo(UnneededRedeemer))),
+            "unexpected {one_per_position:?}",
+        );
+
+        let missing_distinct = with_redeemers(&[0]);
+        assert!(
+            matches!(missing_distinct, Err(PostAlonzo(RedeemerMissing))),
+            "unexpected {missing_distinct:?}",
+        );
+    }
+
+    // A withdrawal or certificate under a script credential must come with
+    // that script. Before the fix both were accepted with no script at all.
+    #[test]
+    fn script_credential_without_script_is_rejected() {
+        let script_hash = Hash::from([0x44; 28]);
+        let utxos: UTxOs = HashMap::new();
+        let no_scripts = || witnesses(None, None);
+
+        let withdrawal = check_script_witnesses(
+            &withdraw_from(vec![reward_account(true, &script_hash)], vec![]),
+            &no_scripts(),
+            &utxos,
+        );
+        assert!(
+            matches!(withdrawal, Err(PostAlonzo(ScriptWitnessMissing))),
+            "withdrawal: {withdrawal:?}",
+        );
+
+        let credential = || StakeCredential::ScriptHash(script_hash);
+        for certificate in [
+            Certificate::StakeDeregistration(credential()),
+            Certificate::StakeDelegation(credential(), Hash::from([0x33; 28])),
+        ] {
+            let result =
+                check_script_witnesses(&certify(vec![certificate], vec![]), &no_scripts(), &utxos);
+            assert!(
+                matches!(result, Err(PostAlonzo(ScriptWitnessMissing))),
+                "certificate: {result:?}",
+            );
+        }
+
+        // Stake registration is not authorized by its credential before Conway.
+        let registration = check_script_witnesses(
+            &certify(vec![Certificate::StakeRegistration(credential())], vec![]),
+            &no_scripts(),
+            &utxos,
+        );
+        assert!(registration.is_ok(), "registration: {registration:?}");
     }
 }
