@@ -10,6 +10,9 @@ pub mod function;
 pub mod params;
 pub mod size;
 
+use std::sync::LazyLock;
+
+use builtins::BuiltinLedgerLayout;
 pub use builtins::{BuiltinCostingFun, BuiltinCosts, CostModelVariant};
 
 use crate::uplc::{DefaultFunction, Language, ProtocolVersion};
@@ -342,12 +345,14 @@ impl CostModel {
         values: &[i64],
     ) -> Result<Self, CostModelError> {
         let semantics = SemanticsVariant::for_language_and_protocol(language, protocol);
-        let names = params::param_names(language);
-        let model = Self::from_named_params(
-            semantics.cost_model_variant(),
-            names.iter().copied().zip(values.iter().copied()),
-        )?;
-        Ok(model.with_semantics(semantics))
+        let variant = semantics.cost_model_variant();
+        let machine = machine_costs_from_ledger(language, values);
+        let builtins = BuiltinLedgerLayout::get(language, variant).build_builtins(variant, values);
+        Ok(Self {
+            machine,
+            builtins,
+            semantics,
+        })
     }
 
     /// Returns the [`CostModel`] built from the parameter arrays in force on Cardano
@@ -356,6 +361,39 @@ impl CostModel {
     pub fn mainnet_default(language: Language, protocol: ProtocolVersion) -> Self {
         Self::from_ledger(language, protocol, params::mainnet_default_values(language))
             .expect("mainnet default cost model parameters match language table")
+    }
+}
+
+fn machine_costs_from_ledger(language: Language, values: &[i64]) -> MachineCosts {
+    static INDICES: LazyLock<[[Option<usize>; 20]; 3]> = LazyLock::new(|| {
+        let langs = [Language::V1, Language::V2, Language::V3];
+        let keys = MachineCosts::param_names();
+        std::array::from_fn(|l| {
+            let names = params::param_names(langs[l]);
+            std::array::from_fn(|k| names.iter().position(|&n| n == keys[k]))
+        })
+    });
+    let idx = &INDICES[match language {
+        Language::V1 => 0,
+        Language::V2 => 1,
+        Language::V3 => 2,
+    }];
+    let get = |k: usize| -> i64 {
+        idx[k]
+            .and_then(|pos| values.get(pos).copied())
+            .unwrap_or(i64::MAX)
+    };
+    MachineCosts {
+        startup: ExBudget::new(get(0), get(1)),
+        var: ExBudget::new(get(2), get(3)),
+        constant: ExBudget::new(get(4), get(5)),
+        lam: ExBudget::new(get(6), get(7)),
+        delay: ExBudget::new(get(8), get(9)),
+        force: ExBudget::new(get(10), get(11)),
+        apply: ExBudget::new(get(12), get(13)),
+        builtin: ExBudget::new(get(14), get(15)),
+        constr: ExBudget::new(get(16), get(17)),
+        case: ExBudget::new(get(18), get(19)),
     }
 }
 

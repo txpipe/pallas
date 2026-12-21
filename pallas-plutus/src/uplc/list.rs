@@ -78,6 +78,11 @@ impl ConstantList {
 
     /// Returns the list made of `head` followed by this list, which it shares.
     pub fn cons(&self, head: Arc<Constant>) -> Self {
+        self.clone().into_cons(head)
+    }
+
+    /// Prepends `head` to this list, moving `self` into the tail without an extra clone.
+    pub(crate) fn into_cons(self, head: Arc<Constant>) -> Self {
         let (head_kind, head_size, head_nodes) = constant_kind_and_data_summary(&head);
         let (kind, data_size, data_nodes) = match &self.0 {
             None => (head_kind, head_size, head_nodes),
@@ -88,14 +93,21 @@ impl ConstantList {
             ),
             Some(_) => (ListKind::Mixed, 0, 0),
         };
+        let len = self.len().saturating_add(1);
         Self(Some(Arc::new(Cell {
             head,
-            tail: self.clone(),
-            len: self.len().saturating_add(1),
+            tail: self,
+            len,
             kind,
             data_size,
             data_nodes,
         })))
+    }
+
+    /// Builds a list from elements already yielded in reverse (tail-to-head) order.
+    pub(crate) fn from_rev_iter(iter: impl IntoIterator<Item = Arc<Constant>>) -> Self {
+        iter.into_iter()
+            .fold(Self::new(), |list, item| list.into_cons(item))
     }
 
     /// Returns the saturating sum of `Data` memory usage across all elements (or pair entries).
@@ -184,10 +196,7 @@ impl Drop for ConstantList {
 impl FromIterator<Arc<Constant>> for ConstantList {
     fn from_iter<I: IntoIterator<Item = Arc<Constant>>>(iter: I) -> Self {
         let items: Vec<Arc<Constant>> = iter.into_iter().collect();
-        items
-            .into_iter()
-            .rev()
-            .fold(Self::new(), |list, item| list.cons(item))
+        Self::from_rev_iter(items.into_iter().rev())
     }
 }
 
@@ -199,7 +208,7 @@ impl FromIterator<Constant> for ConstantList {
 
 impl From<Vec<Constant>> for ConstantList {
     fn from(items: Vec<Constant>) -> Self {
-        items.into_iter().collect()
+        Self::from_rev_iter(items.into_iter().rev().map(Arc::new))
     }
 }
 

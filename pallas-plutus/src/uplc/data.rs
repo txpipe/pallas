@@ -10,7 +10,7 @@
 use std::collections::HashSet;
 use std::fmt;
 use std::iter::FusedIterator;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use dashu_int::{IBig, UBig};
 use pallas_codec::minicbor::{
@@ -150,7 +150,9 @@ impl FromIterator<Data> for DataList {
 
 impl From<Vec<Data>> for DataList {
     fn from(items: Vec<Data>) -> Self {
-        items.into_iter().collect()
+        Self(ConstantList::from_rev_iter(
+            items.into_iter().rev().map(|d| Arc::new(Constant::Data(d))),
+        ))
     }
 }
 
@@ -258,7 +260,14 @@ impl FromIterator<(Data, Data)> for DataPairList {
 
 impl From<Vec<(Data, Data)>> for DataPairList {
     fn from(entries: Vec<(Data, Data)>) -> Self {
-        entries.into_iter().collect()
+        Self(ConstantList::from_rev_iter(entries.into_iter().rev().map(
+            |(k, v)| {
+                Arc::new(Constant::Pair(
+                    Arc::new(Constant::Data(k)),
+                    Arc::new(Constant::Data(v)),
+                ))
+            },
+        )))
     }
 }
 
@@ -347,11 +356,39 @@ pub struct Data(DataRepr);
 
 impl Eq for Data {}
 
+fn small_int_constant_arc(idx: usize) -> Arc<Constant> {
+    static SMALL_INTS: LazyLock<[Arc<Constant>; 7]> =
+        LazyLock::new(|| std::array::from_fn(|i| Arc::new(Constant::Integer(IBig::from(i)))));
+    Arc::clone(&SMALL_INTS[idx])
+}
+
+fn integer_constant_arc(value: IBig) -> Arc<Constant> {
+    if let Ok(idx) = usize::try_from(&value)
+        && idx < 7
+    {
+        return small_int_constant_arc(idx);
+    }
+    Arc::new(Constant::Integer(value))
+}
+
+fn integer_constant_arc_u64(value: u64) -> Arc<Constant> {
+    if value < 7 {
+        return small_int_constant_arc(value as usize);
+    }
+    Arc::new(Constant::Integer(IBig::from(value)))
+}
+
+fn empty_bytes_constant_arc() -> Arc<Constant> {
+    static EMPTY: LazyLock<Arc<Constant>> =
+        LazyLock::new(|| Arc::new(Constant::ByteString(Vec::new())));
+    Arc::clone(&EMPTY)
+}
+
 impl Data {
     /// Creates a `Constr` value with an arbitrary-precision signed index and fields.
     pub fn constr(index: impl Into<IBig>, fields: impl Into<DataList>) -> Self {
         Self(DataRepr::Constr {
-            tag: Arc::new(Constant::Integer(index.into())),
+            tag: integer_constant_arc(index.into()),
             fields: fields.into(),
         })
     }
@@ -368,12 +405,18 @@ impl Data {
 
     /// Creates an `I` value from an arbitrary-precision signed integer.
     pub fn integer(value: impl Into<IBig>) -> Self {
-        Self(DataRepr::I(Arc::new(Constant::Integer(value.into()))))
+        Self(DataRepr::I(integer_constant_arc(value.into())))
     }
 
     /// Creates a `B` value from a byte vector.
     pub fn bytes(bytes: impl Into<Vec<u8>>) -> Self {
-        Self(DataRepr::B(Arc::new(Constant::ByteString(bytes.into()))))
+        let bs = bytes.into();
+        let arc = if bs.is_empty() {
+            empty_bytes_constant_arc()
+        } else {
+            Arc::new(Constant::ByteString(bs))
+        };
+        Self(DataRepr::B(arc))
     }
 
     /// Returns a borrowed view of this value.
@@ -963,19 +1006,19 @@ impl TryFrom<PlutusData> for Data {
     fn try_from(root: PlutusData) -> Result<Self, Self::Error> {
         enum Frame {
             List {
-                rest: std::vec::IntoIter<PlutusData>,
-                out: Vec<Data>,
+                rest: std::iter::Rev<std::vec::IntoIter<PlutusData>>,
+                out: ConstantList,
             },
             Constr {
                 index: u64,
-                rest: std::vec::IntoIter<PlutusData>,
-                out: Vec<Data>,
+                rest: std::iter::Rev<std::vec::IntoIter<PlutusData>>,
+                out: ConstantList,
             },
             Map {
-                rest: std::vec::IntoIter<(PlutusData, PlutusData)>,
+                rest: std::iter::Rev<std::vec::IntoIter<(PlutusData, PlutusData)>>,
                 pending_key: Option<Data>,
                 next_val: Option<PlutusData>,
-                out: Vec<(Data, Data)>,
+                out: ConstantList,
             },
         }
 
@@ -1000,21 +1043,20 @@ impl TryFrom<PlutusData> for Data {
             }
         }
 
-        let mut frames: Vec<Frame> = Vec::new();
+        let mut frames: Vec<Frame> = Vec::with_capacity(16);
         let mut cursor = PlutusDataGuard::new(root);
         loop {
             let mut val = match cursor.into_inner() {
                 PlutusData::BigInt(n) => Data::integer(plutus_bigint_to_ibig(&n)),
                 PlutusData::BoundedBytes(bs) => Data::bytes(Vec::from(bs)),
                 PlutusData::Array(MaybeIndefArray::Def(xs) | MaybeIndefArray::Indef(xs)) => {
-                    let len = xs.len();
-                    let mut rest = xs.into_iter();
-                    if let Some(first) = rest.next() {
+                    let mut rest = xs.into_iter().rev();
+                    if let Some(last) = rest.next() {
                         frames.push(Frame::List {
                             rest,
-                            out: Vec::with_capacity(len),
+                            out: ConstantList::new(),
                         });
-                        cursor = PlutusDataGuard::new(first);
+                        cursor = PlutusDataGuard::new(last);
                         continue;
                     }
                     Data::list(DataList::new())
@@ -1033,28 +1075,29 @@ impl TryFrom<PlutusData> for Data {
                     let xs = match c.fields {
                         MaybeIndefArray::Def(xs) | MaybeIndefArray::Indef(xs) => xs,
                     };
-                    let len = xs.len();
-                    let mut rest = xs.into_iter();
-                    if let Some(first) = rest.next() {
+                    let mut rest = xs.into_iter().rev();
+                    if let Some(last) = rest.next() {
                         frames.push(Frame::Constr {
                             index,
                             rest,
-                            out: Vec::with_capacity(len),
+                            out: ConstantList::new(),
                         });
-                        cursor = PlutusDataGuard::new(first);
+                        cursor = PlutusDataGuard::new(last);
                         continue;
                     }
-                    Data::constr(index, DataList::new())
+                    Data(DataRepr::Constr {
+                        tag: integer_constant_arc_u64(index),
+                        fields: DataList::new(),
+                    })
                 }
                 PlutusData::Map(KeyValuePairs::Def(kvs) | KeyValuePairs::Indef(kvs)) => {
-                    let len = kvs.len();
-                    let mut rest = kvs.into_iter();
+                    let mut rest = kvs.into_iter().rev();
                     if let Some((k, v)) = rest.next() {
                         frames.push(Frame::Map {
                             rest,
                             pending_key: None,
                             next_val: Some(v),
-                            out: Vec::with_capacity(len),
+                            out: ConstantList::new(),
                         });
                         cursor = PlutusDataGuard::new(k);
                         continue;
@@ -1067,7 +1110,7 @@ impl TryFrom<PlutusData> for Data {
                 match frames.last_mut() {
                     None => return Ok(val),
                     Some(Frame::List { rest, out }) => {
-                        out.push(val);
+                        *out = std::mem::take(out).into_cons(Arc::new(Constant::Data(val)));
                         if let Some(next) = rest.next() {
                             cursor = PlutusDataGuard::new(next);
                             break;
@@ -1075,11 +1118,10 @@ impl TryFrom<PlutusData> for Data {
                         let Some(Frame::List { ref mut out, .. }) = frames.pop() else {
                             unreachable!()
                         };
-                        let items = std::mem::take(out);
-                        val = Data::list(items);
+                        val = Data(DataRepr::List(DataList(std::mem::take(out))));
                     }
                     Some(Frame::Constr { rest, out, .. }) => {
-                        out.push(val);
+                        *out = std::mem::take(out).into_cons(Arc::new(Constant::Data(val)));
                         if let Some(next) = rest.next() {
                             cursor = PlutusDataGuard::new(next);
                             break;
@@ -1090,8 +1132,10 @@ impl TryFrom<PlutusData> for Data {
                         else {
                             unreachable!()
                         };
-                        let fields = std::mem::take(out);
-                        val = Data::constr(index, fields);
+                        val = Data(DataRepr::Constr {
+                            tag: integer_constant_arc_u64(index),
+                            fields: DataList(std::mem::take(out)),
+                        });
                     }
                     Some(Frame::Map {
                         rest,
@@ -1105,7 +1149,11 @@ impl TryFrom<PlutusData> for Data {
                             break;
                         }
                         let key = pending_key.take().expect("key stored before value");
-                        out.push((key, val));
+                        let pair = Arc::new(Constant::Pair(
+                            Arc::new(Constant::Data(key)),
+                            Arc::new(Constant::Data(val)),
+                        ));
+                        *out = std::mem::take(out).into_cons(pair);
                         if let Some((k, v)) = rest.next() {
                             *next_val = Some(v);
                             cursor = PlutusDataGuard::new(k);
@@ -1114,8 +1162,7 @@ impl TryFrom<PlutusData> for Data {
                         let Some(Frame::Map { ref mut out, .. }) = frames.pop() else {
                             unreachable!()
                         };
-                        let kvs = std::mem::take(out);
-                        val = Data::map(kvs);
+                        val = Data(DataRepr::Map(DataPairList(std::mem::take(out))));
                     }
                 }
             }
@@ -1129,36 +1176,36 @@ impl TryFrom<&PlutusData> for Data {
     fn try_from(root: &PlutusData) -> Result<Self, Self::Error> {
         enum Frame<'a> {
             List {
-                rest: std::slice::Iter<'a, PlutusData>,
-                out: Vec<Data>,
+                rest: std::iter::Rev<std::slice::Iter<'a, PlutusData>>,
+                out: ConstantList,
             },
             Constr {
                 index: u64,
-                rest: std::slice::Iter<'a, PlutusData>,
-                out: Vec<Data>,
+                rest: std::iter::Rev<std::slice::Iter<'a, PlutusData>>,
+                out: ConstantList,
             },
             Map {
-                rest: std::slice::Iter<'a, (PlutusData, PlutusData)>,
+                rest: std::iter::Rev<std::slice::Iter<'a, (PlutusData, PlutusData)>>,
                 pending_key: Option<Data>,
                 next_val: Option<&'a PlutusData>,
-                out: Vec<(Data, Data)>,
+                out: ConstantList,
             },
         }
 
-        let mut frames: Vec<Frame<'_>> = Vec::new();
+        let mut frames: Vec<Frame<'_>> = Vec::with_capacity(16);
         let mut cursor = root;
         loop {
             let mut val = match cursor {
                 PlutusData::BigInt(n) => Data::integer(plutus_bigint_to_ibig(n)),
                 PlutusData::BoundedBytes(bs) => Data::bytes(bs.as_slice().to_vec()),
                 PlutusData::Array(MaybeIndefArray::Def(xs) | MaybeIndefArray::Indef(xs)) => {
-                    let mut rest = xs.iter();
-                    if let Some(first) = rest.next() {
+                    let mut rest = xs.iter().rev();
+                    if let Some(last) = rest.next() {
                         frames.push(Frame::List {
                             rest,
-                            out: Vec::with_capacity(xs.len()),
+                            out: ConstantList::new(),
                         });
-                        cursor = first;
+                        cursor = last;
                         continue;
                     }
                     Data::list(DataList::new())
@@ -1168,26 +1215,29 @@ impl TryFrom<&PlutusData> for Data {
                     let xs = match &c.fields {
                         MaybeIndefArray::Def(xs) | MaybeIndefArray::Indef(xs) => xs,
                     };
-                    let mut rest = xs.iter();
-                    if let Some(first) = rest.next() {
+                    let mut rest = xs.iter().rev();
+                    if let Some(last) = rest.next() {
                         frames.push(Frame::Constr {
                             index,
                             rest,
-                            out: Vec::with_capacity(xs.len()),
+                            out: ConstantList::new(),
                         });
-                        cursor = first;
+                        cursor = last;
                         continue;
                     }
-                    Data::constr(index, DataList::new())
+                    Data(DataRepr::Constr {
+                        tag: integer_constant_arc_u64(index),
+                        fields: DataList::new(),
+                    })
                 }
                 PlutusData::Map(KeyValuePairs::Def(kvs) | KeyValuePairs::Indef(kvs)) => {
-                    let mut rest = kvs.iter();
+                    let mut rest = kvs.iter().rev();
                     if let Some((k, v)) = rest.next() {
                         frames.push(Frame::Map {
                             rest,
                             pending_key: None,
                             next_val: Some(v),
-                            out: Vec::with_capacity(kvs.len()),
+                            out: ConstantList::new(),
                         });
                         cursor = k;
                         continue;
@@ -1200,7 +1250,7 @@ impl TryFrom<&PlutusData> for Data {
                 match frames.last_mut() {
                     None => return Ok(val),
                     Some(Frame::List { rest, out }) => {
-                        out.push(val);
+                        *out = std::mem::take(out).into_cons(Arc::new(Constant::Data(val)));
                         if let Some(next) = rest.next() {
                             cursor = next;
                             break;
@@ -1208,10 +1258,10 @@ impl TryFrom<&PlutusData> for Data {
                         let Some(Frame::List { out, .. }) = frames.pop() else {
                             unreachable!()
                         };
-                        val = Data::list(out);
+                        val = Data(DataRepr::List(DataList(out)));
                     }
                     Some(Frame::Constr { rest, out, .. }) => {
-                        out.push(val);
+                        *out = std::mem::take(out).into_cons(Arc::new(Constant::Data(val)));
                         if let Some(next) = rest.next() {
                             cursor = next;
                             break;
@@ -1219,7 +1269,10 @@ impl TryFrom<&PlutusData> for Data {
                         let Some(Frame::Constr { index, out, .. }) = frames.pop() else {
                             unreachable!()
                         };
-                        val = Data::constr(index, out);
+                        val = Data(DataRepr::Constr {
+                            tag: integer_constant_arc_u64(index),
+                            fields: DataList(out),
+                        });
                     }
                     Some(Frame::Map {
                         rest,
@@ -1233,7 +1286,11 @@ impl TryFrom<&PlutusData> for Data {
                             break;
                         }
                         let key = pending_key.take().expect("key stored before value");
-                        out.push((key, val));
+                        let pair = Arc::new(Constant::Pair(
+                            Arc::new(Constant::Data(key)),
+                            Arc::new(Constant::Data(val)),
+                        ));
+                        *out = std::mem::take(out).into_cons(pair);
                         if let Some((k, v)) = rest.next() {
                             *next_val = Some(v);
                             cursor = k;
@@ -1242,7 +1299,7 @@ impl TryFrom<&PlutusData> for Data {
                         let Some(Frame::Map { out, .. }) = frames.pop() else {
                             unreachable!()
                         };
-                        val = Data::map(out);
+                        val = Data(DataRepr::Map(DataPairList(out)));
                     }
                 }
             }

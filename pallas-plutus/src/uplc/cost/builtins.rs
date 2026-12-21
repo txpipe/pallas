@@ -3,9 +3,11 @@
 //! Mirrors `PlutusCore.Evaluation.Machine.BuiltinCostModel` and the five
 //! `builtinCostModel{A..E}.json` shape configurations at Plutus tag `1.73.0.0`.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
+use std::sync::LazyLock;
 
-use crate::uplc::DefaultFunction;
+use crate::uplc::{DefaultFunction, Language};
 
 use super::function::{
     ConstantOrLinear, ConstantOrTwoArguments, CostingFun, ExpModCosting, ModelFiveArguments,
@@ -445,6 +447,98 @@ trait ParamSource {
         let key = format!("{prefix}-{field}");
         self.take(&key)
     }
+
+    fn nested_prefix<'a>(&mut self, prefix: &'a str) -> Cow<'a, str> {
+        Cow::Owned(format!("{prefix}-model-arguments"))
+    }
+}
+
+struct PositionalSource<'a> {
+    values: &'a [i64],
+    indices: &'a [Option<usize>],
+    cursor: usize,
+}
+
+impl ParamSource for PositionalSource<'_> {
+    #[inline]
+    fn take(&mut self, _key: &str) -> Option<i64> {
+        let idx = self.indices[self.cursor];
+        self.cursor += 1;
+        idx.and_then(|i| self.values.get(i).copied())
+    }
+
+    #[inline]
+    fn field(&mut self, _prefix: &str, _field: &str) -> Option<i64> {
+        self.take("")
+    }
+
+    #[inline]
+    fn nested_prefix<'a>(&mut self, _prefix: &'a str) -> Cow<'a, str> {
+        Cow::Borrowed("")
+    }
+}
+
+pub(crate) struct BuiltinLedgerLayout {
+    indices: Vec<Option<usize>>,
+}
+
+impl BuiltinLedgerLayout {
+    fn build(language: Language, variant: CostModelVariant) -> Self {
+        let positions: HashMap<&'static str, usize> = super::params::param_names(language)
+            .iter()
+            .enumerate()
+            .map(|(i, &name)| (name, i))
+            .collect();
+        let indices = BuiltinCosts::param_names(variant)
+            .into_iter()
+            .map(|key| positions.get(key.as_str()).copied())
+            .collect();
+        Self { indices }
+    }
+
+    pub(crate) fn get(language: Language, variant: CostModelVariant) -> &'static Self {
+        static LAYOUTS: LazyLock<[[BuiltinLedgerLayout; 5]; 3]> = LazyLock::new(|| {
+            let variants = [
+                CostModelVariant::A,
+                CostModelVariant::B,
+                CostModelVariant::C,
+                CostModelVariant::D,
+                CostModelVariant::E,
+            ];
+            let langs = [Language::V1, Language::V2, Language::V3];
+            std::array::from_fn(|l| {
+                std::array::from_fn(|v| BuiltinLedgerLayout::build(langs[l], variants[v]))
+            })
+        });
+        let l = match language {
+            Language::V1 => 0,
+            Language::V2 => 1,
+            Language::V3 => 2,
+        };
+        let v = match variant {
+            CostModelVariant::A => 0,
+            CostModelVariant::B => 1,
+            CostModelVariant::C => 2,
+            CostModelVariant::D => 3,
+            CostModelVariant::E => 4,
+        };
+        &LAYOUTS[l][v]
+    }
+
+    pub(crate) fn build_builtins(&self, variant: CostModelVariant, values: &[i64]) -> BuiltinCosts {
+        let mut src = PositionalSource {
+            values,
+            indices: &self.indices,
+            cursor: 0,
+        };
+        let mut table = BuiltinCosts::empty();
+        for &fun in DefaultFunction::ALL {
+            let spec = builtin_spec(variant, fun);
+            table.entries[usize::from(fun.tag())] = build_entry(spec, "", "", &mut src);
+        }
+        debug_assert_eq!(src.cursor, self.indices.len());
+        table
+    }
 }
 
 struct MapSource<'a>(HashMap<&'a str, (i64, bool)>);
@@ -779,7 +873,7 @@ fn parse_s2(shape: S2, p: &str, src: &mut impl ParamSource) -> Option<ModelTwoAr
         }
         S2::ConstAboveDiagonal(inner) => {
             let constant = src.field(p, "constant");
-            let nested_prefix = format!("{p}-model-arguments");
+            let nested_prefix = src.nested_prefix(p);
             let model = parse_s2(*inner, &nested_prefix, src);
             Some(ModelTwoArguments::ConstAboveDiagonal(
                 ConstantOrTwoArguments {
@@ -790,7 +884,7 @@ fn parse_s2(shape: S2, p: &str, src: &mut impl ParamSource) -> Option<ModelTwoAr
         }
         S2::AboveAndBelowDiagonal(inner) => {
             let constant = src.field(p, "constant");
-            let nested_prefix = format!("{p}-model-arguments");
+            let nested_prefix = src.nested_prefix(p);
             let model = parse_s2(*inner, &nested_prefix, src);
             Some(ModelTwoArguments::AboveAndBelowDiagonal(
                 ConstantOrTwoArguments {

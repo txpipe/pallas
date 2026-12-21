@@ -2,20 +2,26 @@ use crate::utils::{MultiEraProtocolParameters, UtxoMap};
 
 use super::{
     error::Error,
-    evaluator,
+    evaluator::{self, ScriptInvocation},
     script_context::{
-        DataLookupTable, ResolvedInput, ScriptVersion, SlotConfig, TxInfo, TxInfoV1, TxInfoV2,
-        TxInfoV3, find_script,
+        DataLookupTable, ResolvedInput, ScriptContext, ScriptInfo, ScriptVersion, SlotConfig,
+        TxInfo, TxInfoV1, TxInfoV2, TxInfoV3, find_script,
     },
     to_plutus_data::ToPlutusData,
 };
+use pallas_codec::utils::{KeyValuePairs, MaybeIndefArray};
+use pallas_plutus::uplc::{CostModel, ExBudget, ProtocolVersion};
 use pallas_primitives::{
-    ExUnits, PlutusData,
+    ExUnits, PlutusData, alonzo,
     conway::{Language, Redeemer, RedeemerTag},
 };
 use pallas_traverse::{MultiEraRedeemer, MultiEraTx};
 
 use tracing::{debug, instrument};
+
+/// Default restricting execution budget used by [`eval_redeemer`], which does
+/// not receive protocol parameters. Matches mainnet Conway epoch 661 limits.
+const DEFAULT_EX_BUDGET: ExBudget = ExBudget::new(10_000_000_000, 16_500_000);
 
 #[derive(Debug)]
 pub struct TxEvalResult {
@@ -25,6 +31,161 @@ pub struct TxEvalResult {
     pub success: bool,
     pub logs: Vec<String>,
     pub failure_message: Option<String>,
+}
+
+enum CostModelSource<'a> {
+    Ledger(LedgerCostModels<'a>),
+    MainnetDefault {
+        protocol: ProtocolVersion,
+        v1: Option<CostModel>,
+        v2: Option<CostModel>,
+        v3: Option<CostModel>,
+    },
+}
+
+struct LedgerCostModels<'a> {
+    pparams: &'a MultiEraProtocolParameters,
+    protocol: ProtocolVersion,
+    v1: Option<CostModel>,
+    v2: Option<CostModel>,
+    v3: Option<CostModel>,
+}
+
+impl<'a> LedgerCostModels<'a> {
+    fn new(pparams: &'a MultiEraProtocolParameters) -> Self {
+        Self {
+            pparams,
+            protocol: protocol_version_from_pparams(pparams),
+            v1: None,
+            v2: None,
+            v3: None,
+        }
+    }
+
+    fn get(&mut self, language: Language) -> Result<&CostModel, Error> {
+        let slot = match language {
+            Language::PlutusV1 => &mut self.v1,
+            Language::PlutusV2 => &mut self.v2,
+            Language::PlutusV3 => &mut self.v3,
+        };
+        if slot.is_none() {
+            let Some(values) = cost_model_values(self.pparams, &language) else {
+                return Err(Error::CostModelNotFound(language));
+            };
+            let plutus_language = evaluator::map_language(&language);
+            let model = CostModel::from_ledger(plutus_language, self.protocol, values)
+                .map_err(|_| Error::CostModelNotFound(language))?;
+            *slot = Some(model);
+        }
+        Ok(slot.as_ref().expect("cost model populated above"))
+    }
+}
+
+impl<'a> CostModelSource<'a> {
+    fn from_pparams(pparams: &'a MultiEraProtocolParameters) -> Self {
+        Self::Ledger(LedgerCostModels::new(pparams))
+    }
+
+    fn mainnet_default(protocol: ProtocolVersion) -> Self {
+        Self::MainnetDefault {
+            protocol,
+            v1: None,
+            v2: None,
+            v3: None,
+        }
+    }
+
+    fn protocol(&self) -> ProtocolVersion {
+        match self {
+            Self::Ledger(ledger) => ledger.protocol,
+            Self::MainnetDefault { protocol, .. } => *protocol,
+        }
+    }
+
+    fn budget(&self) -> ExBudget {
+        match self {
+            Self::Ledger(ledger) => budget_from_pparams(ledger.pparams),
+            Self::MainnetDefault { .. } => DEFAULT_EX_BUDGET,
+        }
+    }
+
+    fn get(&mut self, language: Language) -> Result<&CostModel, Error> {
+        match self {
+            Self::Ledger(ledger) => ledger.get(language),
+            Self::MainnetDefault {
+                protocol,
+                v1,
+                v2,
+                v3,
+            } => {
+                let slot = match language {
+                    Language::PlutusV1 => v1,
+                    Language::PlutusV2 => v2,
+                    Language::PlutusV3 => v3,
+                };
+                Ok(slot.get_or_insert_with(|| {
+                    CostModel::mainnet_default(evaluator::map_language(&language), *protocol)
+                }))
+            }
+        }
+    }
+}
+
+fn protocol_version_from_pparams(pparams: &MultiEraProtocolParameters) -> ProtocolVersion {
+    let (major, minor) = match pparams {
+        MultiEraProtocolParameters::Byron(p) => {
+            (u64::from(p.block_version.0), u64::from(p.block_version.1))
+        }
+        MultiEraProtocolParameters::Shelley(p) => p.protocol_version,
+        MultiEraProtocolParameters::Alonzo(p) => p.protocol_version,
+        MultiEraProtocolParameters::Babbage(p) => p.protocol_version,
+        MultiEraProtocolParameters::Conway(p) => p.protocol_version,
+    };
+    ProtocolVersion::new(
+        u32::try_from(major).unwrap_or(u32::MAX),
+        u32::try_from(minor).unwrap_or(u32::MAX),
+    )
+}
+
+fn cost_model_values<'a>(
+    pparams: &'a MultiEraProtocolParameters,
+    language: &Language,
+) -> Option<&'a [i64]> {
+    match pparams {
+        MultiEraProtocolParameters::Conway(p) => match language {
+            Language::PlutusV1 => p.cost_models_for_script_languages.plutus_v1.as_deref(),
+            Language::PlutusV2 => p.cost_models_for_script_languages.plutus_v2.as_deref(),
+            Language::PlutusV3 => p.cost_models_for_script_languages.plutus_v3.as_deref(),
+        },
+        MultiEraProtocolParameters::Babbage(p) => match language {
+            Language::PlutusV1 => p.cost_models_for_script_languages.plutus_v1.as_deref(),
+            Language::PlutusV2 => p.cost_models_for_script_languages.plutus_v2.as_deref(),
+            Language::PlutusV3 => None,
+        },
+        MultiEraProtocolParameters::Alonzo(p) => match language {
+            Language::PlutusV1 => p
+                .cost_models_for_script_languages
+                .get(&alonzo::Language::PlutusV1)
+                .map(Vec::as_slice),
+            Language::PlutusV2 | Language::PlutusV3 => None,
+        },
+        MultiEraProtocolParameters::Byron(_) | MultiEraProtocolParameters::Shelley(_) => None,
+    }
+}
+
+fn budget_from_pparams(pparams: &MultiEraProtocolParameters) -> ExBudget {
+    let units = match pparams {
+        MultiEraProtocolParameters::Alonzo(p) => p.max_tx_ex_units,
+        MultiEraProtocolParameters::Babbage(p) => p.max_tx_ex_units,
+        MultiEraProtocolParameters::Conway(p) => p.max_tx_ex_units,
+        MultiEraProtocolParameters::Byron(_) | MultiEraProtocolParameters::Shelley(_) => {
+            return DEFAULT_EX_BUDGET;
+        }
+    };
+    ExBudget::new(
+        i64::try_from(units.steps).unwrap_or(i64::MAX),
+        i64::try_from(units.mem).unwrap_or(i64::MAX),
+    )
 }
 
 pub fn eval_tx(
@@ -46,27 +207,25 @@ pub fn eval_tx(
         })
         .collect::<Result<Vec<_>, pallas_codec::minicbor::decode::Error>>()?;
 
-    let lookup_table = DataLookupTable::from_transaction(tx, &utxos);
-
-    let protocol_version_major = pparams.protocol_version() as u32;
-
+    let mut lookup_table = DataLookupTable::from_transaction(tx, &utxos);
+    let mut costs = CostModelSource::from_pparams(pparams);
     let redeemers = tx.redeemers();
 
-    let redeemers = redeemers
+    let result = redeemers
         .iter()
-        .map(|r| {
-            eval_redeemer(
-                r,
-                tx,
-                &utxos,
-                &lookup_table,
-                slot_config,
-                protocol_version_major,
-            )
-        })
-        .collect::<Result<Vec<_>, _>>()?;
+        .map(|r| eval_redeemer_inner(r, tx, &utxos, &lookup_table, slot_config, &mut costs))
+        .collect();
 
-    Ok(redeemers)
+    let mut stack = Vec::new();
+    lookup_table.drain_datums(|d| drain_plutus_data(d, &mut stack));
+
+    result
+}
+
+struct EvalEnv<'a> {
+    protocol: ProtocolVersion,
+    cost_model: &'a CostModel,
+    budget: ExBudget,
 }
 
 fn execute_script(
@@ -75,32 +234,47 @@ fn execute_script(
     script_bytes: &[u8],
     datum: Option<PlutusData>,
     redeemer: &Redeemer,
-    protocol_version_major: u32,
+    env: EvalEnv<'_>,
 ) -> Result<TxEvalResult, Error> {
-    let script_context = tx_info
-        .into_script_context(redeemer, datum.as_ref())
-        .ok_or_else(|| Error::ScriptContextBuildError)?;
+    let mut datum = DrainDatum(datum);
+    let script_context =
+        DrainScriptContext(tx_info.into_script_context(redeemer, datum.0.as_ref()));
+    let script_context_data = script_context
+        .0
+        .as_ref()
+        .ok_or(Error::ScriptContextBuildError)?
+        .to_plutus_data();
+    drop(script_context);
 
-    let script_context_data = script_context.to_plutus_data();
-    let redeemer_data = redeemer.to_plutus_data();
+    let invocation = match language {
+        Language::PlutusV1 => ScriptInvocation::V1 {
+            script: script_bytes,
+            datum: datum.0.take(),
+            redeemer: redeemer.to_plutus_data(),
+            script_context: script_context_data,
+        },
+        Language::PlutusV2 => ScriptInvocation::V2 {
+            script: script_bytes,
+            datum: datum.0.take(),
+            redeemer: redeemer.to_plutus_data(),
+            script_context: script_context_data,
+        },
+        Language::PlutusV3 => ScriptInvocation::V3 {
+            script: script_bytes,
+            script_context: script_context_data,
+        },
+    };
+    drop(datum);
 
-    let result = evaluator::eval_script(
-        language,
-        script_bytes,
-        datum.as_ref(),
-        &redeemer_data,
-        &script_context_data,
-        protocol_version_major,
-    )?;
+    let result = evaluator::eval_script(invocation, env.protocol, env.cost_model, env.budget)?;
 
-    let failure_message = result.failure.map(|f| {
+    if let Some(message) = &result.failure_message {
         debug!(
-            message = %f.message,
-            logs = ?f.logs,
+            message = %message,
+            logs = ?result.logs,
             "phase-two script execution failed"
         );
-        f.message
-    });
+    }
 
     Ok(TxEvalResult {
         tag: redeemer.tag,
@@ -108,10 +282,213 @@ fn execute_script(
         success: result.success,
         units: result.units,
         logs: result.logs,
-        failure_message,
+        failure_message: result.failure_message,
     })
 }
 
+fn eval_redeemer_inner(
+    redeemer: &MultiEraRedeemer,
+    tx: &MultiEraTx,
+    utxos: &[ResolvedInput],
+    lookup_table: &DataLookupTable,
+    slot_config: &SlotConfig,
+    costs: &mut CostModelSource<'_>,
+) -> Result<TxEvalResult, Error> {
+    // TODO: trickle down the use of MultiEraX structs instead of dealing with
+    // primitives directly. For now, we'll just downcast to Conway era.
+
+    let tx = tx.as_conway().ok_or(Error::WrongEra())?;
+    let redeemer = DrainRedeemer(redeemer.into_conway_deprecated().ok_or(Error::WrongEra())?);
+
+    debug!("evaluating redeemer");
+
+    let protocol = costs.protocol();
+    let budget = costs.budget();
+
+    match find_script(&redeemer.0, tx, utxos, lookup_table)? {
+        (ScriptVersion::Native(_), _) => Err(Error::NativeScriptPhaseTwo),
+
+        (ScriptVersion::V1(script), datum) => {
+            let mut datum = DrainDatum(datum);
+            let cost_model = costs.get(Language::PlutusV1)?;
+            let tx_info = TxInfoV1::from_transaction(tx, utxos, slot_config)?;
+            execute_script(
+                Language::PlutusV1,
+                tx_info,
+                script.as_ref(),
+                datum.0.take(),
+                &redeemer.0,
+                EvalEnv {
+                    protocol,
+                    cost_model,
+                    budget,
+                },
+            )
+        }
+
+        (ScriptVersion::V2(script), datum) => {
+            let mut datum = DrainDatum(datum);
+            let cost_model = costs.get(Language::PlutusV2)?;
+            let tx_info = TxInfoV2::from_transaction(tx, utxos, slot_config)?;
+            execute_script(
+                Language::PlutusV2,
+                tx_info,
+                script.as_ref(),
+                datum.0.take(),
+                &redeemer.0,
+                EvalEnv {
+                    protocol,
+                    cost_model,
+                    budget,
+                },
+            )
+        }
+
+        (ScriptVersion::V3(script), datum) => {
+            let mut datum = DrainDatum(datum);
+            let cost_model = costs.get(Language::PlutusV3)?;
+            let tx_info = TxInfoV3::from_transaction(tx, utxos, slot_config)?;
+            execute_script(
+                Language::PlutusV3,
+                tx_info,
+                script.as_ref(),
+                datum.0.take(),
+                &redeemer.0,
+                EvalEnv {
+                    protocol,
+                    cost_model,
+                    budget,
+                },
+            )
+        }
+    }
+}
+
+struct DrainRedeemer(Redeemer);
+
+impl Drop for DrainRedeemer {
+    fn drop(&mut self) {
+        let mut stack = Vec::new();
+        drain_plutus_data(&mut self.0.data, &mut stack);
+    }
+}
+
+struct DrainDatum(Option<PlutusData>);
+
+impl Drop for DrainDatum {
+    fn drop(&mut self) {
+        if let Some(d) = self.0.as_mut() {
+            let mut stack = Vec::new();
+            drain_plutus_data(d, &mut stack);
+        }
+    }
+}
+
+struct DrainScriptContext<'a>(Option<ScriptContext<'a>>);
+
+impl Drop for DrainScriptContext<'_> {
+    fn drop(&mut self) {
+        if let Some(ctx) = self.0.as_mut() {
+            drain_script_context(ctx);
+        }
+    }
+}
+
+// PlutusData's derived Drop recurses per nesting level (kept on v1 for API
+// compatibility). Dismantle cloned PlutusData trees iteratively before drop.
+fn drain_plutus_data(root: &mut PlutusData, pending: &mut Vec<PlutusData>) {
+    match root {
+        PlutusData::Array(MaybeIndefArray::Def(xs) | MaybeIndefArray::Indef(xs)) => {
+            pending.append(xs);
+        }
+        PlutusData::Map(KeyValuePairs::Def(kvs) | KeyValuePairs::Indef(kvs)) => {
+            for (k, v) in std::mem::take(kvs) {
+                pending.push(k);
+                pending.push(v);
+            }
+        }
+        PlutusData::Constr(c) => match &mut c.fields {
+            MaybeIndefArray::Def(xs) | MaybeIndefArray::Indef(xs) => pending.append(xs),
+        },
+        PlutusData::BigInt(_) | PlutusData::BoundedBytes(_) => return,
+    }
+
+    while let Some(node) = pending.pop() {
+        match node {
+            PlutusData::Array(MaybeIndefArray::Def(xs) | MaybeIndefArray::Indef(xs)) => {
+                pending.extend(xs);
+            }
+            PlutusData::Map(KeyValuePairs::Def(kvs) | KeyValuePairs::Indef(kvs)) => {
+                for (k, v) in kvs {
+                    pending.push(k);
+                    pending.push(v);
+                }
+            }
+            PlutusData::Constr(c) => match c.fields {
+                MaybeIndefArray::Def(xs) | MaybeIndefArray::Indef(xs) => pending.extend(xs),
+            },
+            PlutusData::BigInt(_) | PlutusData::BoundedBytes(_) => {}
+        }
+    }
+}
+
+fn drain_script_context(ctx: &mut ScriptContext<'_>) {
+    let mut stack = Vec::new();
+    match ctx {
+        ScriptContext::V1V2 { tx_info, .. } => drain_tx_info(tx_info, &mut stack),
+        ScriptContext::V3 {
+            tx_info,
+            redeemer,
+            purpose,
+        } => {
+            drain_tx_info(tx_info, &mut stack);
+            drain_plutus_data(redeemer, &mut stack);
+            if let ScriptInfo::Spending(_, Some(d)) = purpose.as_mut() {
+                drain_plutus_data(d, &mut stack);
+            }
+        }
+    }
+}
+
+fn drain_kv_pairs<K: Clone, V: Clone>(pairs: &mut KeyValuePairs<K, V>, mut f: impl FnMut(&mut V)) {
+    let items = match pairs {
+        KeyValuePairs::Def(xs) | KeyValuePairs::Indef(xs) => xs,
+    };
+    for (_, v) in items {
+        f(v);
+    }
+}
+
+fn drain_tx_info(tx_info: &mut TxInfo<'_>, stack: &mut Vec<PlutusData>) {
+    match tx_info {
+        TxInfo::V1(info) => {
+            drain_kv_pairs(&mut info.redeemers, |r| {
+                drain_plutus_data(&mut r.data, stack)
+            });
+            for (_, d) in &mut info.data {
+                drain_plutus_data(d, stack);
+            }
+        }
+        TxInfo::V2(info) => {
+            drain_kv_pairs(&mut info.redeemers, |r| {
+                drain_plutus_data(&mut r.data, stack)
+            });
+            drain_kv_pairs(&mut info.data, |d| drain_plutus_data(d, stack));
+        }
+        TxInfo::V3(info) => {
+            drain_kv_pairs(&mut info.redeemers, |r| {
+                drain_plutus_data(&mut r.data, stack)
+            });
+            drain_kv_pairs(&mut info.data, |d| drain_plutus_data(d, stack));
+        }
+    }
+}
+
+/// Evaluates a single redeemer using the mainnet default cost models for
+/// `protocol_version_major`.
+///
+/// Prefer [`eval_redeemer_with_costs`] when the protocol parameters in force
+/// are available.
 #[instrument(skip_all, fields(tag = ?redeemer.multi_era_tag(), index = redeemer.index()))]
 pub fn eval_redeemer(
     redeemer: &MultiEraRedeemer,
@@ -121,42 +498,22 @@ pub fn eval_redeemer(
     slot_config: &SlotConfig,
     protocol_version_major: u32,
 ) -> Result<TxEvalResult, Error> {
-    // TODO: trickle down the use of MultiEraX structs instead of dealing with
-    // primitives directly. For now, we'll just downcast to Conway era.
+    let mut costs =
+        CostModelSource::mainnet_default(ProtocolVersion::new(protocol_version_major, 0));
+    eval_redeemer_inner(redeemer, tx, utxos, lookup_table, slot_config, &mut costs)
+}
 
-    let tx = tx.as_conway().ok_or(Error::WrongEra())?;
-    let redeemer = redeemer.into_conway_deprecated().ok_or(Error::WrongEra())?;
-
-    debug!("evaluating redeemer");
-
-    match find_script(&redeemer, tx, utxos, lookup_table)? {
-        (ScriptVersion::Native(_), _) => Err(Error::NativeScriptPhaseTwo),
-
-        (ScriptVersion::V1(script), datum) => Ok(execute_script(
-            Language::PlutusV1,
-            TxInfoV1::from_transaction(tx, utxos, slot_config)?,
-            script.as_ref(),
-            datum,
-            &redeemer,
-            protocol_version_major,
-        )?),
-
-        (ScriptVersion::V2(script), datum) => Ok(execute_script(
-            Language::PlutusV2,
-            TxInfoV2::from_transaction(tx, utxos, slot_config)?,
-            script.as_ref(),
-            datum,
-            &redeemer,
-            protocol_version_major,
-        )?),
-
-        (ScriptVersion::V3(script), datum) => Ok(execute_script(
-            Language::PlutusV3,
-            TxInfoV3::from_transaction(tx, utxos, slot_config)?,
-            script.as_ref(),
-            datum,
-            &redeemer,
-            protocol_version_major,
-        )?),
-    }
+/// Evaluates a single redeemer using the cost models, protocol version, and
+/// execution budget from `pparams`.
+#[instrument(skip_all, fields(tag = ?redeemer.multi_era_tag(), index = redeemer.index()))]
+pub fn eval_redeemer_with_costs(
+    redeemer: &MultiEraRedeemer,
+    tx: &MultiEraTx,
+    utxos: &[ResolvedInput],
+    lookup_table: &DataLookupTable,
+    slot_config: &SlotConfig,
+    pparams: &MultiEraProtocolParameters,
+) -> Result<TxEvalResult, Error> {
+    let mut costs = CostModelSource::from_pparams(pparams);
+    eval_redeemer_inner(redeemer, tx, utxos, lookup_table, slot_config, &mut costs)
 }
