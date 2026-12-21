@@ -34,12 +34,12 @@ divided by the `eval_tx` baseline median.
 
 | Benchmark | Baseline (`eval_tx` on `main`) | `pallas-plutus` (pre-tuning) | `pallas-plutus` (post-tuning) | Tuning Δ | Ratio vs Baseline |
 | --- | --- | --- | --- | --- | --- |
-| `fixtures/conway4_spend_0` | 16.428 µs [16.236, 16.640] | 11.969 µs [11.925, 12.024] | 10.181 µs [9.815, 10.570] | −14.9% | **0.62×** |
-| `fixtures/conway5_spend_0` | 14.675 µs [14.614, 14.742] | 12.336 µs [12.037, 12.678] | 9.936 µs [9.776, 10.130] | −19.5% | **0.68×** |
-| `fixtures/all` | 31.015 µs [30.721, 31.341] | 24.674 µs [24.307, 25.135] | 19.396 µs [19.054, 19.879] | −21.4% | **0.63×** |
-| `conformance/decode_and_eval` | — | 71.713 ms [62.661, 83.086] | 57.838 ms [57.579, 58.084] | −19.3% | — |
+| `fixtures/conway4_spend_0` | 16.428 µs [16.236, 16.640] | 11.969 µs [11.925, 12.024] | 9.226 µs [9.188, 9.265] | −22.9% | **0.56×** |
+| `fixtures/conway5_spend_0` | 14.675 µs [14.614, 14.742] | 12.336 µs [12.037, 12.678] | 9.239 µs [9.200, 9.276] | −25.1% | **0.63×** |
+| `fixtures/all` | 31.015 µs [30.721, 31.341] | 24.674 µs [24.307, 25.135] | 18.582 µs [18.521, 18.641] | −24.7% | **0.60×** |
+| `conformance/decode_and_eval` | — | 71.713 ms [62.661, 83.086] | 57.042 ms [56.809, 57.254] | −20.5% | — |
 
-The combined fixture median ratio is **0.63×**, well within the 1.5× target.
+The combined fixture median ratio is **0.60×**, well within the 1.5× target.
 
 ## Tuning Summary
 

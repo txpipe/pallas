@@ -537,7 +537,7 @@ fn case_constant<'a>(
     mode: CaseConstantMode,
     constant: &Constant,
     branches: &'a [Arc<Term>],
-) -> Result<(&'a Term, CaseArgs), MachineError> {
+) -> Result<(&'a Arc<Term>, CaseArgs), MachineError> {
     if mode == CaseConstantMode::Unavailable {
         return Err(MachineError::CaseBuiltinError(
             "case on built-in constants is not supported in this protocol version".into(),
@@ -955,17 +955,13 @@ fn run_cek<'a>(
                         let (branch_ref, args) = match &term {
                             TermRef::Borrowed(Term::Case { branches, .. }) => {
                                 let (branch, args) = case_constant(case_mode, constant, branches)?;
-                                (TermRef::Borrowed(branch), args)
+                                (TermRef::Borrowed(branch.as_ref()), args)
                             }
                             TermRef::Owned(arc) => match arc.as_ref() {
                                 Term::Case { branches, .. } => {
                                     let (branch, args) =
                                         case_constant(case_mode, constant, branches)?;
-                                    let branch_arc = branches
-                                        .iter()
-                                        .find(|b| std::ptr::eq(b.as_ref(), branch))
-                                        .expect("selected branch");
-                                    (TermRef::Owned(Arc::clone(branch_arc)), args)
+                                    (TermRef::Owned(Arc::clone(branch)), args)
                                 }
                                 _ => unreachable!("Frame::Cases always holds Term::Case"),
                             },

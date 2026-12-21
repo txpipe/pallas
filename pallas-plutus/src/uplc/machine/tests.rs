@@ -2356,3 +2356,304 @@ fn calling_builtin_without_cost_fails_without_invoking_implementation() {
     );
     assert_eq!(plain_ok.spent, ExBudget::new(16_100, 200));
 }
+
+#[test]
+fn case_on_constants_inside_owned_lambda_and_delay_selects_directly() {
+    let costs = CostModel::unit();
+
+    // Wraps a `case` body so it executes under `TermRef::Owned`, via lambda application
+    // or forced delay.
+    let in_owned_lambda = |scrutinee: Arc<Term>, branches: Vec<Arc<Term>>| {
+        program_of((1, 1, 0), app(lam(case(var(1), branches)), scrutinee))
+    };
+    let in_owned_delay = |scrutinee: Arc<Term>, branches: Vec<Arc<Term>>| {
+        program_of((1, 1, 0), force(delay(case(scrutinee, branches))))
+    };
+
+    // Integer case with many distinct `Arc<Term>` branches.
+    const BRANCH_COUNT: usize = 2_048;
+    let int_branches: Vec<Arc<Term>> = (0..BRANCH_COUNT).map(|i| int_term(i as i64)).collect();
+    for idx in [0usize, 1_024, BRANCH_COUNT - 1] {
+        let expected = Ok(Term::Constant(Arc::new(int_constant(idx as i64))));
+        assert_eq!(
+            in_owned_lambda(int_term(idx as i64), int_branches.clone())
+                .eval(&costs, ExBudget::MAX)
+                .term(),
+            expected,
+            "owned lambda integer index {idx}"
+        );
+        assert_eq!(
+            in_owned_delay(int_term(idx as i64), int_branches.clone())
+                .eval(&costs, ExBudget::MAX)
+                .term(),
+            expected,
+            "owned delay integer index {idx}"
+        );
+    }
+    for bad in [-1i64, BRANCH_COUNT as i64] {
+        assert!(matches!(
+            in_owned_lambda(int_term(bad), int_branches.clone())
+                .eval(&costs, ExBudget::MAX)
+                .result,
+            Err(MachineError::CaseBuiltinError(_))
+        ));
+        assert!(matches!(
+            in_owned_delay(int_term(bad), int_branches.clone())
+                .eval(&costs, ExBudget::MAX)
+                .result,
+            Err(MachineError::CaseBuiltinError(_))
+        ));
+    }
+
+    // Repeated application of an owned lambda selecting the last distinct branch.
+    const ITERS: i64 = 1_000;
+    let last_idx = (BRANCH_COUNT - 1) as i64;
+    let switch = lam(case(var(1), int_branches));
+    // let switch = \x. case x [0, ..., 2047]
+    // in fix (\self. \n. \acc.
+    //   case (equalsInteger n 0)
+    //     [self (subtractInteger n 1) (addInteger acc (switch 2047)), acc]) 1000 0
+    let loop_body = lam(lam(lam(case(
+        app(
+            app(builtin(DefaultFunction::EqualsInteger), var(2)),
+            int_term(0),
+        ),
+        vec![
+            app(
+                app(
+                    var(3),
+                    app(
+                        app(builtin(DefaultFunction::SubtractInteger), var(2)),
+                        int_term(1),
+                    ),
+                ),
+                app(
+                    app(builtin(DefaultFunction::AddInteger), var(1)),
+                    app(var(4), int_term(last_idx)),
+                ),
+            ),
+            var(1),
+        ],
+    ))));
+    let repeated = program_of(
+        (1, 1, 0),
+        app(
+            lam(app(
+                app(app(fix(), loop_body), int_term(ITERS)),
+                int_term(0),
+            )),
+            switch,
+        ),
+    );
+    let started = Instant::now();
+    assert_eq!(
+        repeated.eval(&costs, ExBudget::MAX).term(),
+        Ok(Term::Constant(Arc::new(int_constant(ITERS * last_idx))))
+    );
+    assert!(started.elapsed() < SHARING_TIME_BOUND);
+
+    // Unit (1 branch).
+    assert_eq!(
+        in_owned_lambda(unit_term(), vec![int_term(42)])
+            .eval(&costs, ExBudget::MAX)
+            .term(),
+        Ok(Term::Constant(Arc::new(int_constant(42))))
+    );
+    assert_eq!(
+        in_owned_delay(unit_term(), vec![int_term(42)])
+            .eval(&costs, ExBudget::MAX)
+            .term(),
+        Ok(Term::Constant(Arc::new(int_constant(42))))
+    );
+
+    // Bool (2 branches).
+    for (b, expected) in [(false, 10i64), (true, 20)] {
+        let branches = vec![int_term(10), int_term(20)];
+        let ok = Ok(Term::Constant(Arc::new(int_constant(expected))));
+        assert_eq!(
+            in_owned_lambda(bool_term(b), branches.clone())
+                .eval(&costs, ExBudget::MAX)
+                .term(),
+            ok
+        );
+        assert_eq!(
+            in_owned_delay(bool_term(b), branches)
+                .eval(&costs, ExBudget::MAX)
+                .term(),
+            ok
+        );
+    }
+
+    // List: non-empty preserves head/tail argument ordering and `Arc::ptr_eq` sharing;
+    // empty selects the second branch.
+    let integers = Arc::new(Type::Integer);
+    let list_items: ConstantList =
+        vec![int_constant(11), int_constant(22), int_constant(33)].into();
+    let non_empty_list = Arc::new(Term::Constant(Arc::new(Constant::List(
+        Arc::clone(&integers),
+        list_items.clone(),
+    ))));
+    let empty_list = Arc::new(Term::Constant(Arc::new(Constant::List(
+        Arc::clone(&integers),
+        ConstantList::new(),
+    ))));
+    let take_head = lam(lam(var(2)));
+    let take_tail = lam(lam(var(1)));
+    let (_, expected_tail) = list_items.split_first().unwrap();
+    for owned_list in [
+        in_owned_lambda(
+            Arc::clone(&non_empty_list),
+            vec![Arc::clone(&take_head), int_term(0)],
+        ),
+        in_owned_delay(
+            Arc::clone(&non_empty_list),
+            vec![Arc::clone(&take_head), int_term(0)],
+        ),
+    ] {
+        let outcome = owned_list.eval(&costs, ExBudget::MAX);
+        let Ok(CekValue::Constant(head)) = &outcome.result else {
+            panic!("expected constant head, got {:?}", outcome.result);
+        };
+        assert!(Arc::ptr_eq(head, list_items.first().unwrap()));
+    }
+    for owned_list in [
+        in_owned_lambda(
+            Arc::clone(&non_empty_list),
+            vec![Arc::clone(&take_tail), int_term(0)],
+        ),
+        in_owned_delay(
+            Arc::clone(&non_empty_list),
+            vec![Arc::clone(&take_tail), int_term(0)],
+        ),
+    ] {
+        let outcome = owned_list.eval(&costs, ExBudget::MAX);
+        let Ok(CekValue::Constant(tail)) = &outcome.result else {
+            panic!("expected constant tail, got {:?}", outcome.result);
+        };
+        let Constant::List(ty, items) = tail.as_ref() else {
+            panic!("expected list tail, got {tail:?}");
+        };
+        assert_eq!(**ty, Type::Integer);
+        assert_eq!(*items, expected_tail.clone());
+        assert!(Arc::ptr_eq(
+            items.first().unwrap(),
+            expected_tail.first().unwrap()
+        ));
+    }
+    for owned_empty in [
+        in_owned_lambda(Arc::clone(&empty_list), vec![take_tail, int_term(99)]),
+        in_owned_delay(empty_list, vec![take_head, int_term(99)]),
+    ] {
+        assert_eq!(
+            owned_empty.eval(&costs, ExBudget::MAX).term(),
+            Ok(Term::Constant(Arc::new(int_constant(99))))
+        );
+    }
+
+    // Pair: preserves first/second argument ordering and `Arc::ptr_eq` sharing.
+    let pair_parts = [Arc::new(int_constant(7)), Arc::new(Constant::Bool(false))];
+    let pair = Arc::new(Term::Constant(Arc::new(Constant::Pair(
+        Arc::clone(&pair_parts[0]),
+        Arc::clone(&pair_parts[1]),
+    ))));
+    for (picked, expected_part) in [(2usize, &pair_parts[0]), (1, &pair_parts[1])] {
+        let branches = vec![lam(lam(var(picked)))];
+        for owned_pair in [
+            in_owned_lambda(Arc::clone(&pair), branches.clone()),
+            in_owned_delay(Arc::clone(&pair), branches),
+        ] {
+            let outcome = owned_pair.eval(&costs, ExBudget::MAX);
+            let Ok(CekValue::Constant(received)) = &outcome.result else {
+                panic!("expected constant pair part, got {:?}", outcome.result);
+            };
+            assert!(Arc::ptr_eq(received, expected_part));
+        }
+    }
+
+    // Data::Constr at PLC (1, 2, 0): selects tag branch and passes fields list.
+    let fields_data = vec![Data::integer(5), Data::integer(6)];
+    let data_scrut = Arc::new(Term::Constant(Arc::new(Constant::Data(Data::constr(
+        2,
+        fields_data.clone(),
+    )))));
+    let data_branches = vec![int_term(0), int_term(1), lam(var(1))];
+    let expected_fields = Term::Constant(Arc::new(Constant::List(
+        Type::data_arc(),
+        fields_data.into_iter().map(Constant::Data).collect(),
+    )));
+    for owned_data in [
+        prog(
+            (1, 2, 0),
+            Arc::try_unwrap(app(
+                lam(case(var(1), data_branches.clone())),
+                Arc::clone(&data_scrut),
+            ))
+            .unwrap(),
+        ),
+        prog(
+            (1, 2, 0),
+            Arc::try_unwrap(force(delay(case(data_scrut, data_branches)))).unwrap(),
+        ),
+    ] {
+        assert_eq!(
+            owned_data.eval(&costs, ExBudget::MAX).term(),
+            Ok(expected_fields.clone())
+        );
+    }
+
+    // Exact CEK step charging for owned lambda and owned delay constant-case paths.
+    let machine_costs = MachineCosts {
+        startup: ExBudget::new(1, 2),
+        var: ExBudget::new(3, 5),
+        constant: ExBudget::new(7, 11),
+        lam: ExBudget::new(13, 17),
+        delay: ExBudget::new(19, 23),
+        force: ExBudget::new(29, 31),
+        apply: ExBudget::new(37, 41),
+        builtin: ExBudget::new(43, 47),
+        constr: ExBudget::new(53, 59),
+        case: ExBudget::new(61, 67),
+    };
+    let non_uniform = CostModel::new(machine_costs, BuiltinCosts::unit());
+
+    let lam_prog = in_owned_lambda(int_term(2), vec![int_term(10), int_term(20), int_term(30)]);
+    let expected_lam_spent = ExBudget::ZERO
+        .saturating_add(machine_costs.startup)
+        .saturating_add(machine_costs.apply)
+        .saturating_add(machine_costs.lam)
+        .saturating_add(machine_costs.constant)
+        .saturating_add(machine_costs.case)
+        .saturating_add(machine_costs.var)
+        .saturating_add(machine_costs.constant);
+    for slippage in [1, DEFAULT_SLIPPAGE] {
+        let out = eval_with_config(
+            &lam_prog,
+            &non_uniform,
+            ExBudget::MAX,
+            slippage,
+            &BUILTIN_TABLE,
+        );
+        assert_eq!(out.term(), Ok(Term::Constant(Arc::new(int_constant(30)))));
+        assert_eq!(out.spent, expected_lam_spent, "lambda slippage {slippage}");
+    }
+
+    let delay_prog = in_owned_delay(bool_term(true), vec![int_term(10), int_term(20)]);
+    let expected_delay_spent = ExBudget::ZERO
+        .saturating_add(machine_costs.startup)
+        .saturating_add(machine_costs.force)
+        .saturating_add(machine_costs.delay)
+        .saturating_add(machine_costs.case)
+        .saturating_add(machine_costs.constant)
+        .saturating_add(machine_costs.constant);
+    for slippage in [1, DEFAULT_SLIPPAGE] {
+        let out = eval_with_config(
+            &delay_prog,
+            &non_uniform,
+            ExBudget::MAX,
+            slippage,
+            &BUILTIN_TABLE,
+        );
+        assert_eq!(out.term(), Ok(Term::Constant(Arc::new(int_constant(20)))));
+        assert_eq!(out.spent, expected_delay_spent, "delay slippage {slippage}");
+    }
+}
