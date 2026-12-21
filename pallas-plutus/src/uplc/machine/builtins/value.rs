@@ -3,12 +3,11 @@
 use std::sync::Arc;
 
 use dashu_int::IBig;
-use pallas_primitives::PlutusData;
 
 use crate::uplc::cost::size::{
-    DataNodeCount, ValueMaxDepth, ValueOuterDepth, ValueOuterSize, ValueTotalSize,
+    UplcDataNodeCount, ValueMaxDepth, ValueOuterDepth, ValueOuterSize, ValueTotalSize,
 };
-use crate::uplc::{Constant, ConstantList, DefaultFunction, Type, Value};
+use crate::uplc::{Constant, ConstantList, Data, DefaultFunction, Type, Value};
 
 use super::{BuiltinContext, CekValue, MachineError};
 
@@ -44,7 +43,7 @@ fn as_value(v: &CekValue) -> Result<&Value, MachineError> {
     }
 }
 
-fn as_data(v: &CekValue) -> Result<&PlutusData, MachineError> {
+fn as_data(v: &CekValue) -> Result<&Data, MachineError> {
     match v.as_constant() {
         Some(Constant::Data(d)) => Ok(d),
         _ => Err(unlift_err("data")),
@@ -99,7 +98,7 @@ value_builtin!(value_data, ValueData, [v: as_value],
     |ctx, f| ctx.builtin_costs().eval_one_lazy(f, ValueTotalSize(v))
     => v.to_data().map(|d| CekValue::constant(Constant::Data(d))).map_err(|m| fail(f, m)));
 value_builtin!(un_value_data, UnValueData, [d: as_data],
-    |ctx, f| ctx.builtin_costs().eval_one_lazy(f, DataNodeCount(d))
+    |ctx, f| ctx.builtin_costs().eval_one_lazy(f, UplcDataNodeCount(d))
     => val_out(Value::from_data(d), f));
 value_builtin!(scale_value, ScaleValue, [s: as_int, v: as_value],
     |ctx, f| ctx.builtin_costs().eval_two_lazy(f, s, ValueTotalSize(v))

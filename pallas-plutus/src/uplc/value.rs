@@ -11,9 +11,8 @@ use std::fmt;
 use std::sync::Arc;
 
 use dashu_int::IBig;
-use pallas_codec::minicbor;
-use pallas_codec::utils::KeyValuePairs;
-use pallas_primitives::{BigInt, BoundedBytes, Int, PlutusData};
+
+use super::{Data, DataPairList, DataView};
 
 /// Inline, copyable key storing a currency symbol or token name (`<= 32` bytes).
 ///
@@ -501,57 +500,6 @@ impl fmt::Debug for Value {
     }
 }
 
-fn strip_zeros(bytes: &[u8]) -> &[u8] {
-    bytes
-        .iter()
-        .position(|&b| b != 0)
-        .map_or(&[], |i| &bytes[i..])
-}
-
-fn u128_to_be_bytes(v: u128) -> BoundedBytes {
-    BoundedBytes::from(strip_zeros(&v.to_be_bytes()).to_vec())
-}
-
-fn u128_from_be_bytes(bytes: &[u8]) -> Option<u128> {
-    let s = strip_zeros(bytes);
-    if s.len() > 16 {
-        return None;
-    }
-    let mut buf = [0u8; 16];
-    buf[16 - s.len()..].copy_from_slice(s);
-    Some(u128::from_be_bytes(buf))
-}
-
-fn i128_to_plutus_bigint(qty: i128) -> BigInt {
-    if let Ok(n) = minicbor::data::Int::try_from(qty) {
-        BigInt::Int(Int(n))
-    } else if qty >= 0 {
-        BigInt::BigUInt(u128_to_be_bytes(qty as u128))
-    } else {
-        // CBOR tag 3 encodes `-1 - u`.
-        BigInt::BigNInt(u128_to_be_bytes(qty.unsigned_abs() - 1))
-    }
-}
-
-fn plutus_bigint_to_i128(bi: &BigInt) -> Option<i128> {
-    match bi {
-        BigInt::Int(v) => Some(i128::from(*v)),
-        BigInt::BigUInt(bs) => i128::try_from(u128_from_be_bytes(bs)?).ok(),
-        // CBOR tag 3 encodes `-1 - u`; `i128::MAX` maps to `i128::MIN`.
-        BigInt::BigNInt(bs) => i128::try_from(u128_from_be_bytes(bs)?).ok().map(|u| -1 - u),
-    }
-}
-
-fn data_map_entries<'a>(
-    data: &'a PlutusData,
-    msg: &str,
-) -> Result<&'a [(PlutusData, PlutusData)], String> {
-    match data {
-        PlutusData::Map(KeyValuePairs::Def(xs) | KeyValuePairs::Indef(xs)) => Ok(xs),
-        _ => Err(msg.into()),
-    }
-}
-
 fn merge_token_maps(lhs: &TokenMap, rhs: &TokenMap) -> Result<TokenMap, String> {
     let mut merged = Vec::with_capacity(lhs.summary().len + rhs.summary().len);
     let mut li = lhs.iter();
@@ -825,34 +773,35 @@ impl Value {
         Ok(true)
     }
 
-    pub(crate) fn to_data(&self) -> Result<PlutusData, String> {
+    pub(crate) fn to_data(&self) -> Result<Data, String> {
         if self.total_size() > Self::VALUE_DATA_MAX_SIZE {
             return Err(format!(
                 "valueData: maximum input size ({}) exceeded",
                 Self::VALUE_DATA_MAX_SIZE
             ));
         }
-        let to_bytes =
-            |b: &KeyBytes| PlutusData::BoundedBytes(BoundedBytes::from(b.as_slice().to_vec()));
-        let outer = self
+        let outer: DataPairList = self
             .root
             .iter()
             .map(|(c, ts)| {
-                let inner = ts
+                let inner: DataPairList = ts
                     .iter()
-                    .map(|(t, &q)| (to_bytes(t), PlutusData::BigInt(i128_to_plutus_bigint(q))))
+                    .map(|(t, &q)| (Data::bytes(t.as_slice().to_vec()), Data::integer(q)))
                     .collect();
-                (to_bytes(c), PlutusData::Map(KeyValuePairs::Def(inner)))
+                (Data::bytes(c.as_slice().to_vec()), Data::map(inner))
             })
             .collect();
-        Ok(PlutusData::Map(KeyValuePairs::Def(outer)))
+        Ok(Data::map(outer))
     }
 
-    pub(crate) fn from_data(data: &PlutusData) -> Result<Self, String> {
+    pub(crate) fn from_data(data: &Data) -> Result<Self, String> {
+        let DataView::Map(outer_entries) = data.view() else {
+            return Err("unValueData: expected outer Map".into());
+        };
         let mut outer = Vec::new();
         let mut prev_c: Option<KeyBytes> = None;
-        for (c_data, ts_data) in data_map_entries(data, "unValueData: expected outer Map")? {
-            let PlutusData::BoundedBytes(c) = c_data else {
+        for (c_data, ts_data) in outer_entries.iter() {
+            let DataView::B(c) = c_data.view() else {
                 return Err("unValueData: expected currency identifier as bytes".into());
             };
             let Some(c_key) = KeyBytes::try_from_slice(c) else {
@@ -863,14 +812,16 @@ impl Value {
             }
             prev_c = Some(c_key);
 
-            let ts = data_map_entries(ts_data, "unValueData: expected inner Map")?;
+            let DataView::Map(ts) = ts_data.view() else {
+                return Err("unValueData: expected inner Map".into());
+            };
             if ts.is_empty() {
                 return Err("unValueData: empty inner map".into());
             }
             let mut inner = Vec::new();
             let mut prev_t: Option<KeyBytes> = None;
-            for (t_data, q_data) in ts {
-                let PlutusData::BoundedBytes(t) = t_data else {
+            for (t_data, q_data) in ts.iter() {
+                let DataView::B(t) = t_data.view() else {
                     return Err("unValueData: expected token identifier as bytes".into());
                 };
                 let Some(t_key) = KeyBytes::try_from_slice(t) else {
@@ -880,10 +831,11 @@ impl Value {
                     return Err("unValueData: invalid or unordered token identifier".into());
                 }
                 prev_t = Some(t_key);
-                let PlutusData::BigInt(bi) = q_data else {
+                let DataView::I(bi) = q_data.view() else {
                     return Err("unValueData: expected integer quantity".into());
                 };
-                let q = plutus_bigint_to_i128(bi)
+                let q = i128::try_from(bi)
+                    .ok()
                     .filter(|&q| q != 0)
                     .ok_or("unValueData: invalid or zero quantity")?;
                 inner.push((t_key, q));

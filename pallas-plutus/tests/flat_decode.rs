@@ -572,7 +572,7 @@ fn constant_types_bls_and_header_size() {
                     version: (1, 0, 0),
                     term: Term::Constant(Arc::new(Constant::Array(
                         Arc::new(Type::Integer),
-                        vec![]
+                        pallas_plutus::uplc::ConstantArray::new(),
                     ))),
                 })
             );
@@ -941,8 +941,8 @@ fn data_constant_respects_plutus_data_depth_cap_on_2mib_stack() {
             .expect("64-byte definite PlutusData byte string");
         assert_eq!(
             prog_64.term,
-            Term::Constant(Arc::new(Constant::Data(PlutusData::BoundedBytes(
-                BoundedBytes::from(vec![0xbb; 64])
+            Term::Constant(Arc::new(Constant::Data(pallas_plutus::uplc::Data::bytes(
+                vec![0xbb; 64]
             ))))
         );
 
@@ -955,8 +955,8 @@ fn data_constant_respects_plutus_data_depth_cap_on_2mib_stack() {
         expected_bytes.push(0x00);
         assert_eq!(
             prog_indef.term,
-            Term::Constant(Arc::new(Constant::Data(PlutusData::BoundedBytes(
-                BoundedBytes::from(expected_bytes)
+            Term::Constant(Arc::new(Constant::Data(pallas_plutus::uplc::Data::bytes(
+                expected_bytes
             ))))
         );
 
@@ -994,17 +994,17 @@ fn data_constant_respects_plutus_data_depth_cap_on_2mib_stack() {
             decode_program(&encode_data_prog(&[0xc2, 0x41, 0x01]), Language::V3, PV11)
                 .expect("minimal pos bignum tag")
                 .term,
-            Term::Constant(Arc::new(Constant::Data(PlutusData::BigInt(
-                BigInt::BigUInt(BoundedBytes::from(vec![0x01]))
-            ))))
+            Term::Constant(Arc::new(Constant::Data(
+                pallas_plutus::uplc::Data::integer(1)
+            )))
         );
         assert_eq!(
             decode_program(&encode_data_prog(&[0xc3, 0x41, 0x01]), Language::V3, PV11)
                 .expect("minimal neg bignum tag")
                 .term,
-            Term::Constant(Arc::new(Constant::Data(PlutusData::BigInt(
-                BigInt::BigNInt(BoundedBytes::from(vec![0x01]))
-            ))))
+            Term::Constant(Arc::new(Constant::Data(
+                pallas_plutus::uplc::Data::integer(-2)
+            )))
         );
         // Non-minimal constr tag 121 (d9 00 79), integer 1 (18 01), and 1-byte string (59 00 01 2a).
         assert!(
@@ -1275,13 +1275,17 @@ fn decodes_terms_and_constants_faithfully() {
                                     vec![
                                         Constant::Integer(IBig::from(10)),
                                         Constant::Integer(IBig::from(20)),
-                                    ],
+                                    ]
+                                    .into(),
                                 )))),
                                 Arc::new(Term::Constant(Arc::new(Constant::String(
                                     "plutus".into()
                                 )))),
                                 Arc::new(Term::Constant(Arc::new(Constant::Bool(false)))),
-                                Arc::new(Term::Constant(Arc::new(Constant::Data(data_value)))),
+                                Arc::new(Term::Constant(Arc::new(Constant::Data(
+                                    pallas_plutus::uplc::Data::try_from(data_value)
+                                        .expect("valid PlutusData"),
+                                )))),
                             ],
                         }),
                     ],
@@ -1384,7 +1388,7 @@ fn data_constant_cbor_rules_hold_for_every_leaf_and_head_width() {
         let Constant::Data(data) = constant.as_ref() else {
             panic!("expected Constant::Data, got {constant:?}");
         };
-        Ok(data.clone())
+        Ok(data.to_plutus_data().expect("u64 constr tag"))
     }
     fn cbor(head: &[u8], payload_len: usize, tail: &[u8]) -> Vec<u8> {
         let mut out = head.to_vec();
@@ -1524,6 +1528,9 @@ fn unit_pairs_and_empty_sequences_decode_to_their_declared_shape() {
     );
     assert_eq!(
         decode_constant(&[7, 12, 0], empty),
-        Constant::Array(Arc::new(Type::Integer), vec![])
+        Constant::Array(
+            Arc::new(Type::Integer),
+            pallas_plutus::uplc::ConstantArray::new(),
+        )
     );
 }

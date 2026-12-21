@@ -4,18 +4,24 @@
 //! universe in `PlutusCore.Default.Universe`, and the built-in functions in
 //! `PlutusCore.Default.Builtins` (Plutus tag `1.73.0.0`).
 
+mod array;
 mod builtin;
 pub mod cost;
+mod data;
 pub mod flat;
 mod list;
 pub mod machine;
 mod traits;
 mod value;
 
+pub use array::{ConstantArray, ConstantArrayIter};
 pub use builtin::{DefaultFunction, UnknownBuiltinName, UnknownBuiltinTag};
 pub use cost::{BuiltinCosts, CostModel, ExBudget, MachineCosts, SemanticsVariant};
+pub use data::{
+    Data, DataList, DataListIter, DataPairList, DataPairListIter, DataView, InvalidPlutusData,
+};
 pub use flat::{DecodeError, decode_program, decode_script};
-pub use list::{ConstantList, ConstantListIter};
+pub use list::{ConstantList, ConstantListArcIter, ConstantListIter};
 pub use machine::{CekValue, EvalOutcome, MachineError};
 pub use value::Value;
 
@@ -23,7 +29,6 @@ use std::fmt;
 use std::sync::Arc;
 
 use dashu_int::IBig;
-use pallas_primitives::PlutusData;
 
 /// Plutus ledger language version.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -219,9 +224,9 @@ pub enum Constant {
     /// Heterogeneous pair of constants.
     Pair(Arc<Constant>, Arc<Constant>),
     /// Homogeneous array, tagged with its element type so empty arrays stay typed.
-    Array(Arc<Type>, Vec<Constant>),
+    Array(Arc<Type>, ConstantArray),
     /// Plutus `Data` value.
-    Data(PlutusData),
+    Data(Data),
     /// BLS12-381 G1 curve element.
     Bls12_381G1Element(Bls12_381G1Element),
     /// BLS12-381 G2 curve element.
@@ -287,8 +292,6 @@ mod tests {
     use std::hash::{Hash, Hasher};
 
     use pallas_codec::tree::MAX_DECODE_DEPTH;
-    use pallas_codec::utils::{KeyValuePairs, MaybeIndefArray};
-    use pallas_primitives::{BigInt, Constr, Int};
 
     use super::*;
 
@@ -333,17 +336,14 @@ mod tests {
             Type::List(Arc::new(Type::Integer))
         );
         assert_eq!(
-            Constant::Array(Arc::new(Type::ByteString), vec![]).ty(),
+            Constant::Array(Arc::new(Type::ByteString), ConstantArray::new()).ty(),
             Type::Array(Arc::new(Type::ByteString))
         );
         assert_eq!(
             Constant::Pair(Arc::new(Constant::Bool(false)), Arc::new(Constant::Unit)).ty(),
             Type::Pair(Arc::new(Type::Bool), Arc::new(Type::Unit))
         );
-        assert_eq!(
-            Constant::Data(PlutusData::BigInt(BigInt::Int(Int::from(7)))).ty(),
-            Type::Data
-        );
+        assert_eq!(Constant::Data(Data::integer(7)).ty(), Type::Data);
         assert_eq!(
             Constant::Bls12_381G1Element(Bls12_381G1Element::from_compressed([0; 48])).ty(),
             Type::Bls12_381G1Element
@@ -413,7 +413,7 @@ mod tests {
         let inner_arr_ty = Arc::new(Type::Array(Arc::clone(&tree)));
         let outer_arr = Constant::Array(
             Arc::clone(&inner_arr_ty),
-            vec![Constant::Array(Arc::clone(&tree), Vec::new()); 128],
+            vec![Constant::Array(Arc::clone(&tree), ConstantArray::new()); 128].into(),
         );
         match &outer_arr.ty() {
             Type::Array(elem) => assert!(Arc::ptr_eq(elem, &inner_arr_ty)),
@@ -444,7 +444,7 @@ mod tests {
         );
         let standalone_arr = Constant::Array(
             Arc::new(Type::Bool),
-            vec![Constant::Bool(true), Constant::Bool(false)],
+            vec![Constant::Bool(true), Constant::Bool(false)].into(),
         );
         assert_eq!(
             format!("{standalone_arr:?}"),
@@ -474,8 +474,9 @@ mod tests {
             Arc::new(Type::Array(Arc::clone(&bool_ty))),
             vec![Constant::Array(
                 Arc::clone(&bool_ty),
-                vec![Constant::Bool(true)],
-            )],
+                vec![Constant::Bool(true)].into(),
+            )]
+            .into(),
         );
         assert_eq!(
             format!("{nested_arr:?}"),
@@ -495,7 +496,7 @@ mod tests {
                 )),
                 Arc::new(Constant::Array(
                     Arc::clone(&bool_ty),
-                    vec![Constant::Bool(false)],
+                    vec![Constant::Bool(false)].into(),
                 )),
             )]
             .into(),
@@ -523,7 +524,7 @@ mod tests {
 
         let wrong_container = Constant::List(
             Arc::new(Type::List(Arc::clone(&int_ty))),
-            vec![Constant::Array(Arc::clone(&int_ty), vec![])].into(),
+            vec![Constant::Array(Arc::clone(&int_ty), ConstantArray::new())].into(),
         );
         assert_eq!(
             format!("{wrong_container:?}"),
@@ -532,7 +533,7 @@ mod tests {
 
         let wrong_container_in_arr = Constant::Array(
             Arc::new(Type::Array(Arc::clone(&int_ty))),
-            vec![Constant::List(Arc::clone(&int_ty), vec![].into())],
+            vec![Constant::List(Arc::clone(&int_ty), vec![].into())].into(),
         );
         assert_eq!(
             format!("{wrong_container_in_arr:?}"),
@@ -541,7 +542,11 @@ mod tests {
 
         let mismatched_arr_elem = Constant::Array(
             Arc::new(Type::Array(Arc::new(Type::Bool))),
-            vec![Constant::Array(Arc::new(Type::Integer), vec![])],
+            vec![Constant::Array(
+                Arc::new(Type::Integer),
+                ConstantArray::new(),
+            )]
+            .into(),
         );
         assert_eq!(
             format!("{mismatched_arr_elem:?}"),
@@ -566,7 +571,7 @@ mod tests {
 
         let unshared_arr = Constant::Array(
             Arc::new(Type::Array(Arc::new(Type::Bool))),
-            vec![Constant::Array(Arc::new(Type::Bool), vec![])],
+            vec![Constant::Array(Arc::new(Type::Bool), ConstantArray::new())].into(),
         );
         assert_eq!(
             format!("{unshared_arr:?}"),
@@ -585,7 +590,7 @@ mod tests {
                 )),
                 Arc::new(Constant::Array(
                     Arc::new(Type::Bool),
-                    vec![Constant::Bool(false)],
+                    vec![Constant::Bool(false)].into(),
                 )),
             )]
             .into(),
@@ -629,11 +634,12 @@ mod tests {
         let consecutive_mismatched_arrays = Constant::Array(
             Arc::new(Type::Array(Arc::clone(&expected_compound))),
             vec![
-                Constant::Array(Arc::clone(&matching_compound), vec![]),
-                Constant::Array(Arc::clone(&bad_compound), vec![]),
-                Constant::Array(Arc::clone(&bad_compound), vec![]),
-                Constant::Array(Arc::clone(&matching_compound), vec![]),
-            ],
+                Constant::Array(Arc::clone(&matching_compound), ConstantArray::new()),
+                Constant::Array(Arc::clone(&bad_compound), ConstantArray::new()),
+                Constant::Array(Arc::clone(&bad_compound), ConstantArray::new()),
+                Constant::Array(Arc::clone(&matching_compound), ConstantArray::new()),
+            ]
+            .into(),
         );
         assert_eq!(
             format!("{consecutive_mismatched_arrays:?}"),
@@ -662,9 +668,10 @@ mod tests {
         let fst_mismatch_then_match_arrays = Constant::Array(
             Arc::new(Type::Array(Arc::clone(&expected_compound))),
             vec![
-                Constant::Array(Arc::clone(&bad_fst_compound), vec![]),
-                Constant::Array(Arc::clone(&matching_compound), vec![]),
-            ],
+                Constant::Array(Arc::clone(&bad_fst_compound), ConstantArray::new()),
+                Constant::Array(Arc::clone(&matching_compound), ConstantArray::new()),
+            ]
+            .into(),
         );
         assert_eq!(
             format!("{fst_mismatch_then_match_arrays:?}"),
@@ -673,7 +680,7 @@ mod tests {
 
         let standalone_pair = Constant::Pair(
             Arc::new(Constant::List(Arc::clone(&int_ty), vec![].into())),
-            Arc::new(Constant::Array(Arc::clone(&bool_ty), vec![])),
+            Arc::new(Constant::Array(Arc::clone(&bool_ty), ConstantArray::new())),
         );
         assert_eq!(
             format!("{standalone_pair:?}"),
@@ -714,7 +721,7 @@ mod tests {
 
         let unshared_arr = Constant::Array(
             Arc::new(Type::Array(Arc::clone(&outer_tree))),
-            vec![Constant::Array(Arc::clone(&elem_tree), Vec::new()); 50_000],
+            vec![Constant::Array(Arc::clone(&elem_tree), ConstantArray::new()); 50_000].into(),
         );
         let unshared_arr_debug = format!("{unshared_arr:?}");
         assert!(unshared_arr_debug.len() < 1024 * 1024);
@@ -723,7 +730,7 @@ mod tests {
 
         let shared_arr = Constant::Array(
             Arc::new(Type::Array(Arc::clone(&outer_tree))),
-            vec![Constant::Array(Arc::clone(&outer_tree), Vec::new()); 50_000],
+            vec![Constant::Array(Arc::clone(&outer_tree), ConstantArray::new()); 50_000].into(),
         );
         assert_eq!(unshared_arr, shared_arr);
         assert_eq!(unshared_arr_debug, format!("{shared_arr:?}"));
@@ -761,11 +768,11 @@ mod tests {
         let arr_tree_b = build_tree(11, Type::ByteString);
         let arr_a = Constant::Array(
             Arc::new(Type::Array(Arc::clone(&arr_tree_a))),
-            vec![Constant::Array(Arc::clone(&arr_tree_a), Vec::new()); 10_000],
+            vec![Constant::Array(Arc::clone(&arr_tree_a), ConstantArray::new()); 10_000].into(),
         );
         let arr_b = Constant::Array(
             Arc::new(Type::Array(Arc::clone(&arr_tree_b))),
-            vec![Constant::Array(Arc::clone(&arr_tree_b), Vec::new()); 10_000],
+            vec![Constant::Array(Arc::clone(&arr_tree_b), ConstantArray::new()); 10_000].into(),
         );
         assert_eq!(arr_a, arr_b);
 
@@ -1079,7 +1086,8 @@ mod tests {
             vec![
                 Constant::Integer(IBig::from(1)),
                 Constant::Integer(IBig::from(2)),
-            ],
+            ]
+            .into(),
         );
         assert_eq!(
             arr_12,
@@ -1088,7 +1096,8 @@ mod tests {
                 vec![
                     Constant::Integer(IBig::from(1)),
                     Constant::Integer(IBig::from(2)),
-                ],
+                ]
+                .into(),
             )
         );
         assert_ne!(
@@ -1098,19 +1107,20 @@ mod tests {
                 vec![
                     Constant::Integer(IBig::from(2)),
                     Constant::Integer(IBig::from(1)),
-                ],
+                ]
+                .into(),
             )
         );
         assert_ne!(
             arr_12,
             Constant::Array(
                 Arc::new(Type::Integer),
-                vec![Constant::Integer(IBig::from(1))],
+                vec![Constant::Integer(IBig::from(1))].into(),
             )
         );
         assert_ne!(
-            Constant::Array(Arc::new(Type::Integer), vec![]),
-            Constant::Array(Arc::new(Type::Bool), vec![]),
+            Constant::Array(Arc::new(Type::Integer), ConstantArray::new()),
+            Constant::Array(Arc::new(Type::Bool), ConstantArray::new()),
         );
 
         // Cross-variant mismatch (including List vs Array with identical type and items).
@@ -1232,16 +1242,18 @@ mod tests {
                 Constant::String("a".into()),
                 Constant::String("b".into()),
                 Constant::String("c".into()),
-            ],
+            ]
+            .into(),
         );
         let cloned_arr = arr.clone();
         assert_eq!(cloned_arr, arr);
         match &cloned_arr {
             Constant::Array(_, items) => {
+                let items: Vec<&Constant> = items.iter().collect();
                 assert_eq!(items.len(), 3);
-                assert_eq!(items[0], Constant::String("a".into()));
-                assert_eq!(items[1], Constant::String("b".into()));
-                assert_eq!(items[2], Constant::String("c".into()));
+                assert_eq!(items[0], &Constant::String("a".into()));
+                assert_eq!(items[1], &Constant::String("b".into()));
+                assert_eq!(items[2], &Constant::String("c".into()));
             }
             other => panic!("expected Constant::Array, got {other:?}"),
         }
@@ -1260,7 +1272,8 @@ mod tests {
                             vec![
                                 Constant::ByteString(vec![k]),
                                 Constant::ByteString(vec![k + 10]),
-                            ],
+                            ]
+                            .into(),
                         )),
                     )
                 })
@@ -1278,9 +1291,10 @@ mod tests {
                             assert_eq!(**fst, Constant::Integer(IBig::from(k)));
                             match snd.as_ref() {
                                 Constant::Array(_, bytes) => {
+                                    let bytes: Vec<&Constant> = bytes.iter().collect();
                                     assert_eq!(bytes.len(), 2);
-                                    assert_eq!(bytes[0], Constant::ByteString(vec![k]));
-                                    assert_eq!(bytes[1], Constant::ByteString(vec![k + 10]));
+                                    assert_eq!(bytes[0], &Constant::ByteString(vec![k]));
+                                    assert_eq!(bytes[1], &Constant::ByteString(vec![k + 10]));
                                 }
                                 other => panic!("expected Constant::Array, got {other:?}"),
                             }
@@ -1307,10 +1321,7 @@ mod tests {
                 Arc::new(Constant::Bool(true)),
                 Arc::new(Constant::List(
                     Arc::new(Type::Data),
-                    vec![Constant::Data(PlutusData::BigInt(BigInt::Int(Int::from(
-                        3,
-                    ))))]
-                    .into(),
+                    vec![Constant::Data(Data::integer(3))].into(),
                 )),
             )),
         );
@@ -1359,28 +1370,14 @@ mod tests {
 
     #[test]
     fn debug_and_hash_match_structural_semantics() {
-        let data = PlutusData::Constr(Constr {
-            tag: 102,
-            any_constructor: Some(9),
-            fields: MaybeIndefArray::Indef(vec![
-                PlutusData::Array(MaybeIndefArray::Def(vec![
-                    PlutusData::BigInt(BigInt::Int(Int::from(-3))),
-                    PlutusData::BoundedBytes(vec![0xab, 0xcd].into()),
-                ])),
-                PlutusData::Map(KeyValuePairs::Indef(vec![(
-                    PlutusData::BigInt(BigInt::Int(Int::from(1))),
-                    PlutusData::Array(MaybeIndefArray::Indef(vec![])),
-                )])),
-                PlutusData::Map(KeyValuePairs::Def(vec![(
-                    PlutusData::BoundedBytes(vec![1].into()),
-                    PlutusData::Constr(Constr {
-                        tag: 121,
-                        any_constructor: None,
-                        fields: MaybeIndefArray::Def(vec![]),
-                    }),
-                )])),
-            ]),
-        });
+        let data = Data::constr(
+            9,
+            vec![
+                Data::list(vec![Data::integer(-3), Data::bytes(vec![0xab, 0xcd])]),
+                Data::map(vec![(Data::integer(1), Data::list(vec![]))]),
+                Data::map(vec![(Data::bytes(vec![1]), Data::constr(0, vec![]))]),
+            ],
+        );
         assert_eq!(
             format!("{:?}", Constant::Data(data.clone())),
             format!("Data({data:?})")
@@ -1529,9 +1526,9 @@ mod tests {
             let ty_list3 = Constant::List(Arc::clone(&ty3_arc), Vec::new().into());
             assert_eq!(ty_list1, ty_list2);
             assert_ne!(ty_list1, ty_list3);
-            let ty_arr1 = Constant::Array(Arc::clone(&ty1_arc), Vec::new());
-            let ty_arr2 = Constant::Array(Arc::clone(&ty2_arc), Vec::new());
-            let ty_arr3 = Constant::Array(Arc::clone(&ty3_arc), Vec::new());
+            let ty_arr1 = Constant::Array(Arc::clone(&ty1_arc), ConstantArray::new());
+            let ty_arr2 = Constant::Array(Arc::clone(&ty2_arc), ConstantArray::new());
+            let ty_arr3 = Constant::Array(Arc::clone(&ty3_arc), ConstantArray::new());
             assert_eq!(ty_arr1, ty_arr2);
             assert_ne!(ty_arr1, ty_arr3);
             drop(ty_arr3);
@@ -1568,9 +1565,9 @@ mod tests {
             let rpair_list3 = Constant::List(Arc::clone(&rpair3_arc), Vec::new().into());
             assert_eq!(rpair_list1, rpair_list2);
             assert_ne!(rpair_list1, rpair_list3);
-            let rpair_arr1 = Constant::Array(Arc::clone(&rpair1_arc), Vec::new());
-            let rpair_arr2 = Constant::Array(Arc::clone(&rpair2_arc), Vec::new());
-            let rpair_arr3 = Constant::Array(Arc::clone(&rpair3_arc), Vec::new());
+            let rpair_arr1 = Constant::Array(Arc::clone(&rpair1_arc), ConstantArray::new());
+            let rpair_arr2 = Constant::Array(Arc::clone(&rpair2_arc), ConstantArray::new());
+            let rpair_arr3 = Constant::Array(Arc::clone(&rpair3_arc), ConstantArray::new());
             assert_eq!(rpair_arr1, rpair_arr2);
             assert_ne!(rpair_arr1, rpair_arr3);
             let nested_rpair_list = Constant::List(
@@ -1644,8 +1641,8 @@ mod tests {
             let mut arr2 = Constant::ByteString(vec![2]);
             let bs_ty = Arc::new(Type::ByteString);
             for _ in 0..depth {
-                arr1 = Constant::Array(Arc::clone(&bs_ty), vec![arr1]);
-                arr2 = Constant::Array(Arc::clone(&bs_ty), vec![arr2]);
+                arr1 = Constant::Array(Arc::clone(&bs_ty), vec![arr1].into());
+                arr2 = Constant::Array(Arc::clone(&bs_ty), vec![arr2].into());
             }
             assert_eq!(arr1.ty(), Type::Array(Arc::clone(&bs_ty)));
             assert_eq!(arr1, arr1.clone());
@@ -1690,54 +1687,42 @@ mod tests {
             drop(pair2);
             drop(pair1);
 
-            // Deep Constant::Data(PlutusData)
-            let build_data = |leaf: PlutusData| {
+            // Deep Constant::Data(Data)
+            let build_data = |leaf: Data| {
                 let mut data = leaf;
                 for i in 0..depth {
                     data = match i % 3 {
-                        0 => PlutusData::Array(MaybeIndefArray::Def(vec![data])),
-                        1 => PlutusData::Map(KeyValuePairs::Def(vec![(
-                            PlutusData::BigInt(BigInt::Int(Int::from(0))),
-                            data,
-                        )])),
-                        _ => PlutusData::Constr(Constr {
-                            tag: 121,
-                            any_constructor: None,
-                            fields: MaybeIndefArray::Indef(vec![data]),
-                        }),
+                        0 => Data::list(vec![data]),
+                        1 => Data::map(vec![(Data::integer(0), data)]),
+                        _ => Data::constr(0, vec![data]),
                     };
                 }
                 Constant::Data(data)
             };
-            let data1 = build_data(PlutusData::BigInt(BigInt::Int(Int::from(1))));
-            let data2 = build_data(PlutusData::BigInt(BigInt::Int(Int::from(2))));
+            let data1 = build_data(Data::integer(1));
+            let data2 = build_data(Data::integer(2));
             assert_eq!(data1.ty(), Type::Data);
             assert_eq!(data1, data1.clone());
             assert_ne!(data1, data2);
-            assert!(format!("{data1:?}").contains("BigInt"));
+            assert!(format!("{data1:?}").contains("I(1)"));
             drop(data2);
             drop(data1);
 
-            // Deep Constant::Data(PlutusData::Map) nested in key position
-            let build_map_key_data = |leaf: PlutusData| {
+            // Deep Constant::Data(Map) nested in key position
+            let build_map_key_data = |leaf: Data| {
                 let mut data = leaf;
-                for i in 0..depth {
-                    let entry = vec![(data, PlutusData::BigInt(BigInt::Int(Int::from(0))))];
-                    data = if i % 2 == 0 {
-                        PlutusData::Map(KeyValuePairs::Def(entry))
-                    } else {
-                        PlutusData::Map(KeyValuePairs::Indef(entry))
-                    };
+                for _ in 0..depth {
+                    data = Data::map(vec![(data, Data::integer(0))]);
                 }
                 Constant::Data(data)
             };
-            let map_key1 = build_map_key_data(PlutusData::BigInt(BigInt::Int(Int::from(1))));
-            let map_key2 = build_map_key_data(PlutusData::BigInt(BigInt::Int(Int::from(1))));
-            let map_key3 = build_map_key_data(PlutusData::BigInt(BigInt::Int(Int::from(2))));
+            let map_key1 = build_map_key_data(Data::integer(1));
+            let map_key2 = build_map_key_data(Data::integer(1));
+            let map_key3 = build_map_key_data(Data::integer(2));
             assert_eq!(map_key1, map_key2);
             assert_eq!(map_key1, map_key1.clone());
             assert_ne!(map_key1, map_key3);
-            assert!(format!("{map_key1:?}").contains("BigInt"));
+            assert!(format!("{map_key1:?}").contains("I(1)"));
             drop(map_key3);
             drop(map_key2);
             drop(map_key1);

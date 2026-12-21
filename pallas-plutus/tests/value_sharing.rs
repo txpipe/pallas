@@ -7,11 +7,9 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use common::default_cost_model_for_testing;
 use dashu_int::IBig;
-use pallas_codec::utils::KeyValuePairs;
 use pallas_plutus::uplc::{
-    Constant, ConstantList, CostModel, DefaultFunction, ExBudget, Program, Term, Type, Value,
+    Constant, ConstantList, CostModel, Data, DefaultFunction, ExBudget, Program, Term, Type, Value,
 };
-use pallas_primitives::{BigInt, BoundedBytes, Int, PlutusData};
 
 struct CountingAlloc;
 
@@ -72,26 +70,18 @@ fn build_value(costs: &CostModel, policies: usize, tokens_per_policy: usize) -> 
         }
         outer.insert((p as u16).to_be_bytes().to_vec(), inner);
     }
-    let data = PlutusData::Map(KeyValuePairs::Def(
+    let data = Data::map(
         outer
             .into_iter()
             .map(|(c, ts)| {
                 let inner = ts
                     .into_iter()
-                    .map(|(t, q)| {
-                        (
-                            PlutusData::BoundedBytes(BoundedBytes::from(t)),
-                            PlutusData::BigInt(BigInt::Int(Int::from(q as i64))),
-                        )
-                    })
-                    .collect();
-                (
-                    PlutusData::BoundedBytes(BoundedBytes::from(c)),
-                    PlutusData::Map(KeyValuePairs::Def(inner)),
-                )
+                    .map(|(t, q)| (Data::bytes(t), Data::integer(q)))
+                    .collect::<Vec<_>>();
+                (Data::bytes(c), Data::map(inner))
             })
-            .collect(),
-    ));
+            .collect::<Vec<_>>(),
+    );
     let prog = Program {
         version: (1, 1, 0),
         term: Term::Apply {

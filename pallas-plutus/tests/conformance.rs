@@ -15,7 +15,6 @@ use pallas_plutus::uplc::{CostModel, DefaultFunction, ExBudget, MachineError, Pr
 const PENDING: &[&str] = &[
     // builtin/semantics folders
     "builtin/semantics/andByteString",
-    "builtin/semantics/bData",
     "builtin/semantics/bls12_381-cardano-crypto-tests",
     "builtin/semantics/bls12_381_G1_add",
     "builtin/semantics/bls12_381_G1_compress",
@@ -35,51 +34,16 @@ const PENDING: &[&str] = &[
     "builtin/semantics/bls12_381_G2_uncompress",
     "builtin/semantics/bls12_381_millerLoop",
     "builtin/semantics/byteStringToInteger",
-    "builtin/semantics/chooseDataByteString",
-    "builtin/semantics/chooseDataConstr",
-    "builtin/semantics/chooseDataInteger",
-    "builtin/semantics/chooseDataList",
-    "builtin/semantics/chooseDataMap",
-    "builtin/semantics/chooseList",
     "builtin/semantics/complementByteString",
-    "builtin/semantics/constrData",
     "builtin/semantics/countSetBits",
-    "builtin/semantics/dropList",
-    // also calls equalsData
-    "builtin/semantics/dropPolicies/dropPolicies-25",
-    "builtin/semantics/dropPolicies/dropPolicies-26",
-    "builtin/semantics/equalsData",
     "builtin/semantics/expModInteger",
     "builtin/semantics/findFirstSetBit",
-    "builtin/semantics/fstPair",
-    "builtin/semantics/headList",
-    "builtin/semantics/iData",
-    "builtin/semantics/indexArray",
     "builtin/semantics/integerToByteString",
-    "builtin/semantics/lengthOfArray",
-    "builtin/semantics/listData",
-    "builtin/semantics/listToArray",
-    "builtin/semantics/mapData",
-    "builtin/semantics/mkCons/mkCons-01",
-    "builtin/semantics/mkCons/mkCons-02",
-    "builtin/semantics/mkCons/mkCons-fail",
-    "builtin/semantics/mkNilData",
-    "builtin/semantics/mkNilPairData",
-    "builtin/semantics/mkPairData",
-    "builtin/semantics/multiIndexArray",
-    "builtin/semantics/nullList",
     "builtin/semantics/orByteString",
     "builtin/semantics/readBit",
     "builtin/semantics/replicateByte",
     "builtin/semantics/rotateByteString",
     "builtin/semantics/shiftByteString",
-    "builtin/semantics/sndPair",
-    "builtin/semantics/tailList",
-    "builtin/semantics/unBData",
-    "builtin/semantics/unConstrData",
-    "builtin/semantics/unIData",
-    "builtin/semantics/unListData",
-    "builtin/semantics/unMapData",
     "builtin/semantics/writeBits",
     "builtin/semantics/xorByteString",
 ];
@@ -120,7 +84,8 @@ fn evaluate_case(costs: &CostModel, input_flat: &[u8]) -> ActualOutcome {
         Err(_) => return ActualOutcome::ParseError,
     };
 
-    let outcome = program.eval(costs, ExBudget::MAX);
+    // `PlutusConformance.CekEvaluator` runs in counting mode so saturating costs succeed.
+    let outcome = program.eval_counting(costs);
     match outcome.result {
         Ok(value) => ActualOutcome::Program {
             program: Program {

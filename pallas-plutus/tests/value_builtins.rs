@@ -5,13 +5,12 @@ use std::sync::Arc;
 
 use common::default_cost_model_for_testing;
 use dashu_int::IBig;
-use pallas_codec::minicbor;
-use pallas_codec::utils::{KeyValuePairs, MaybeIndefArray};
+use pallas_codec::utils::KeyValuePairs;
 use pallas_plutus::uplc::{
-    Constant, ConstantList, CostModel, DefaultFunction, ExBudget, MachineError, Program, Term,
-    Type, Value,
+    Constant, ConstantList, CostModel, Data, DefaultFunction, ExBudget, MachineError, Program,
+    Term, Type, Value,
 };
-use pallas_primitives::{BigInt, BoundedBytes, Int, PlutusData};
+use pallas_primitives::{BigInt, BoundedBytes, PlutusData};
 use proptest::prelude::*;
 
 type ValueEntry<'a> = (&'a [u8], &'a [(&'a [u8], i128)]);
@@ -128,48 +127,23 @@ fn bytes_list(items: Vec<Vec<u8>>) -> Constant {
     Constant::List(Arc::new(Type::ByteString), list)
 }
 
-fn data_bigint(v: i128) -> PlutusData {
-    if let Ok(n) = minicbor::data::Int::try_from(v) {
-        PlutusData::BigInt(BigInt::Int(Int(n)))
-    } else if v >= 0 {
-        let be = (v as u128).to_be_bytes();
-        let s = be
-            .iter()
-            .position(|&b| b != 0)
-            .map_or(&[][..], |i| &be[i..]);
-        PlutusData::BigInt(BigInt::BigUInt(BoundedBytes::from(s.to_vec())))
-    } else {
-        let be = (v.unsigned_abs() - 1).to_be_bytes();
-        let s = be
-            .iter()
-            .position(|&b| b != 0)
-            .map_or(&[][..], |i| &be[i..]);
-        PlutusData::BigInt(BigInt::BigNInt(BoundedBytes::from(s.to_vec())))
-    }
-}
-
-fn make_nested_data(entries: BTreeMap<Vec<u8>, BTreeMap<Vec<u8>, i128>>) -> PlutusData {
-    PlutusData::Map(KeyValuePairs::Def(
+fn make_nested_data(entries: BTreeMap<Vec<u8>, BTreeMap<Vec<u8>, i128>>) -> Data {
+    Data::map(
         entries
             .into_iter()
             .map(|(c, inner)| {
                 (
-                    PlutusData::BoundedBytes(BoundedBytes::from(c)),
-                    PlutusData::Map(KeyValuePairs::Def(
+                    Data::bytes(c),
+                    Data::map(
                         inner
                             .into_iter()
-                            .map(|(t, q)| {
-                                (
-                                    PlutusData::BoundedBytes(BoundedBytes::from(t)),
-                                    data_bigint(q),
-                                )
-                            })
-                            .collect(),
-                    )),
+                            .map(|(t, q)| (Data::bytes(t), Data::integer(q)))
+                            .collect::<Vec<_>>(),
+                    ),
                 )
             })
-            .collect(),
-    ))
+            .collect::<Vec<_>>(),
+    )
 }
 
 fn arb_key() -> impl Strategy<Value = Vec<u8>> {
@@ -393,26 +367,21 @@ proptest! {
         )
     ) {
         let costs = test_costs();
-        let data = PlutusData::Map(KeyValuePairs::Def(
+        let data = Data::map(
             raw.into_iter()
                 .map(|(c, inner)| {
                     (
-                        PlutusData::BoundedBytes(BoundedBytes::from(c)),
-                        PlutusData::Map(KeyValuePairs::Def(
+                        Data::bytes(c),
+                        Data::map(
                             inner
                                 .into_iter()
-                                .map(|(t, q)| {
-                                    let q_data = i128::try_from(&q).map(data_bigint).unwrap_or_else(|_| {
-                                        PlutusData::BigInt(BigInt::BigUInt(BoundedBytes::from(vec![1; 17])))
-                                    });
-                                    (PlutusData::BoundedBytes(BoundedBytes::from(t)), q_data)
-                                })
-                                .collect(),
-                        )),
+                                .map(|(t, q)| (Data::bytes(t), Data::integer(q)))
+                                .collect::<Vec<_>>(),
+                        ),
                     )
                 })
-                .collect(),
-        ));
+                .collect::<Vec<_>>(),
+        );
         if let Ok(val) = apply_builtin(DefaultFunction::UnValueData, vec![Constant::Data(data)])
             .eval(&costs, ExBudget::MAX)
             .result
@@ -632,67 +601,64 @@ fn un_value_data_edge_cases() {
     let v_neg1 = expect_value(eval_ok(
         &costs,
         DefaultFunction::UnValueData,
-        vec![Constant::Data(wrap(
-            b"p",
-            b"t",
-            PlutusData::BigInt(BigInt::BigNInt(BoundedBytes::from(vec![]))),
-        ))],
+        vec![Constant::Data(
+            Data::try_from(wrap(
+                b"p",
+                b"t",
+                PlutusData::BigInt(BigInt::BigNInt(BoundedBytes::from(vec![]))),
+            ))
+            .expect("valid PlutusData"),
+        )],
     ));
     assert_eq!(v_neg1.get(b"p", b"t"), Some(-1));
 
     let v_pos1 = expect_value(eval_ok(
         &costs,
         DefaultFunction::UnValueData,
-        vec![Constant::Data(wrap(
-            b"p",
-            b"t",
-            PlutusData::BigInt(BigInt::BigUInt(BoundedBytes::from(vec![0, 0, 1]))),
-        ))],
+        vec![Constant::Data(
+            Data::try_from(wrap(
+                b"p",
+                b"t",
+                PlutusData::BigInt(BigInt::BigUInt(BoundedBytes::from(vec![0, 0, 1]))),
+            ))
+            .expect("valid PlutusData"),
+        )],
     ));
     assert_eq!(v_pos1.get(b"p", b"t"), Some(1));
 
     let bad_cases = vec![
-        PlutusData::Array(MaybeIndefArray::Def(vec![])),
+        Data::list(vec![]),
         // Empty inner map
-        PlutusData::Map(KeyValuePairs::Def(vec![(
-            PlutusData::BoundedBytes(BoundedBytes::from(vec![])),
-            PlutusData::Map(KeyValuePairs::Def(vec![])),
-        )])),
+        Data::map(vec![(Data::bytes(vec![]), Data::map(vec![]))]),
         // Zero quantity
-        wrap(b"p", b"t", PlutusData::BigInt(BigInt::Int(Int::from(0)))),
+        Data::map(vec![(
+            Data::bytes(b"p".to_vec()),
+            Data::map(vec![(Data::bytes(b"t".to_vec()), Data::integer(0))]),
+        )]),
         // Key > 32 bytes
-        wrap(
-            &[1; 33],
-            b"t",
-            PlutusData::BigInt(BigInt::Int(Int::from(1))),
-        ),
+        Data::map(vec![(
+            Data::bytes(vec![1; 33]),
+            Data::map(vec![(Data::bytes(b"t".to_vec()), Data::integer(1))]),
+        )]),
         // Quantity == 2^127 (out of i128 bounds)
-        wrap(
-            b"p",
-            b"t",
-            PlutusData::BigInt(BigInt::BigUInt(BoundedBytes::from({
-                let mut b = vec![0; 16];
-                b[0] = 0x80;
-                b
-            }))),
-        ),
+        Data::map(vec![(
+            Data::bytes(b"p".to_vec()),
+            Data::map(vec![(
+                Data::bytes(b"t".to_vec()),
+                Data::integer(IBig::from(1u8) << 127),
+            )]),
+        )]),
         // Unsorted outer keys
-        PlutusData::Map(KeyValuePairs::Def(vec![
+        Data::map(vec![
             (
-                PlutusData::BoundedBytes(BoundedBytes::from(vec![2])),
-                PlutusData::Map(KeyValuePairs::Def(vec![(
-                    PlutusData::BoundedBytes(BoundedBytes::from(vec![])),
-                    data_bigint(1),
-                )])),
+                Data::bytes(vec![2]),
+                Data::map(vec![(Data::bytes(vec![]), Data::integer(1))]),
             ),
             (
-                PlutusData::BoundedBytes(BoundedBytes::from(vec![1])),
-                PlutusData::Map(KeyValuePairs::Def(vec![(
-                    PlutusData::BoundedBytes(BoundedBytes::from(vec![])),
-                    data_bigint(1),
-                )])),
+                Data::bytes(vec![1]),
+                Data::map(vec![(Data::bytes(vec![]), Data::integer(1))]),
             ),
-        ])),
+        ]),
     ];
 
     for bad in bad_cases {

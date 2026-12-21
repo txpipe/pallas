@@ -84,6 +84,76 @@ impl PlutusData {
             _ => Err(self),
         }
     }
+
+    /// Encodes this value into the canonical Plutus Core CBOR representation
+    /// (`PlutusCore.Data.encodeData` / `serialiseData`) using a heap-backed stack.
+    pub fn encode_canonical<W: minicbor::encode::Write>(
+        &self,
+        e: &mut minicbor::Encoder<W>,
+    ) -> Result<(), minicbor::encode::Error<W::Error>> {
+        walk_tree(self, |visit| {
+            match visit {
+                Visit::Enter(Self::Constr(x)) => {
+                    let index = match x.tag {
+                        121..=127 => x.tag - 121,
+                        1280..=1400 => x.tag - 1280 + 7,
+                        102 => x.any_constructor.ok_or_else(|| {
+                            minicbor::encode::Error::message(
+                                "malformed Constr: missing any_constructor",
+                            )
+                        })?,
+                        other => {
+                            return Err(minicbor::encode::Error::message(format!(
+                                "malformed Constr: invalid tag {other}"
+                            )));
+                        }
+                    };
+                    match index {
+                        0..=6 => {
+                            e.tag(Tag::new(121 + index))?;
+                        }
+                        7..=127 => {
+                            e.tag(Tag::new(1280 + (index - 7)))?;
+                        }
+                        _ => {
+                            e.tag(Tag::new(102))?;
+                            e.array(2)?;
+                            e.u64(index)?;
+                        }
+                    }
+                    if x.fields.is_empty() {
+                        e.array(0)?;
+                    } else {
+                        e.begin_array()?;
+                    }
+                }
+                Visit::Exit(Self::Constr(x)) if !x.fields.is_empty() => {
+                    e.end()?;
+                }
+                Visit::Enter(Self::Array(xs)) => {
+                    if xs.is_empty() {
+                        e.array(0)?;
+                    } else {
+                        e.begin_array()?;
+                    }
+                }
+                Visit::Exit(Self::Array(xs)) if !xs.is_empty() => {
+                    e.end()?;
+                }
+                Visit::Enter(Self::Map(kvs)) => {
+                    e.map(kvs.len() as u64)?;
+                }
+                Visit::Enter(Self::BigInt(x)) => {
+                    encode_canonical_bigint(x, e)?;
+                }
+                Visit::Enter(Self::BoundedBytes(x)) => {
+                    encode_chunked_bytes(x, e)?;
+                }
+                Visit::Between(_) | Visit::Exit(_) => {}
+            }
+            Ok(())
+        })
+    }
 }
 
 impl IndexedNode for PlutusData {
@@ -775,26 +845,80 @@ impl fmt::Display for BoundedBytes {
     }
 }
 
+fn strip_leading_zeros(bytes: &[u8]) -> &[u8] {
+    match bytes.iter().position(|&b| b != 0) {
+        Some(pos) => &bytes[pos..],
+        None => &[],
+    }
+}
+
+fn encode_chunked_bytes<W: minicbor::encode::Write>(
+    bs: &[u8],
+    e: &mut minicbor::Encoder<W>,
+) -> Result<(), minicbor::encode::Error<W::Error>> {
+    // Match Plutus Core's 64-byte chunking rule for definite/indefinite byte strings.
+    const CHUNK_SIZE: usize = 64;
+    if bs.len() <= CHUNK_SIZE {
+        e.bytes(bs)?;
+    } else {
+        e.begin_bytes()?;
+        for chunk in bs.chunks(CHUNK_SIZE) {
+            e.bytes(chunk)?;
+        }
+        e.end()?;
+    }
+    Ok(())
+}
+
+fn encode_canonical_bigint<W: minicbor::encode::Write>(
+    x: &BigInt,
+    e: &mut minicbor::Encoder<W>,
+) -> Result<(), minicbor::encode::Error<W::Error>> {
+    match x {
+        BigInt::Int(v) => {
+            let n = i128::from(*v);
+            if n >= 0 {
+                e.u64(n as u64)?;
+            } else {
+                e.int(minicbor::data::Int::try_from(n).expect("CBOR int range"))?;
+            }
+        }
+        BigInt::BigUInt(bs) => {
+            let stripped = strip_leading_zeros(bs);
+            if stripped.len() <= 8 {
+                let val = stripped
+                    .iter()
+                    .fold(0u64, |acc, &b| (acc << 8) | u64::from(b));
+                e.u64(val)?;
+            } else {
+                e.tag(IanaTag::PosBignum)?;
+                encode_chunked_bytes(stripped, e)?;
+            }
+        }
+        BigInt::BigNInt(bs) => {
+            let stripped = strip_leading_zeros(bs);
+            if stripped.len() <= 8 {
+                let u = stripped
+                    .iter()
+                    .fold(0u64, |acc, &b| (acc << 8) | u64::from(b));
+                let n = -1i128 - i128::from(u);
+                e.int(minicbor::data::Int::try_from(n).expect("CBOR negative int range"))?;
+            } else {
+                e.tag(IanaTag::NegBignum)?;
+                encode_chunked_bytes(stripped, e)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 impl<C> Encode<C> for BoundedBytes {
     fn encode<W: minicbor::encode::Write>(
         &self,
         e: &mut minicbor::Encoder<W>,
         _: &mut C,
     ) -> Result<(), minicbor::encode::Error<W::Error>> {
-        // we match the haskell implementation by encoding bytestrings longer than 64
-        // bytes as indefinite lists of bytes
-        const CHUNK_SIZE: usize = 64;
-        let bs: &Vec<u8> = self.deref();
-        if bs.len() <= 64 {
-            e.bytes(bs)?;
-        } else {
-            e.begin_bytes()?;
-            for b in bs.chunks(CHUNK_SIZE) {
-                e.bytes(b)?;
-            }
-            e.end()?;
-        }
-        Ok(())
+        encode_chunked_bytes(self.deref(), e)
     }
 }
 
@@ -1399,5 +1523,201 @@ mod tests {
         }
         assert!(minicbor::decode::<PlutusData>(&hex::decode("bf00ff").unwrap()).is_err());
         assert!(minicbor::decode::<PlutusData>(&hex::decode("a100").unwrap()).is_err());
+    }
+
+    fn encode_canonical_vec(data: &PlutusData) -> Vec<u8> {
+        let mut buf = Vec::new();
+        let mut enc = minicbor::Encoder::new(&mut buf);
+        data.encode_canonical(&mut enc).unwrap();
+        buf
+    }
+
+    fn drain_data(root: PlutusData) {
+        let mut pending = vec![root];
+        while let Some(data) = pending.pop() {
+            match data {
+                PlutusData::Array(MaybeIndefArray::Def(xs) | MaybeIndefArray::Indef(xs)) => {
+                    pending.extend(xs);
+                }
+                PlutusData::Map(KeyValuePairs::Def(kvs) | KeyValuePairs::Indef(kvs)) => {
+                    for (k, v) in kvs {
+                        pending.push(k);
+                        pending.push(v);
+                    }
+                }
+                PlutusData::Constr(c) => match c.fields {
+                    MaybeIndefArray::Def(xs) | MaybeIndefArray::Indef(xs) => pending.extend(xs),
+                },
+                PlutusData::BigInt(_) | PlutusData::BoundedBytes(_) => {}
+            }
+        }
+    }
+
+    #[test]
+    fn encode_canonical_matches_stability_vectors() {
+        let auction_hex =
+            "d8799f581cbd99a373075d42fe4ac9109515e46303d0940cb9620bf058b87986a9d87980ff";
+        let auction = PlutusData::Constr(Constr {
+            tag: 121,
+            any_constructor: None,
+            fields: MaybeIndefArray::Def(vec![
+                bytes(
+                    &hex::decode("bd99a373075d42fe4ac9109515e46303d0940cb9620bf058b87986a9")
+                        .unwrap(),
+                ),
+                constr(121, &[]),
+            ]),
+        });
+        assert_eq!(hex::encode(encode_canonical_vec(&auction)), auction_hex);
+
+        let future_hex =
+            "d8799fd8799f9fd8799f409fd8799f4019084bffffffff9fd8799f409fd8799f401908afffffffffffff";
+        let future = constr(
+            121,
+            &[constr(
+                121,
+                &[
+                    array_def(&[constr(
+                        121,
+                        &[
+                            bytes(&[]),
+                            array_def(&[constr(121, &[bytes(&[]), int(2123)])]),
+                        ],
+                    )]),
+                    array_def(&[constr(
+                        121,
+                        &[
+                            bytes(&[]),
+                            array_def(&[constr(121, &[bytes(&[]), int(2223)])]),
+                        ],
+                    )]),
+                ],
+            )],
+        );
+        assert_eq!(hex::encode(encode_canonical_vec(&future)), future_hex);
+    }
+
+    #[test]
+    fn encode_canonical_normalizes_containers_tags_and_bigints() {
+        assert_eq!(encode_canonical_vec(&array_indef(&[])), vec![0x80]);
+        assert_eq!(encode_canonical_vec(&array_def(&[])), vec![0x80]);
+        assert_eq!(
+            encode_canonical_vec(&array_def(&[int(1), int(2)])),
+            hex::decode("9f0102ff").unwrap()
+        );
+        assert_eq!(
+            encode_canonical_vec(&map_indef(&[(int(1), bytes(&[0xaa]))])),
+            hex::decode("a10141aa").unwrap()
+        );
+        assert_eq!(
+            encode_canonical_vec(&map_indef(&[])),
+            hex::decode("a0").unwrap()
+        );
+
+        // Non-canonical tag 102 constructors collapse to tags 121..=127 / 1280..=1400.
+        assert_eq!(
+            encode_canonical_vec(&constr_any(0, &[])),
+            hex::decode("d87980").unwrap()
+        );
+        assert_eq!(
+            encode_canonical_vec(&constr_any(7, &[])),
+            hex::decode("d9050080").unwrap()
+        );
+        assert_eq!(
+            encode_canonical_vec(&constr_any(128, &[])),
+            hex::decode("d86682188080").unwrap()
+        );
+        assert_eq!(
+            encode_canonical_vec(&constr_any(u64::MAX, &[int(0)])),
+            hex::decode("d866821bffffffffffffffff9f00ff").unwrap()
+        );
+
+        // Non-canonical BigInt forms collapse to minimal CBOR integers or stripped bignums.
+        assert_eq!(encode_canonical_vec(&biguint(&[])), vec![0x00]);
+        assert_eq!(encode_canonical_vec(&biguint(&[0, 0, 5])), vec![0x05]);
+        assert_eq!(encode_canonical_vec(&bignint(&[])), vec![0x20]);
+        assert_eq!(
+            encode_canonical_vec(&bignint(&[0xff; 8])),
+            hex::decode("3bffffffffffffffff").unwrap()
+        );
+        assert_eq!(
+            encode_canonical_vec(&bignint(&[1, 0, 0, 0, 0, 0, 0, 0, 0])),
+            hex::decode("c349010000000000000000").unwrap()
+        );
+
+        // 64-byte vs 65-byte vs 129-byte chunking for bignums and bytes.
+        let b64 = vec![0xab; 64];
+        let b65 = vec![0xab; 65];
+        let b129 = vec![0xab; 129];
+        assert_eq!(
+            encode_canonical_vec(&biguint(&b64)),
+            [&hex::decode("c25840").unwrap()[..], &b64[..]].concat()
+        );
+        assert_eq!(
+            encode_canonical_vec(&biguint(&b65)),
+            [
+                &hex::decode("c25f5840").unwrap()[..],
+                &b64[..],
+                &[0x41, 0xab, 0xff]
+            ]
+            .concat()
+        );
+        assert_eq!(
+            encode_canonical_vec(&bignint(&b129)),
+            [
+                &hex::decode("c35f5840").unwrap()[..],
+                &b64[..],
+                &hex::decode("5840").unwrap()[..],
+                &b64[..],
+                &[0x41, 0xab, 0xff],
+            ]
+            .concat()
+        );
+        assert_eq!(
+            encode_canonical_vec(&bytes(&b64)),
+            [&hex::decode("5840").unwrap()[..], &b64[..]].concat()
+        );
+        assert_eq!(
+            encode_canonical_vec(&bytes(&b65)),
+            [
+                &hex::decode("5f5840").unwrap()[..],
+                &b64[..],
+                &[0x41, 0xab, 0xff]
+            ]
+            .concat()
+        );
+
+        // Malformed Constr fails gracefully instead of panicking.
+        let missing_any = PlutusData::Constr(Constr {
+            tag: 102,
+            any_constructor: None,
+            fields: MaybeIndefArray::Def(vec![]),
+        });
+        let mut buf = Vec::new();
+        assert!(
+            missing_any
+                .encode_canonical(&mut minicbor::Encoder::new(&mut buf))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn encode_canonical_handles_deep_nesting_on_2mib_stack() {
+        std::thread::Builder::new()
+            .stack_size(2 * 1024 * 1024)
+            .spawn(|| {
+                let depth = 10_000usize;
+                let mut cur = int(1);
+                for _ in 0..depth {
+                    cur = PlutusData::Array(MaybeIndefArray::Def(vec![cur]));
+                }
+                let encoded = encode_canonical_vec(&cur);
+                assert_eq!(encoded.len(), depth * 2 + 1);
+                assert_eq!(encoded[depth], 0x01);
+                drain_data(cur);
+            })
+            .unwrap()
+            .join()
+            .unwrap();
     }
 }
