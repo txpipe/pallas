@@ -12,27 +12,7 @@ use pallas_plutus::uplc::{CostModel, DefaultFunction, ExBudget, MachineError, Pr
 /// Each entry matches either an exact case path or a directory prefix. A pending case
 /// whose output and budget both match fails the test so this list only shrinks as builtin
 /// groups land.
-const PENDING: &[&str] = &[
-    // builtin/semantics folders
-    "builtin/semantics/bls12_381-cardano-crypto-tests",
-    "builtin/semantics/bls12_381_G1_add",
-    "builtin/semantics/bls12_381_G1_compress",
-    "builtin/semantics/bls12_381_G1_equal",
-    "builtin/semantics/bls12_381_G1_hashToGroup",
-    "builtin/semantics/bls12_381_G1_multiScalarMul",
-    "builtin/semantics/bls12_381_G1_neg",
-    "builtin/semantics/bls12_381_G1_scalarMul",
-    "builtin/semantics/bls12_381_G1_uncompress",
-    "builtin/semantics/bls12_381_G2_add",
-    "builtin/semantics/bls12_381_G2_compress",
-    "builtin/semantics/bls12_381_G2_equal",
-    "builtin/semantics/bls12_381_G2_hashToGroup",
-    "builtin/semantics/bls12_381_G2_multiScalarMul",
-    "builtin/semantics/bls12_381_G2_neg",
-    "builtin/semantics/bls12_381_G2_scalarMul",
-    "builtin/semantics/bls12_381_G2_uncompress",
-    "builtin/semantics/bls12_381_millerLoop",
-];
+const PENDING: &[&str] = &[];
 
 fn matches_pending_entry(case_name: &str, entry: &str) -> bool {
     case_name == entry

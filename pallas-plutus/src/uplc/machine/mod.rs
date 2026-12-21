@@ -8,6 +8,7 @@
 //! and the built-in function seam.
 
 mod bitwise;
+mod bls;
 mod builtins;
 mod collections;
 mod discharge;

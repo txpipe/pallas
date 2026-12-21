@@ -1001,7 +1001,21 @@ fn builtin_table_covers_every_default_function_and_seam_supports_costs_logs_and_
             );
         } else {
             let err = lookup_builtin(fun)(&mut ctx, Vec::new()).unwrap_err();
-            if matches!(
+            if matches!(fun.tag(), 54..=70 | 92..=93) {
+                let noun = if fun.arity() == 1 {
+                    "argument"
+                } else {
+                    "arguments"
+                };
+                assert_eq!(
+                    err,
+                    MachineError::UnliftingError(format!(
+                        "{fun} expected {} {noun}, got 0",
+                        fun.arity()
+                    )),
+                    "slot mismatch for {fun}"
+                );
+            } else if matches!(
                 fun,
                 DefaultFunction::Sha2_256
                     | DefaultFunction::Sha3_256
