@@ -12,20 +12,7 @@ use pallas_plutus::uplc::{CostModel, DefaultFunction, ExBudget, MachineError, Pr
 /// Each entry matches either an exact case path or a directory prefix. A pending case
 /// whose output and budget both match fails the test so this list only shrinks as builtin
 /// groups land.
-const PENDING: &[&str] = &[
-    // builtin/semantics folders
-    "builtin/semantics/assetCount",
-    "builtin/semantics/dropPolicies",
-    "builtin/semantics/insertCoin",
-    "builtin/semantics/keepPolicies",
-    "builtin/semantics/lookupCoin",
-    "builtin/semantics/policies",
-    "builtin/semantics/scaleValue",
-    "builtin/semantics/unValueData",
-    "builtin/semantics/unionValue",
-    "builtin/semantics/valueContains",
-    "builtin/semantics/valueData",
-];
+const PENDING: &[&str] = &[];
 
 fn matches_pending_entry(case_name: &str, entry: &str) -> bool {
     case_name == entry

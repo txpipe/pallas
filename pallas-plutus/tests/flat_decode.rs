@@ -771,9 +771,9 @@ fn value_constant_validates_cip153_invariants() {
     match &prog.term {
         Term::Constant(c) => match c.as_ref() {
             Constant::Value(v) => {
-                assert_eq!(v.as_map().len(), 2);
-                assert_eq!(v.as_map()[&b"".to_vec()][&b"".to_vec()], i128::MIN);
-                assert_eq!(v.as_map()[&b"policy".to_vec()][&b"b".to_vec()], i128::MAX);
+                assert_eq!(v.outer_size(), 2);
+                assert_eq!(v.get(b"", b""), Some(i128::MIN));
+                assert_eq!(v.get(b"policy", b"b"), Some(i128::MAX));
             }
             other => panic!("expected Value constant, got {other:?}"),
         },

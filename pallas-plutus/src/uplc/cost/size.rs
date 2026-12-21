@@ -14,8 +14,8 @@ use pallas_codec::utils::{KeyValuePairs, MaybeIndefArray};
 use pallas_primitives::{BigInt, PlutusData};
 
 use crate::uplc::{
-    Bls12_381G1Element, Bls12_381G2Element, Bls12_381MlResult, Constant, ConstantListIter, Data,
-    DataView, Value,
+    Bls12_381G1Element, Bls12_381G2Element, Bls12_381MlResult, Constant, ConstantList,
+    ConstantListIter, Data, DataView, Value,
 };
 
 /// Size of `()` (`ExMemoryUsage ()`).
@@ -791,16 +791,15 @@ pub fn data_node_count_bounded(data: &PlutusData, limit: i64) -> i64 {
 }
 
 /// Total number of `(currency, token)` entries in a `Value` (`ValueTotalSize`).
+#[inline]
 pub fn value_total_size(value: &Value) -> i64 {
-    value.as_map().values().fold(0i64, |acc, inner| {
-        acc.saturating_add(usize_to_sat_i64(inner.len()))
-    })
+    usize_to_sat_i64(value.total_size())
 }
 
 /// Number of currency policies in a `Value` (`ValueOuterSize`).
 #[inline]
 pub fn value_outer_size(value: &Value) -> i64 {
-    usize_to_sat_i64(value.as_map().len())
+    usize_to_sat_i64(value.outer_size())
 }
 
 /// Depth of the outer policy map of a `Value` (`ValueOuterDepth`).
@@ -808,7 +807,7 @@ pub fn value_outer_size(value: &Value) -> i64 {
 /// Empty values measure `1`, non-empty values measure `floor(log2(outer_size)) + 1`.
 #[inline]
 pub fn value_outer_depth(value: &Value) -> i64 {
-    let outer = value.as_map().len();
+    let outer = value.outer_size();
     if outer > 0 { log2_plus_one(outer) } else { 1 }
 }
 
@@ -816,9 +815,10 @@ pub fn value_outer_depth(value: &Value) -> i64 {
 ///
 /// Empty values measure `0`; otherwise `log(outer) + log(max_inner)` where
 /// `log(n) = floor(log2(n)) + 1` for `n > 0` and `0` for `n == 0`.
+#[inline]
 pub fn value_max_depth(value: &Value) -> i64 {
-    let outer = value.as_map().len();
-    let max_inner = value.as_map().values().map(|m| m.len()).max().unwrap_or(0);
+    let outer = value.outer_size();
+    let max_inner = value.max_inner_size();
     let log_outer = if outer > 0 { log2_plus_one(outer) } else { 0 };
     let log_inner = if max_inner > 0 {
         log2_plus_one(max_inner)
@@ -982,6 +982,23 @@ impl ExMemoryUsage for PlutusData {
     }
 }
 
+impl ExMemoryUsage for ConstantList {
+    #[inline]
+    fn memory_usage(&self) -> i64 {
+        usize_to_sat_i64(self.len())
+    }
+
+    #[inline]
+    fn known_memory_usage(&self) -> Option<i64> {
+        Some(self.memory_usage())
+    }
+
+    #[inline]
+    fn memory_usage_stream(&self) -> SizeStream<'_> {
+        SizeStream::list_of_len(self.len())
+    }
+}
+
 impl ExMemoryUsage for Data {
     #[inline]
     fn memory_usage(&self) -> i64 {
@@ -1091,6 +1108,27 @@ define_size_wrapper! {
     ValueMaxDepth(Value) => value_max_depth,
 }
 
+/// Wrapper costing a runtime [`Data`] tree by its node count (`DataNodeCount`).
+#[derive(Debug, Clone, Copy)]
+pub struct UplcDataNodeCount<'a>(pub &'a Data);
+
+impl ExMemoryUsage for UplcDataNodeCount<'_> {
+    #[inline]
+    fn memory_usage(&self) -> i64 {
+        uplc_data_node_count(self.0)
+    }
+
+    #[inline]
+    fn known_memory_usage(&self) -> Option<i64> {
+        Some(self.0.cached_node_count())
+    }
+
+    #[inline]
+    fn memory_usage_stream(&self) -> SizeStream<'_> {
+        SizeStream::uplc_data_nodes(self.0)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
@@ -1114,7 +1152,7 @@ mod tests {
             }
             outer.insert(policy.to_vec(), inner);
         }
-        Value(outer)
+        Value::from_validated_map(outer)
     }
 
     #[test]

@@ -5,6 +5,7 @@
 
 mod basic;
 mod crypto;
+mod value;
 
 use crate::uplc::DefaultFunction;
 use crate::uplc::cost::{BuiltinCosts, CostModel, ExBudget, SemanticsVariant};
@@ -73,14 +74,6 @@ pub type BuiltinFn = fn(&mut BuiltinContext<'_>, Vec<CekValue>) -> Result<CekVal
 
 /// Dispatch table of built-in functions indexed by `DefaultFunction::tag()`.
 pub type BuiltinTable = [BuiltinFn; DefaultFunction::ALL.len()];
-
-fn unimplemented_builtin<const TAG: u8>(
-    _ctx: &mut BuiltinContext<'_>,
-    _args: Vec<CekValue>,
-) -> Result<CekValue, MachineError> {
-    let fun = DefaultFunction::try_from(TAG).expect("valid DefaultFunction tag");
-    Err(MachineError::BuiltinNotImplemented(fun))
-}
 
 /// Default built-in function dispatch table indexed by `DefaultFunction::tag()`.
 pub const BUILTIN_TABLE: BuiltinTable = [
@@ -194,19 +187,19 @@ pub const BUILTIN_TABLE: BuiltinTable = [
     collections::index_array,
     bls::g1_multi_scalar_mul,
     bls::g2_multi_scalar_mul,
-    unimplemented_builtin::<{ DefaultFunction::InsertCoin as u8 }>,
-    unimplemented_builtin::<{ DefaultFunction::LookupCoin as u8 }>,
-    unimplemented_builtin::<{ DefaultFunction::UnionValue as u8 }>,
-    unimplemented_builtin::<{ DefaultFunction::ValueContains as u8 }>,
-    unimplemented_builtin::<{ DefaultFunction::ValueData as u8 }>,
-    unimplemented_builtin::<{ DefaultFunction::UnValueData as u8 }>,
-    unimplemented_builtin::<{ DefaultFunction::ScaleValue as u8 }>,
+    value::insert_coin,
+    value::lookup_coin,
+    value::union_value,
+    value::value_contains,
+    value::value_data,
+    value::un_value_data,
+    value::scale_value,
     // Batch 7: MultiIndexArray and Value policy operations (101..=105)
     collections::multi_index_array,
-    unimplemented_builtin::<{ DefaultFunction::Policies as u8 }>,
-    unimplemented_builtin::<{ DefaultFunction::AssetCount as u8 }>,
-    unimplemented_builtin::<{ DefaultFunction::KeepPolicies as u8 }>,
-    unimplemented_builtin::<{ DefaultFunction::DropPolicies as u8 }>,
+    value::policies,
+    value::asset_count,
+    value::keep_policies,
+    value::drop_policies,
 ];
 
 /// Looks up the runtime function for `fun` in [`BUILTIN_TABLE`].

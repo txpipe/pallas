@@ -1034,6 +1034,24 @@ fn builtin_table_covers_every_default_function_and_seam_supports_costs_logs_and_
                     ),
                     other => panic!("expected UnliftingError for {fun}, got {other:?}"),
                 }
+            } else if matches!(
+                fun,
+                DefaultFunction::InsertCoin
+                    | DefaultFunction::LookupCoin
+                    | DefaultFunction::UnionValue
+                    | DefaultFunction::ValueContains
+                    | DefaultFunction::ValueData
+                    | DefaultFunction::UnValueData
+                    | DefaultFunction::ScaleValue
+                    | DefaultFunction::Policies
+                    | DefaultFunction::AssetCount
+                    | DefaultFunction::KeepPolicies
+                    | DefaultFunction::DropPolicies
+            ) {
+                assert!(
+                    matches!(err, MachineError::UnliftingError(_)),
+                    "slot mismatch for {fun}: {err:?}"
+                );
             } else if matches!(fun.tag(), 0..=17 | 22..=28) {
                 assert_ne!(
                     err,
