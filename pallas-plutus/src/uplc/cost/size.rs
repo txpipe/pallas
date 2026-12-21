@@ -1431,18 +1431,20 @@ mod tests {
             i64::MAX
         );
         assert_eq!(Constant::Data(Data::integer(7)).memory_usage(), 5);
+        let ml = pallas_crypto::bls12_381::miller_loop(
+            &pallas_crypto::bls12_381::G1::zero(),
+            &pallas_crypto::bls12_381::G2::zero(),
+        );
         assert_eq!(
-            Constant::Bls12_381G1Element(Bls12_381G1Element::from_compressed([0; 48]))
-                .memory_usage(),
+            Constant::Bls12_381G1Element(Bls12_381G1Element::zero()).memory_usage(),
             18
         );
         assert_eq!(
-            Constant::Bls12_381G2Element(Bls12_381G2Element::from_compressed([0; 96]))
-                .memory_usage(),
+            Constant::Bls12_381G2Element(Bls12_381G2Element::zero()).memory_usage(),
             36
         );
         assert_eq!(
-            Constant::Bls12_381MlResult(Bls12_381MlResult::from_bytes(vec![])).memory_usage(),
+            Constant::Bls12_381MlResult(Bls12_381MlResult::from(ml)).memory_usage(),
             72
         );
         assert_eq!(
@@ -1467,15 +1469,13 @@ mod tests {
             BoundedBytes::from(vec![0u8; 9]),
         )]));
         assert_eq!(data.memory_usage(), 10);
-        assert_eq!(
-            Bls12_381G1Element::from_compressed([0; 48]).memory_usage(),
-            18
+        let ml = pallas_crypto::bls12_381::miller_loop(
+            &pallas_crypto::bls12_381::G1::zero(),
+            &pallas_crypto::bls12_381::G2::zero(),
         );
-        assert_eq!(
-            Bls12_381G2Element::from_compressed([0; 96]).memory_usage(),
-            36
-        );
-        assert_eq!(Bls12_381MlResult::from_bytes(vec![]).memory_usage(), 72);
+        assert_eq!(Bls12_381G1Element::zero().memory_usage(), 18);
+        assert_eq!(Bls12_381G2Element::zero().memory_usage(), 36);
+        assert_eq!(Bls12_381MlResult::from(ml).memory_usage(), 72);
     }
 
     #[test]

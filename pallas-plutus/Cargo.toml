@@ -13,13 +13,13 @@ authors.workspace = true
 
 [dependencies]
 dashu-int.workspace = true
+hex.workspace = true
 pallas-codec.workspace = true
-pallas-crypto = { workspace = true, features = ["ed25519-dalek", "secp256k1"] }
+pallas-crypto = { workspace = true, features = ["bls12-381", "ed25519-dalek", "secp256k1"] }
 pallas-primitives.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
 flate2 = "1"
-hex.workspace = true
 proptest.workspace = true
 tar = "0.4"
