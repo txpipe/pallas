@@ -9,6 +9,7 @@
 
 mod bls;
 mod builtins;
+mod collections;
 mod discharge;
 mod env;
 
@@ -18,10 +19,8 @@ pub use env::Env;
 use std::fmt;
 use std::sync::Arc;
 
-use pallas_primitives::PlutusData;
-
 use crate::uplc::cost::{CostModel, ExBudget, MachineCosts, SemanticsVariant};
-use crate::uplc::{Constant, ConstantList, DefaultFunction, Program, Term, Type};
+use crate::uplc::{Constant, Data, DataView, DefaultFunction, Program, Term};
 
 /// Default step slippage batch size (`defaultSlippage` in `Cek.Internal`).
 pub const DEFAULT_SLIPPAGE: u8 = 200;
@@ -395,6 +394,7 @@ const STEP_KIND_COUNT: usize = 9;
 /// Restricting-mode budget tracker with slippage batching (`ExBudgetMode.restricting`
 /// and `StepCounter`).
 pub(super) struct BudgetTracker {
+    restricting: bool,
     initial_cpu: i128,
     initial_mem: i128,
     remaining_cpu: i128,
@@ -410,6 +410,7 @@ impl BudgetTracker {
         let initial_cpu = i128::from(budget.cpu);
         let initial_mem = i128::from(budget.mem);
         Self {
+            restricting: true,
             initial_cpu,
             initial_mem,
             remaining_cpu: initial_cpu,
@@ -431,14 +432,26 @@ impl BudgetTracker {
         }
     }
 
+    fn counting(costs: &MachineCosts, slippage: u8) -> Self {
+        let mut tracker = Self::new(costs, ExBudget::ZERO, slippage);
+        tracker.restricting = false;
+        tracker
+    }
+
     #[inline]
     pub(super) fn spend(&mut self, cost: ExBudget) -> Result<(), MachineError> {
         self.remaining_cpu -= i128::from(cost.cpu);
         self.remaining_mem -= i128::from(cost.mem);
-        if self.remaining_cpu < 0 || self.remaining_mem < 0 {
+        if self.restricting && (self.remaining_cpu < 0 || self.remaining_mem < 0) {
             return Err(MachineError::OutOfBudget);
         }
         Ok(())
+    }
+
+    #[inline]
+    pub(super) fn restricting_remaining(&self) -> Option<(i128, i128)> {
+        self.restricting
+            .then_some((self.remaining_cpu, self.remaining_mem))
     }
 
     #[inline]
@@ -466,7 +479,7 @@ impl BudgetTracker {
             }
         }
         self.pending_steps = 0;
-        if self.remaining_cpu < 0 || self.remaining_mem < 0 {
+        if self.restricting && (self.remaining_cpu < 0 || self.remaining_mem < 0) {
             return Err(MachineError::OutOfBudget);
         }
         Ok(())
@@ -512,8 +525,8 @@ enum CaseArgs {
 
 /// Selects the branch and its arguments for `case` on a built-in constant.
 ///
-/// A list's tail and a pair's parts are shared with the constant, but the fields of a
-/// `Data` constructor are copied, so that step takes time proportional to their size.
+/// Every extracted component (a list's tail, a pair's parts, or a `Data`
+/// constructor's field list) is shared with the constant in constant time.
 fn case_constant(
     mode: CaseConstantMode,
     constant: &Constant,
@@ -588,31 +601,20 @@ fn case_constant(
                     "casing on data is not supported".into(),
                 ));
             }
-            let PlutusData::Constr(constr) = data else {
+            let DataView::Constr(tag, fields) = data.view() else {
                 return Err(MachineError::CaseBuiltinError(
                     "casing on data only supports Constr values".into(),
                 ));
-            };
-            let tag = match constr.tag {
-                121..=127 => constr.tag - 121,
-                1280..=1400 => constr.tag - 1280 + 7,
-                102 => constr.any_constructor.ok_or_else(|| {
-                    MachineError::CaseBuiltinError("malformed Data.Constr missing tag".into())
-                })?,
-                other => {
-                    return Err(MachineError::CaseBuiltinError(format!(
-                        "malformed Data.Constr tag {other}"
-                    )));
-                }
             };
             let Some(idx) = usize::try_from(tag).ok().filter(|&i| i < len) else {
                 return Err(MachineError::CaseBuiltinError(format!(
                     "case on Data.Constr {tag} is out of bounds for {len} branch(es)"
                 )));
             };
-            // `PlutusData` owns its children, so the field list is a copy of them.
-            let fields: ConstantList = constr.fields.iter().cloned().map(Constant::Data).collect();
-            let list = CekValue::constant(Constant::List(Arc::new(Type::Data), fields));
+            let list = CekValue::constant(Constant::List(
+                Arc::new(crate::uplc::Type::Data),
+                fields.as_constant_list().clone(),
+            ));
             Ok((Arc::clone(&branches[idx]), CaseArgs::One(list)))
         }
         other => Err(MachineError::CaseBuiltinError(format!(
@@ -653,14 +655,12 @@ enum State {
     Return(CekValue),
 }
 
-fn eval_with_config(
+fn eval_with_tracker(
     program: &Program,
     costs: &CostModel,
-    budget: ExBudget,
-    slippage: u8,
+    mut tracker: BudgetTracker,
     table: &BuiltinTable,
 ) -> EvalOutcome {
-    let mut tracker = BudgetTracker::new(&costs.machine, budget, slippage);
     let mut logs = Vec::new();
     let case_mode = case_constant_mode(costs.semantics, program.version);
     let root = Arc::new(program.term.clone());
@@ -676,6 +676,21 @@ fn eval_with_config(
         spent: tracker.spent(),
         logs,
     }
+}
+
+fn eval_with_config(
+    program: &Program,
+    costs: &CostModel,
+    budget: ExBudget,
+    slippage: u8,
+    table: &BuiltinTable,
+) -> EvalOutcome {
+    eval_with_tracker(
+        program,
+        costs,
+        BudgetTracker::new(&costs.machine, budget, slippage),
+        table,
+    )
 }
 
 #[cfg(test)]
@@ -971,8 +986,21 @@ impl Program {
         eval_with_config(self, costs, budget, DEFAULT_SLIPPAGE, &BUILTIN_TABLE)
     }
 
-    /// Applies a [`PlutusData`] argument to this program's root term.
-    pub fn apply_data(self, data: PlutusData) -> Self {
+    /// Evaluates this program on the CEK machine in counting mode (`ExBudgetMode.counting`).
+    ///
+    /// Accumulates execution costs with saturating `i64` arithmetic without failing on budget
+    /// exhaustion.
+    pub fn eval_counting(&self, costs: &CostModel) -> EvalOutcome {
+        eval_with_tracker(
+            self,
+            costs,
+            BudgetTracker::counting(&costs.machine, DEFAULT_SLIPPAGE),
+            &BUILTIN_TABLE,
+        )
+    }
+
+    /// Applies a [`Data`] argument to this program's root term.
+    pub fn apply_data(self, data: Data) -> Self {
         Self {
             version: self.version,
             term: Term::Apply {

@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::ops::Deref;
 
 use crate::{
@@ -17,12 +18,17 @@ use pallas_primitives::{
     Fragment, NonEmptySet, PositiveCoin,
     conway::{
         DatumOption, ExUnits as PallasExUnits, NativeScript, NetworkId, NonZeroInt, PlutusData,
-        PlutusScript, PostAlonzoTransactionOutput, Redeemer, RedeemerTag,
-        ScriptRef as PallasScript, TransactionBody, TransactionInput, TransactionOutput, Tx, Value,
-        WitnessSet,
+        PlutusScript, PostAlonzoTransactionOutput, Redeemer, RedeemerTag, Redeemers, RedeemersKey,
+        RedeemersValue, ScriptData, ScriptRef as PallasScript, TransactionBody, TransactionInput,
+        TransactionOutput, Tx, Value, WitnessSet,
     },
 };
 use pallas_traverse::ComputeHash;
+
+enum RedeemerEncoding {
+    List,
+    Map,
+}
 
 /// Conway-era build step: converts a [`StagingTransaction`] into a
 /// [`BuiltTransaction`] with no automatic fee/ex-units calculation.
@@ -32,6 +38,10 @@ pub trait BuildConway {
     /// "Raw" means no balancing: fees, collateral, and execution units must
     /// already be set on the staging transaction. Returns
     /// [`TxBuilderError`] if any field is malformed.
+    ///
+    /// Redeemers are written as a list, which nodes refuse from protocol
+    /// version 12. [`StagingTransaction::build_conway_raw_with_redeemer_map`]
+    /// writes a map.
     fn build_conway_raw(self) -> Result<BuiltTransaction, TxBuilderError>;
 
     // fn build_babbage(staging_tx: StagingTransaction, resolver: (), params: ()) ->
@@ -40,6 +50,25 @@ pub trait BuildConway {
 
 impl BuildConway for StagingTransaction {
     fn build_conway_raw(self) -> Result<BuiltTransaction, TxBuilderError> {
+        self.build_conway_raw_with(RedeemerEncoding::List)
+    }
+
+    // fn build_babbage(staging_tx: StagingTransaction) -> Result<BuiltTransaction,
+    // TxBuilderError> {     todo!()
+    // }
+}
+
+impl StagingTransaction {
+    /// Build the Conway transaction with no balancing, encoding redeemers as a
+    /// CBOR map and deriving `script_data_hash` from the witness set.
+    pub fn build_conway_raw_with_redeemer_map(self) -> Result<BuiltTransaction, TxBuilderError> {
+        self.build_conway_raw_with(RedeemerEncoding::Map)
+    }
+
+    fn build_conway_raw_with(
+        self,
+        redeemer_encoding: RedeemerEncoding,
+    ) -> Result<BuiltTransaction, TxBuilderError> {
         let mut inputs = self
             .inputs
             .unwrap_or_default()
@@ -173,7 +202,7 @@ impl BuildConway for StagingTransaction {
 
         mint_policies.sort_unstable_by_key(|x| *x);
 
-        let mut redeemers = vec![];
+        let mut redeemers = BTreeMap::new();
 
         if let Some(rdmrs) = self.redeemers {
             for (purpose, (pd, ex_units)) in rdmrs.deref().iter() {
@@ -199,12 +228,13 @@ impl BuildConway for StagingTransaction {
                             .ok_or(TxBuilderError::RedeemerTargetMissing)?
                             as u32;
 
-                        redeemers.push(Redeemer {
-                            tag: RedeemerTag::Spend,
-                            index,
-                            data,
-                            ex_units,
-                        })
+                        redeemers.insert(
+                            RedeemersKey {
+                                tag: RedeemerTag::Spend,
+                                index,
+                            },
+                            RedeemersValue { data, ex_units },
+                        );
                     }
                     RedeemerPurpose::Mint(pid) => {
                         let index = mint_policies
@@ -213,36 +243,79 @@ impl BuildConway for StagingTransaction {
                             .ok_or(TxBuilderError::RedeemerTargetMissing)?
                             as u32;
 
-                        redeemers.push(Redeemer {
-                            tag: RedeemerTag::Mint,
-                            index,
-                            data,
-                            ex_units,
-                        })
+                        redeemers.insert(
+                            RedeemersKey {
+                                tag: RedeemerTag::Mint,
+                                index,
+                            },
+                            RedeemersValue { data, ex_units },
+                        );
                     } // todo!("reward and cert redeemers not yet supported"), // TODO
                 }
             }
         };
 
-        let witness_set_redeemers = pallas_primitives::conway::Redeemers::List(redeemers.clone());
+        let has_redeemers = !redeemers.is_empty();
+        let witness_set_redeemers = match redeemer_encoding {
+            RedeemerEncoding::List => Redeemers::List(
+                redeemers
+                    .into_iter()
+                    .map(|(key, value)| Redeemer {
+                        tag: key.tag,
+                        index: key.index,
+                        data: value.data,
+                        ex_units: value.ex_units,
+                    })
+                    .collect(),
+            ),
+            RedeemerEncoding::Map => Redeemers::Map(redeemers),
+        };
         let witness_set_datums = if !plutus_data.is_empty() {
             Some(KeepRaw::from(
-                NonEmptySet::from_vec(plutus_data.clone().into_iter().map(KeepRaw::from).collect())
+                NonEmptySet::from_vec(plutus_data.into_iter().map(KeepRaw::from).collect())
                     .unwrap(),
             ))
         } else {
             None
         };
 
-        let script_data_hash = self.language_views.as_ref().map(|language_views| {
-            let dta = pallas_primitives::conway::ScriptData {
-                redeemers: Some(witness_set_redeemers.clone()),
-                datums: witness_set_datums.clone(),
-                language_views: Some(language_views.clone()),
-            };
+        let witness_set = WitnessSet {
+            vkeywitness: None,
+            native_script: NonEmptySet::from_vec(
+                native_script.into_iter().map(|x| x.into()).collect(),
+            ),
+            bootstrap_witness: None,
+            plutus_v1_script: NonEmptySet::from_vec(plutus_v1_script),
+            plutus_v2_script: NonEmptySet::from_vec(plutus_v2_script),
+            plutus_v3_script: NonEmptySet::from_vec(plutus_v3_script),
+            plutus_data: witness_set_datums,
+            redeemer: if has_redeemers {
+                Some(witness_set_redeemers.into())
+            } else {
+                None
+            },
+        };
 
-            dta.hash()
-        });
+        let script_data_hash = match redeemer_encoding {
+            RedeemerEncoding::List => self.language_views.as_ref().map(|language_views| {
+                let dta = ScriptData {
+                    redeemers: Some(
+                        witness_set
+                            .redeemer
+                            .as_ref()
+                            .map(|r| (**r).clone())
+                            .unwrap_or_else(|| Redeemers::List(vec![])),
+                    ),
+                    datums: witness_set.plutus_data.clone(),
+                    language_views: Some(language_views.clone()),
+                };
+
+                dta.hash()
+            }),
+            RedeemerEncoding::Map => {
+                ScriptData::build_for(&witness_set, &self.language_views).map(|dta| dta.hash())
+            }
+        };
 
         let mut pallas_tx: Tx = Tx {
             transaction_body: TransactionBody {
@@ -268,23 +341,7 @@ impl BuildConway for StagingTransaction {
                 donation: None,            // TODO
             }
             .into(),
-            transaction_witness_set: WitnessSet {
-                vkeywitness: None,
-                native_script: NonEmptySet::from_vec(
-                    native_script.into_iter().map(|x| x.into()).collect(),
-                ),
-                bootstrap_witness: None,
-                plutus_v1_script: NonEmptySet::from_vec(plutus_v1_script),
-                plutus_v2_script: NonEmptySet::from_vec(plutus_v2_script),
-                plutus_v3_script: NonEmptySet::from_vec(plutus_v3_script),
-                plutus_data: witness_set_datums,
-                redeemer: if redeemers.is_empty() {
-                    None
-                } else {
-                    Some(witness_set_redeemers.into())
-                },
-            }
-            .into(),
+            transaction_witness_set: witness_set.into(),
             success: true, // TODO
             auxiliary_data: self.auxiliary_data.map(KeepRaw::from).into(),
         };
@@ -305,10 +362,6 @@ impl BuildConway for StagingTransaction {
             signatures: None,
         })
     }
-
-    // fn build_babbage(staging_tx: StagingTransaction) -> Result<BuiltTransaction,
-    // TxBuilderError> {     todo!()
-    // }
 }
 
 impl Output {
