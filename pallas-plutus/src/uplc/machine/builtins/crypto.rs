@@ -165,9 +165,7 @@ pub(super) fn verify_ed25519_signature(
         return fail_crypto(ctx, fun, LOC, "Invalid signature.");
     };
     // Matches libsodium / Cardano.Crypto.DSIGN.Ed25519 across all semantics variants.
-    Ok(CekValue::constant(Constant::Bool(
-        pk.verify_strict(msg, &sig),
-    )))
+    Ok(CekValue::bool(pk.verify_strict(msg, &sig)))
 }
 
 pub(super) fn verify_ecdsa_secp256k1_signature(
@@ -198,7 +196,7 @@ pub(super) fn verify_ecdsa_secp256k1_signature(
 
     const LOC: &str = "ECDSA SECP256k1 signature verification";
     match secp256k1::verify_ecdsa(pk, msg, sig) {
-        Ok(valid) => Ok(CekValue::constant(Constant::Bool(valid))),
+        Ok(valid) => Ok(CekValue::bool(valid)),
         Err(secp256k1::Error::InvalidPublicKey) => {
             fail_crypto(ctx, fun, LOC, "Invalid verification key.")
         }
@@ -237,7 +235,7 @@ pub(super) fn verify_schnorr_secp256k1_signature(
 
     const LOC: &str = "Schnorr SECP256k1 signature verification";
     match secp256k1::verify_schnorr(pk, msg, sig) {
-        Ok(valid) => Ok(CekValue::constant(Constant::Bool(valid))),
+        Ok(valid) => Ok(CekValue::bool(valid)),
         Err(secp256k1::Error::InvalidPublicKey) => {
             fail_crypto(ctx, fun, LOC, "Invalid verification key.")
         }

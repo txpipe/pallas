@@ -231,6 +231,11 @@ impl CekValue {
         Self::Constant(Arc::new(constant))
     }
 
+    /// Returns a shared [`CekValue::Constant`] for a boolean.
+    pub(crate) fn bool(value: bool) -> Self {
+        Self::Constant(Constant::bool_arc(value))
+    }
+
     /// Borrows the inner [`Constant`] if this value is [`CekValue::Constant`].
     pub fn as_constant(&self) -> Option<&Constant> {
         match self {
@@ -528,11 +533,11 @@ enum CaseArgs {
 ///
 /// Every extracted component (a list's tail, a pair's parts, or a `Data`
 /// constructor's field list) is shared with the constant in constant time.
-fn case_constant(
+fn case_constant<'a>(
     mode: CaseConstantMode,
     constant: &Constant,
-    branches: &[Arc<Term>],
-) -> Result<(Arc<Term>, CaseArgs), MachineError> {
+    branches: &'a [Arc<Term>],
+) -> Result<(&'a Term, CaseArgs), MachineError> {
     if mode == CaseConstantMode::Unavailable {
         return Err(MachineError::CaseBuiltinError(
             "case on built-in constants is not supported in this protocol version".into(),
@@ -543,7 +548,7 @@ fn case_constant(
     match constant {
         Constant::Unit => {
             if len == 1 {
-                Ok((Arc::clone(&branches[0]), CaseArgs::None))
+                Ok((&branches[0], CaseArgs::None))
             } else {
                 Err(MachineError::CaseBuiltinError(format!(
                     "casing on unit requires 1 branch, got {len}"
@@ -551,8 +556,8 @@ fn case_constant(
             }
         }
         Constant::Bool(b) => match (*b, len) {
-            (false, 1 | 2) => Ok((Arc::clone(&branches[0]), CaseArgs::None)),
-            (true, 2) => Ok((Arc::clone(&branches[1]), CaseArgs::None)),
+            (false, 1 | 2) => Ok((&branches[0], CaseArgs::None)),
+            (true, 2) => Ok((&branches[1], CaseArgs::None)),
             _ => Err(MachineError::CaseBuiltinError(format!(
                 "case on bool {b} is out of bounds for {len} branch(es)"
             ))),
@@ -563,17 +568,17 @@ fn case_constant(
                     "case on integer {n} is out of bounds for {len} branch(es)"
                 )));
             };
-            Ok((Arc::clone(&branches[idx]), CaseArgs::None))
+            Ok((&branches[idx], CaseArgs::None))
         }
         Constant::List(elem_ty, items) if len == 1 || len == 2 => match items.split_first() {
             Some((head, tail)) => Ok((
-                Arc::clone(&branches[0]),
+                &branches[0],
                 CaseArgs::Two(
                     CekValue::Constant(Arc::clone(head)),
                     CekValue::constant(Constant::List(Arc::clone(elem_ty), tail.clone())),
                 ),
             )),
-            None if len == 2 => Ok((Arc::clone(&branches[1]), CaseArgs::None)),
+            None if len == 2 => Ok((&branches[1], CaseArgs::None)),
             None => Err(MachineError::CaseBuiltinError(
                 "expected non-empty list for single-branch case".into(),
             )),
@@ -584,7 +589,7 @@ fn case_constant(
         Constant::Pair(fst, snd) => {
             if len == 1 {
                 Ok((
-                    Arc::clone(&branches[0]),
+                    &branches[0],
                     CaseArgs::Two(
                         CekValue::Constant(Arc::clone(fst)),
                         CekValue::Constant(Arc::clone(snd)),
@@ -613,10 +618,10 @@ fn case_constant(
                 )));
             };
             let list = CekValue::constant(Constant::List(
-                Arc::new(crate::uplc::Type::Data),
+                crate::uplc::Type::data_arc(),
                 fields.as_constant_list().clone(),
             ));
-            Ok((Arc::clone(&branches[idx]), CaseArgs::One(list)))
+            Ok((&branches[idx], CaseArgs::One(list)))
         }
         other => Err(MachineError::CaseBuiltinError(format!(
             "constant type {:?} is not supported in case",
@@ -625,9 +630,41 @@ fn case_constant(
     }
 }
 
-enum Frame {
+#[derive(Clone)]
+enum TermRef<'a> {
+    Borrowed(&'a Term),
+    Owned(Arc<Term>),
+}
+
+impl<'a> TermRef<'a> {
+    #[inline]
+    fn as_ref_term(&self) -> &Term {
+        match self {
+            Self::Borrowed(t) => t,
+            Self::Owned(arc) => arc,
+        }
+    }
+
+    #[inline]
+    fn sub_arc(&self, f: impl FnOnce(&Term) -> &Arc<Term>) -> TermRef<'a> {
+        match self {
+            Self::Borrowed(t) => TermRef::Borrowed(f(t)),
+            Self::Owned(arc) => TermRef::Owned(Arc::clone(f(arc))),
+        }
+    }
+
+    #[inline]
+    fn sub_opt_arc(&self, f: impl FnOnce(&Term) -> Option<&Arc<Term>>) -> Option<TermRef<'a>> {
+        match self {
+            Self::Borrowed(t) => f(t).map(|c| TermRef::Borrowed(c.as_ref())),
+            Self::Owned(arc) => f(arc).map(|c| TermRef::Owned(Arc::clone(c))),
+        }
+    }
+}
+
+enum Frame<'a> {
     AwaitFunTerm {
-        arg: Arc<Term>,
+        arg: TermRef<'a>,
         env: Env,
     },
     AwaitArg(CekValue),
@@ -640,19 +677,19 @@ enum Frame {
     },
     Force,
     Constr {
-        term: Arc<Term>,
+        term: TermRef<'a>,
         env: Env,
         next: usize,
         evaluated: Vec<CekValue>,
     },
     Cases {
-        term: Arc<Term>,
+        term: TermRef<'a>,
         env: Env,
     },
 }
 
-enum State {
-    Compute { term: Arc<Term>, env: Env },
+enum State<'a> {
+    Compute { term: TermRef<'a>, env: Env },
     Return(CekValue),
 }
 
@@ -664,12 +701,20 @@ fn eval_with_tracker(
 ) -> EvalOutcome {
     let mut logs = Vec::new();
     let case_mode = case_constant_mode(costs.semantics, program.version);
-    let root = Arc::new(program.term.clone());
 
     // Only a run that returns a value is charged for the steps of its last, partial batch.
     let result = tracker
         .spend(costs.machine.startup)
-        .and_then(|()| run_cek(root, case_mode, costs, &mut tracker, &mut logs, table))
+        .and_then(|()| {
+            run_cek(
+                &program.term,
+                case_mode,
+                costs,
+                &mut tracker,
+                &mut logs,
+                table,
+            )
+        })
         .and_then(|value| tracker.flush().map(|()| value));
 
     EvalOutcome {
@@ -700,17 +745,17 @@ thread_local! {
     static PEAK_FRAMES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-fn run_cek(
-    root: Arc<Term>,
+fn run_cek<'a>(
+    root: &'a Term,
     case_mode: CaseConstantMode,
     costs: &CostModel,
     budget: &mut BudgetTracker,
     logs: &mut Vec<String>,
     table: &BuiltinTable,
 ) -> Result<CekValue, MachineError> {
-    let mut stack: Vec<Frame> = Vec::new();
+    let mut stack: Vec<Frame<'a>> = Vec::with_capacity(16);
     let mut state = State::Compute {
-        term: root,
+        term: TermRef::Borrowed(root),
         env: Env::empty(),
     };
 
@@ -719,86 +764,110 @@ fn run_cek(
         PEAK_FRAMES.set(PEAK_FRAMES.get().max(stack.len()));
 
         state = match state {
-            State::Compute { term, env } => match &*term {
+            State::Compute { term, env } => match term.as_ref_term() {
                 Term::Var(index) => {
+                    let index = *index;
                     budget.step(StepKind::Var)?;
                     let value = env
-                        .get(*index)
-                        .ok_or(MachineError::OpenTermEvaluated { index: *index })?;
+                        .get(index)
+                        .ok_or(MachineError::OpenTermEvaluated { index })?;
                     State::Return(value.clone())
                 }
                 Term::Constant(constant) => {
+                    let constant = Arc::clone(constant);
                     budget.step(StepKind::Constant)?;
-                    State::Return(CekValue::Constant(Arc::clone(constant)))
+                    State::Return(CekValue::Constant(constant))
                 }
                 Term::Lambda(body) => {
+                    let body = Arc::clone(body);
                     budget.step(StepKind::Lambda)?;
-                    State::Return(CekValue::Lambda {
-                        body: Arc::clone(body),
-                        env,
-                    })
+                    State::Return(CekValue::Lambda { body, env })
                 }
                 Term::Delay(body) => {
+                    let body = Arc::clone(body);
                     budget.step(StepKind::Delay)?;
-                    State::Return(CekValue::Delay {
-                        body: Arc::clone(body),
-                        env,
-                    })
+                    State::Return(CekValue::Delay { body, env })
                 }
-                Term::Force(body) => {
+                Term::Force(_) => {
                     budget.step(StepKind::Force)?;
+                    let next = term.sub_arc(|t| match t {
+                        Term::Force(b) => b,
+                        _ => unreachable!(),
+                    });
                     stack.push(Frame::Force);
-                    State::Compute {
-                        term: Arc::clone(body),
-                        env,
-                    }
+                    State::Compute { term: next, env }
                 }
-                Term::Apply { function, argument } => {
+                Term::Apply { .. } => {
                     budget.step(StepKind::Apply)?;
+                    let (fun_ref, arg_ref) = match &term {
+                        TermRef::Borrowed(Term::Apply { function, argument }) => {
+                            (TermRef::Borrowed(function), TermRef::Borrowed(argument))
+                        }
+                        TermRef::Owned(arc) => match arc.as_ref() {
+                            Term::Apply { function, argument } => (
+                                TermRef::Owned(Arc::clone(function)),
+                                TermRef::Owned(Arc::clone(argument)),
+                            ),
+                            _ => unreachable!(),
+                        },
+                        _ => unreachable!(),
+                    };
                     stack.push(Frame::AwaitFunTerm {
-                        arg: Arc::clone(argument),
+                        arg: arg_ref,
                         env: env.clone(),
                     });
-                    State::Compute {
-                        term: Arc::clone(function),
-                        env,
-                    }
+                    State::Compute { term: fun_ref, env }
                 }
                 Term::Builtin(fun) => {
+                    let fun = *fun;
                     budget.step(StepKind::Builtin)?;
                     State::Return(CekValue::Builtin {
-                        fun: *fun,
+                        fun,
                         forces: 0,
                         args: CekValues::new(),
                     })
                 }
                 Term::Constr { tag, fields } => {
+                    let tag = *tag;
+                    let len = fields.len();
                     budget.step(StepKind::Constr)?;
-                    if let Some(first) = fields.first() {
-                        let first = Arc::clone(first);
-                        let evaluated = Vec::with_capacity(fields.len().min(64));
+                    if len > 0 {
+                        let first_ref = term.sub_arc(|t| match t {
+                            Term::Constr { fields, .. } => &fields[0],
+                            _ => unreachable!(),
+                        });
+                        let evaluated = Vec::with_capacity(len.min(64));
                         stack.push(Frame::Constr {
                             term,
                             env: env.clone(),
                             next: 1,
                             evaluated,
                         });
-                        State::Compute { term: first, env }
+                        State::Compute {
+                            term: first_ref,
+                            env,
+                        }
                     } else {
                         State::Return(CekValue::Constr {
-                            tag: *tag,
+                            tag,
                             fields: CekValues::new(),
                         })
                     }
                 }
-                Term::Case { scrutinee, .. } => {
+                Term::Case { .. } => {
                     budget.step(StepKind::Case)?;
-                    let scrut = Arc::clone(scrutinee);
+                    let scrut_ref = term.sub_arc(|t| match t {
+                        Term::Case { scrutinee, .. } => scrutinee,
+                        _ => unreachable!(),
+                    });
                     stack.push(Frame::Cases {
                         term,
                         env: env.clone(),
                     });
-                    State::Compute { term: scrut, env }
+                    State::Compute {
+                        term: scrut_ref,
+                        env,
+                    }
                 }
                 Term::Error => return Err(MachineError::EvaluationFailure),
             },
@@ -830,11 +899,14 @@ fn run_cek(
                     mut evaluated,
                 }) => {
                     evaluated.push(value);
-                    let Term::Constr { tag, fields } = &*term else {
-                        unreachable!("Frame::Constr always holds Term::Constr");
+                    let tag = match term.as_ref_term() {
+                        Term::Constr { tag, .. } => *tag,
+                        _ => unreachable!("Frame::Constr always holds Term::Constr"),
                     };
-                    if let Some(next_field) = fields.get(next) {
-                        let next_term = Arc::clone(next_field);
+                    if let Some(next_term) = term.sub_opt_arc(|t| match t {
+                        Term::Constr { fields, .. } => fields.get(next),
+                        _ => unreachable!(),
+                    }) {
                         let next_env = env.clone();
                         stack.push(Frame::Constr {
                             term,
@@ -848,65 +920,87 @@ fn run_cek(
                         }
                     } else {
                         State::Return(CekValue::Constr {
-                            tag: *tag,
+                            tag,
                             fields: evaluated.into(),
                         })
                     }
                 }
-                Some(Frame::Cases { term, env }) => {
-                    let Term::Case { branches, .. } = &*term else {
-                        unreachable!("Frame::Cases always holds Term::Case");
-                    };
-                    match &value {
-                        CekValue::Constr { tag, fields } => {
-                            let tag = *tag;
-                            let Some(branch) =
+                Some(Frame::Cases { term, env }) => match &value {
+                    CekValue::Constr { tag, fields } => {
+                        let tag = *tag;
+                        let branch_count = match term.as_ref_term() {
+                            Term::Case { branches, .. } => branches.len(),
+                            _ => unreachable!("Frame::Cases always holds Term::Case"),
+                        };
+                        let Some(branch_ref) = term.sub_opt_arc(|t| match t {
+                            Term::Case { branches, .. } => {
                                 usize::try_from(tag).ok().and_then(|i| branches.get(i))
-                            else {
-                                return Err(MachineError::MissingCaseBranch {
-                                    tag,
-                                    branch_count: branches.len(),
-                                });
-                            };
-                            let branch = Arc::clone(branch);
-                            if !fields.is_empty() {
-                                stack.push(Frame::AwaitFunFields {
-                                    fields: fields.clone(),
-                                    next: 0,
-                                });
                             }
-                            State::Compute { term: branch, env }
+                            _ => unreachable!(),
+                        }) else {
+                            return Err(MachineError::MissingCaseBranch { tag, branch_count });
+                        };
+                        if !fields.is_empty() {
+                            stack.push(Frame::AwaitFunFields {
+                                fields: fields.clone(),
+                                next: 0,
+                            });
                         }
-                        CekValue::Constant(constant) => {
-                            let (branch, args) = case_constant(case_mode, constant, branches)?;
-                            match args {
-                                CaseArgs::None => {}
-                                CaseArgs::One(a) => stack.push(Frame::AwaitFunValue(a)),
-                                CaseArgs::Two(a, b) => {
-                                    stack.push(Frame::AwaitFunValue(b));
-                                    stack.push(Frame::AwaitFunValue(a));
-                                }
-                            }
-                            State::Compute { term: branch, env }
+                        State::Compute {
+                            term: branch_ref,
+                            env,
                         }
-                        _ => return Err(MachineError::NonConstrScrutinized),
                     }
-                }
+                    CekValue::Constant(constant) => {
+                        let (branch_ref, args) = match &term {
+                            TermRef::Borrowed(Term::Case { branches, .. }) => {
+                                let (branch, args) = case_constant(case_mode, constant, branches)?;
+                                (TermRef::Borrowed(branch), args)
+                            }
+                            TermRef::Owned(arc) => match arc.as_ref() {
+                                Term::Case { branches, .. } => {
+                                    let (branch, args) =
+                                        case_constant(case_mode, constant, branches)?;
+                                    let branch_arc = branches
+                                        .iter()
+                                        .find(|b| std::ptr::eq(b.as_ref(), branch))
+                                        .expect("selected branch");
+                                    (TermRef::Owned(Arc::clone(branch_arc)), args)
+                                }
+                                _ => unreachable!("Frame::Cases always holds Term::Case"),
+                            },
+                            _ => unreachable!("Frame::Cases always holds Term::Case"),
+                        };
+                        match args {
+                            CaseArgs::None => {}
+                            CaseArgs::One(a) => stack.push(Frame::AwaitFunValue(a)),
+                            CaseArgs::Two(a, b) => {
+                                stack.push(Frame::AwaitFunValue(b));
+                                stack.push(Frame::AwaitFunValue(a));
+                            }
+                        }
+                        State::Compute {
+                            term: branch_ref,
+                            env,
+                        }
+                    }
+                    _ => return Err(MachineError::NonConstrScrutinized),
+                },
             },
         };
     }
 }
 
-fn force_value(
+fn force_value<'a>(
     mut value: CekValue,
     costs: &CostModel,
     budget: &mut BudgetTracker,
     logs: &mut Vec<String>,
     table: &BuiltinTable,
-) -> Result<State, MachineError> {
+) -> Result<State<'a>, MachineError> {
     match &mut value {
         CekValue::Delay { body, env } => Ok(State::Compute {
-            term: Arc::clone(body),
+            term: TermRef::Owned(Arc::clone(body)),
             env: std::mem::take(env),
         }),
         CekValue::Builtin { fun, forces, args } => {
@@ -914,7 +1008,13 @@ fn force_value(
             if usize::from(*forces) < fun.force_count() {
                 *forces += 1;
                 if usize::from(*forces) == fun.force_count() && args.len() == fun.arity() {
-                    invoke_builtin(fun, args.to_vec(), costs, budget, logs, table)
+                    let owned = match args.0.take() {
+                        None => Vec::new(),
+                        Some(arc) => {
+                            Arc::try_unwrap(arc).unwrap_or_else(|shared| shared.as_ref().clone())
+                        }
+                    };
+                    invoke_builtin(fun, owned, costs, budget, logs, table)
                 } else {
                     Ok(State::Return(value))
                 }
@@ -926,18 +1026,18 @@ fn force_value(
     }
 }
 
-fn apply_value(
-    fun: CekValue,
+fn apply_value<'a>(
+    mut fun: CekValue,
     arg: CekValue,
     costs: &CostModel,
     budget: &mut BudgetTracker,
     logs: &mut Vec<String>,
     table: &BuiltinTable,
-) -> Result<State, MachineError> {
-    match &fun {
+) -> Result<State<'a>, MachineError> {
+    match &mut fun {
         CekValue::Lambda { body, env } => Ok(State::Compute {
-            term: Arc::clone(body),
-            env: env.cons(arg),
+            term: TermRef::Owned(Arc::clone(body)),
+            env: std::mem::take(env).into_cons(arg),
         }),
         CekValue::Builtin {
             fun: builtin,
@@ -948,29 +1048,48 @@ fn apply_value(
             if usize::from(*forces) < builtin.force_count() {
                 return Err(MachineError::UnexpectedBuiltinTermArgument(builtin));
             }
-            let applied = args.iter().cloned().chain(std::iter::once(arg));
-            if args.len() + 1 == builtin.arity() {
-                invoke_builtin(builtin, applied.collect(), costs, budget, logs, table)
+            let arity = builtin.arity();
+            if args.len() + 1 == arity {
+                let mut vec = match args.0.take() {
+                    None => Vec::with_capacity(1),
+                    Some(arc) => Arc::try_unwrap(arc).unwrap_or_else(|shared| {
+                        let mut v = Vec::with_capacity(arity);
+                        v.extend(shared.iter().cloned());
+                        v
+                    }),
+                };
+                vec.push(arg);
+                invoke_builtin(builtin, vec, costs, budget, logs, table)
             } else {
-                Ok(State::Return(CekValue::Builtin {
-                    fun: builtin,
-                    forces: *forces,
-                    args: applied.collect(),
-                }))
+                if let Some(arc) = args.0.as_mut() {
+                    if let Some(v) = Arc::get_mut(arc) {
+                        v.push(arg);
+                    } else {
+                        let mut v = Vec::with_capacity(arity);
+                        v.extend(arc.iter().cloned());
+                        v.push(arg);
+                        *arc = Arc::new(v);
+                    }
+                } else {
+                    let mut v = Vec::with_capacity(arity);
+                    v.push(arg);
+                    args.0 = Some(Arc::new(v));
+                }
+                Ok(State::Return(fun))
             }
         }
         _ => Err(MachineError::NonFunctionalApplication),
     }
 }
 
-fn invoke_builtin(
+fn invoke_builtin<'a>(
     fun: DefaultFunction,
     args: Vec<CekValue>,
     costs: &CostModel,
     budget: &mut BudgetTracker,
     logs: &mut Vec<String>,
     table: &BuiltinTable,
-) -> Result<State, MachineError> {
+) -> Result<State<'a>, MachineError> {
     if costs.builtins.get(fun).is_none() {
         return Err(MachineError::MissingBuiltinCost(fun));
     }

@@ -7,7 +7,7 @@
 //! `PlutusLedgerApi.Common.Versions` (Plutus tag `1.73.0.0`).
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 
 use dashu_int::ops::BitTest;
 use dashu_int::{IBig, UBig};
@@ -369,7 +369,36 @@ fn decode_program_inner(flat: &[u8], policy: Option<LedgerPolicy>) -> Result<Pro
 }
 
 fn decode_version_component(d: &mut Decoder<'_>) -> Result<u32, DecodeError> {
-    let bytes = d.natural_le_bytes()?;
+    let mut val: u64 = 0;
+    let mut shift: u32 = 0;
+    for _ in 0..5 {
+        let byte = d.bits8(8)?;
+        val |= u64::from(byte & 0x7f) << shift;
+        shift += 7;
+        if byte & 0x80 == 0 {
+            return u32::try_from(val).map_err(|_| DecodeError::VersionOverflow);
+        }
+    }
+    let mut bytes = Vec::with_capacity(8);
+    let mut acc: u16 = (val >> 32) as u16;
+    let mut bits: u32 = shift - 32;
+    bytes.extend_from_slice(&(val as u32).to_le_bytes());
+    loop {
+        let byte = d.bits8(8)?;
+        acc |= u16::from(byte & 0x7f) << bits;
+        bits += 7;
+        if bits >= 8 {
+            bytes.push(acc as u8);
+            acc >>= 8;
+            bits -= 8;
+        }
+        if byte & 0x80 == 0 {
+            break;
+        }
+    }
+    if acc != 0 {
+        bytes.push(acc as u8);
+    }
     let value = UBig::from_le_bytes(&bytes);
     u32::try_from(&value).map_err(|_| DecodeError::VersionOverflow)
 }
@@ -382,7 +411,42 @@ fn decode_word64(d: &mut Decoder<'_>, context: &'static str) -> Result<u64, Deco
 }
 
 fn decode_integer(d: &mut Decoder<'_>) -> Result<IBig, DecodeError> {
-    let bytes = d.natural_le_bytes()?;
+    let mut val: u128 = 0;
+    let mut shift: u32 = 0;
+    for _ in 0..18 {
+        let byte = d.bits8(8)?;
+        val |= u128::from(byte & 0x7f) << shift;
+        shift += 7;
+        if byte & 0x80 == 0 {
+            let half = (val >> 1) as i128;
+            return Ok(if val & 1 != 0 {
+                IBig::from(-(half + 1))
+            } else {
+                IBig::from(half)
+            });
+        }
+    }
+    // Pack the 126 accumulated bits (15 full bytes + 6 leftover bits) and continue.
+    let mut bytes = Vec::with_capacity(24);
+    bytes.extend_from_slice(&val.to_le_bytes()[..15]);
+    let mut acc: u16 = ((val >> 120) & 0x3f) as u16;
+    let mut bits: u32 = 6;
+    loop {
+        let byte = d.bits8(8)?;
+        acc |= u16::from(byte & 0x7f) << bits;
+        bits += 7;
+        if bits >= 8 {
+            bytes.push(acc as u8);
+            acc >>= 8;
+            bits -= 8;
+        }
+        if byte & 0x80 == 0 {
+            break;
+        }
+    }
+    if acc != 0 {
+        bytes.push(acc as u8);
+    }
     let unsigned = UBig::from_le_bytes(&bytes);
     let is_odd = unsigned.bit(0);
     let half = unsigned >> 1;
@@ -415,7 +479,7 @@ fn decode_term(
     version: (u32, u32, u32),
     policy: Option<LedgerPolicy>,
 ) -> Result<Term, DecodeError> {
-    let mut frames: Vec<TermFrame> = Vec::new();
+    let mut frames: Vec<TermFrame> = Vec::with_capacity(64);
     let max_constr_fields = policy.map(|_| MAX_CONSTR_FIELDS);
 
     loop {
@@ -606,12 +670,26 @@ fn apply_kinded(fun: KindedType, arg: KindedType) -> Option<KindedType> {
 }
 
 fn decode_type(d: &mut Decoder<'_>, enforce_limits: bool) -> Result<Arc<Type>, DecodeError> {
-    let mut tags = Vec::new();
+    let mut buf = [0u8; MAX_TYPE_HEADER_SIZE];
+    let mut len = 0usize;
+    let mut overflow: Option<Vec<u8>> = None;
     while d.bit()? {
-        tags.push(d.bits8(4)?);
+        let tag = d.bits8(4)?;
+        if let Some(vec) = &mut overflow {
+            vec.push(tag);
+        } else if len < MAX_TYPE_HEADER_SIZE {
+            buf[len] = tag;
+            len += 1;
+        } else {
+            let mut vec = Vec::with_capacity(MAX_TYPE_HEADER_SIZE + 8);
+            vec.extend_from_slice(&buf);
+            vec.push(tag);
+            overflow = Some(vec);
+        }
     }
 
-    let ty = parse_type_tags(&tags)?;
+    let tags: &[u8] = overflow.as_deref().unwrap_or(&buf[..len]);
+    let ty = parse_type_tags(tags)?;
 
     if enforce_limits && tags.len() > MAX_TYPE_HEADER_SIZE {
         return Err(DecodeError::TypeHeaderTooLarge {
@@ -623,7 +701,28 @@ fn decode_type(d: &mut Decoder<'_>, enforce_limits: bool) -> Result<Arc<Type>, D
     Ok(ty)
 }
 
+fn primitive_type_arc(tag: u8) -> Option<Arc<Type>> {
+    match tag {
+        0 => Some(Type::integer_arc()),
+        1 => Some(Type::bytestring_arc()),
+        2 => Some(Type::string_arc()),
+        3 => Some(Type::unit_arc()),
+        4 => Some(Type::bool_arc()),
+        8 => Some(Type::data_arc()),
+        9 => Some(Type::bls_g1_arc()),
+        10 => Some(Type::bls_g2_arc()),
+        11 => Some(Type::bls_ml_arc()),
+        13 => Some(Type::value_arc()),
+        _ => None,
+    }
+}
+
 fn parse_type_tags(tags: &[u8]) -> Result<Arc<Type>, DecodeError> {
+    if let [single] = tags
+        && let Some(ty) = primitive_type_arc(*single)
+    {
+        return Ok(ty);
+    }
     let invalid = || DecodeError::InvalidTypeTags(tags.to_vec());
     let mut frames: Vec<TypeFrame> = Vec::new();
     let mut idx = 0usize;
@@ -635,24 +734,17 @@ fn parse_type_tags(tags: &[u8]) -> Result<Arc<Type>, DecodeError> {
         idx += 1;
 
         let mut value = match tag {
-            0 => KindedType::Star(Arc::new(Type::Integer)),
-            1 => KindedType::Star(Arc::new(Type::ByteString)),
-            2 => KindedType::Star(Arc::new(Type::String)),
-            3 => KindedType::Star(Arc::new(Type::Unit)),
-            4 => KindedType::Star(Arc::new(Type::Bool)),
             5 => KindedType::ProtoList,
             6 => KindedType::ProtoPair,
             7 => {
                 frames.push(TypeFrame::NeedFn);
                 continue;
             }
-            8 => KindedType::Star(Arc::new(Type::Data)),
-            9 => KindedType::Star(Arc::new(Type::Bls12_381G1Element)),
-            10 => KindedType::Star(Arc::new(Type::Bls12_381G2Element)),
-            11 => KindedType::Star(Arc::new(Type::Bls12_381MlResult)),
             12 => KindedType::ProtoArray,
-            13 => KindedType::Star(Arc::new(Type::Value)),
-            _ => return Err(invalid()),
+            other => match primitive_type_arc(other) {
+                Some(ty) => KindedType::Star(ty),
+                None => return Err(invalid()),
+            },
         };
 
         loop {
@@ -684,8 +776,7 @@ fn parse_type_tags(tags: &[u8]) -> Result<Arc<Type>, DecodeError> {
 const MAX_PLUTUS_DATA_BYTES_LEN: u64 = 64;
 
 fn unit_constant() -> Arc<Constant> {
-    static UNIT: LazyLock<Arc<Constant>> = LazyLock::new(|| Arc::new(Constant::Unit));
-    Arc::clone(&UNIT)
+    Constant::unit_arc()
 }
 
 /// Precomputes shared `Constant` values for every all-`unit` subtree of `root`
@@ -804,7 +895,7 @@ fn decode_constant(d: &mut Decoder<'_>, root_ty: &Arc<Type>) -> Result<Constant,
                 DecodedConst::Owned(Constant::String(text))
             }
             Type::Unit => DecodedConst::Shared(unit_constant()),
-            Type::Bool => DecodedConst::Owned(Constant::Bool(d.bit()?)),
+            Type::Bool => DecodedConst::Shared(Constant::bool_arc(d.bit()?)),
             Type::Data => DecodedConst::Owned(decode_plutus_data(&d.bytes()?)?),
             Type::Value => DecodedConst::Owned(Constant::Value(decode_value(d)?)),
             Type::Bls12_381G1Element | Type::Bls12_381G2Element | Type::Bls12_381MlResult => {

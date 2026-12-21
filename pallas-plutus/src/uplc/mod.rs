@@ -28,7 +28,7 @@ pub use machine::{CekValue, EvalOutcome, MachineError};
 pub use value::Value;
 
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use dashu_int::IBig;
 
@@ -188,7 +188,69 @@ pub enum Constant {
     Value(Value),
 }
 
+impl Type {
+    /// Returns a shared singleton [`Arc<Type>`] for primitive types.
+    pub(crate) fn integer_arc() -> Arc<Self> {
+        static T: LazyLock<Arc<Type>> = LazyLock::new(|| Arc::new(Type::Integer));
+        Arc::clone(&T)
+    }
+    pub(crate) fn bytestring_arc() -> Arc<Self> {
+        static T: LazyLock<Arc<Type>> = LazyLock::new(|| Arc::new(Type::ByteString));
+        Arc::clone(&T)
+    }
+    pub(crate) fn string_arc() -> Arc<Self> {
+        static T: LazyLock<Arc<Type>> = LazyLock::new(|| Arc::new(Type::String));
+        Arc::clone(&T)
+    }
+    pub(crate) fn unit_arc() -> Arc<Self> {
+        static T: LazyLock<Arc<Type>> = LazyLock::new(|| Arc::new(Type::Unit));
+        Arc::clone(&T)
+    }
+    pub(crate) fn bool_arc() -> Arc<Self> {
+        static T: LazyLock<Arc<Type>> = LazyLock::new(|| Arc::new(Type::Bool));
+        Arc::clone(&T)
+    }
+    pub(crate) fn data_arc() -> Arc<Self> {
+        static T: LazyLock<Arc<Type>> = LazyLock::new(|| Arc::new(Type::Data));
+        Arc::clone(&T)
+    }
+    pub(crate) fn pair_data_arc() -> Arc<Self> {
+        static T: LazyLock<Arc<Type>> =
+            LazyLock::new(|| Arc::new(Type::Pair(Type::data_arc(), Type::data_arc())));
+        Arc::clone(&T)
+    }
+    pub(crate) fn bls_g1_arc() -> Arc<Self> {
+        static T: LazyLock<Arc<Type>> = LazyLock::new(|| Arc::new(Type::Bls12_381G1Element));
+        Arc::clone(&T)
+    }
+    pub(crate) fn bls_g2_arc() -> Arc<Self> {
+        static T: LazyLock<Arc<Type>> = LazyLock::new(|| Arc::new(Type::Bls12_381G2Element));
+        Arc::clone(&T)
+    }
+    pub(crate) fn bls_ml_arc() -> Arc<Self> {
+        static T: LazyLock<Arc<Type>> = LazyLock::new(|| Arc::new(Type::Bls12_381MlResult));
+        Arc::clone(&T)
+    }
+    pub(crate) fn value_arc() -> Arc<Self> {
+        static T: LazyLock<Arc<Type>> = LazyLock::new(|| Arc::new(Type::Value));
+        Arc::clone(&T)
+    }
+}
+
 impl Constant {
+    /// Returns a shared singleton [`Arc<Constant>`] for `()`.
+    pub(crate) fn unit_arc() -> Arc<Self> {
+        static C: LazyLock<Arc<Constant>> = LazyLock::new(|| Arc::new(Constant::Unit));
+        Arc::clone(&C)
+    }
+
+    /// Returns a shared singleton [`Arc<Constant>`] for a boolean constant.
+    pub(crate) fn bool_arc(value: bool) -> Arc<Self> {
+        static TRUE: LazyLock<Arc<Constant>> = LazyLock::new(|| Arc::new(Constant::Bool(true)));
+        static FALSE: LazyLock<Arc<Constant>> = LazyLock::new(|| Arc::new(Constant::Bool(false)));
+        Arc::clone(if value { &TRUE } else { &FALSE })
+    }
+
     /// Returns the Plutus Core [`Type`] of this constant.
     pub fn ty(&self) -> Type {
         enum Frame<'a> {

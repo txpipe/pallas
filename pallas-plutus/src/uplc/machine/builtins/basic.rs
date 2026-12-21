@@ -248,6 +248,65 @@ fn str_binop(
     Ok(CekValue::constant(f(x, y)))
 }
 
+#[inline]
+fn int_bool_binop(
+    ctx: &mut BuiltinContext<'_>,
+    args: Vec<CekValue>,
+    fun: DefaultFunction,
+    check_bounds: bool,
+    f: impl FnOnce(&IBig, &IBig) -> bool,
+) -> Result<CekValue, MachineError> {
+    let [a, b] = take_n(args)?;
+    let sem = ctx.semantics();
+    let (x, y) = if check_bounds {
+        (
+            unlift_integer_for_sem(&a, sem)?,
+            unlift_integer_for_sem(&b, sem)?,
+        )
+    } else {
+        (unlift_integer(&a)?, unlift_integer(&b)?)
+    };
+    let cost = ctx.builtin_costs().eval_two_lazy(fun, x, y);
+    spend_cost(ctx, fun, cost)?;
+    Ok(CekValue::bool(f(x, y)))
+}
+
+#[inline]
+fn bs_bool_binop(
+    ctx: &mut BuiltinContext<'_>,
+    args: Vec<CekValue>,
+    fun: DefaultFunction,
+    f: impl FnOnce(&[u8], &[u8]) -> bool,
+) -> Result<CekValue, MachineError> {
+    let [a, b] = take_n(args)?;
+    let sem = ctx.semantics();
+    let x = unlift_bytestring_for_sem(&a, sem)?;
+    let y = unlift_bytestring_for_sem(&b, sem)?;
+    let cost = ctx.builtin_costs().eval_two_lazy(fun, x, y);
+    spend_cost(ctx, fun, cost)?;
+    Ok(CekValue::bool(f(x, y)))
+}
+
+#[inline]
+fn str_bool_binop(
+    ctx: &mut BuiltinContext<'_>,
+    args: Vec<CekValue>,
+    fun: DefaultFunction,
+    f: impl FnOnce(&str, &str) -> bool,
+) -> Result<CekValue, MachineError> {
+    let [a, b] = take_n(args)?;
+    let x = unlift_str(&a)?;
+    let y = unlift_str(&b)?;
+    let cost = if uses_text_byte_length(ctx.semantics()) {
+        ctx.builtin_costs()
+            .eval_two_lazy(fun, TextCostedByByteLength(x), TextCostedByByteLength(y))
+    } else {
+        ctx.builtin_costs().eval_two_lazy(fun, x, y)
+    };
+    spend_cost(ctx, fun, cost)?;
+    Ok(CekValue::bool(f(x, y)))
+}
+
 macro_rules! define_binops {
     ($( $name:ident => $helper:ident ( $fun:expr $(, $flag:literal)? , |$x:ident, $y:ident| $body:expr ) ),* $(,)?) => {
         $(
@@ -277,9 +336,9 @@ define_binops! {
         if r != IBig::ZERO && r.sign() != y.sign() { r + y } else { r }
     }),
     // `equalsInteger` intentionally does not enforce `CInteger` bounds in any variant.
-    equals_integer => int_binop(DefaultFunction::EqualsInteger, false, |x, y| Constant::Bool(x == y)),
-    less_than_integer => int_binop(DefaultFunction::LessThanInteger, true, |x, y| Constant::Bool(x < y)),
-    less_than_equals_integer => int_binop(DefaultFunction::LessThanEqualsInteger, true, |x, y| Constant::Bool(x <= y)),
+    equals_integer => int_bool_binop(DefaultFunction::EqualsInteger, false, |x, y| x == y),
+    less_than_integer => int_bool_binop(DefaultFunction::LessThanInteger, true, |x, y| x < y),
+    less_than_equals_integer => int_bool_binop(DefaultFunction::LessThanEqualsInteger, true, |x, y| x <= y),
     // Bytestrings
     append_bytestring => bs_binop(DefaultFunction::AppendByteString, |x, y| {
         let mut out = Vec::with_capacity(x.len().saturating_add(y.len()));
@@ -287,9 +346,9 @@ define_binops! {
         out.extend_from_slice(y);
         Constant::ByteString(out)
     }),
-    equals_bytestring => bs_binop(DefaultFunction::EqualsByteString, |x, y| Constant::Bool(x == y)),
-    less_than_bytestring => bs_binop(DefaultFunction::LessThanByteString, |x, y| Constant::Bool(x < y)),
-    less_than_equals_bytestring => bs_binop(DefaultFunction::LessThanEqualsByteString, |x, y| Constant::Bool(x <= y)),
+    equals_bytestring => bs_bool_binop(DefaultFunction::EqualsByteString, |x, y| x == y),
+    less_than_bytestring => bs_bool_binop(DefaultFunction::LessThanByteString, |x, y| x < y),
+    less_than_equals_bytestring => bs_bool_binop(DefaultFunction::LessThanEqualsByteString, |x, y| x <= y),
     // Strings
     append_string => str_binop(DefaultFunction::AppendString, |x, y| {
         let mut out = String::with_capacity(x.len().saturating_add(y.len()));
@@ -297,7 +356,7 @@ define_binops! {
         out.push_str(y);
         Constant::String(out)
     }),
-    equals_string => str_binop(DefaultFunction::EqualsString, |x, y| Constant::Bool(x == y)),
+    equals_string => str_bool_binop(DefaultFunction::EqualsString, |x, y| x == y),
 }
 
 pub(super) fn cons_bytestring(
