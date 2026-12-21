@@ -16,7 +16,8 @@ use pallas_codec::minicbor::{self, data::Type as CborType};
 use pallas_primitives::PlutusData;
 
 use super::{
-    Constant, ConstantList, DefaultFunction, Language, Program, ProtocolVersion, Term, Type, Value,
+    Constant, ConstantArray, ConstantList, Data, DefaultFunction, Language, Program,
+    ProtocolVersion, Term, Type, Value,
 };
 
 /// Maximum number of 4-bit tags in a constant's type header accepted by ledger
@@ -778,7 +779,7 @@ enum ConstFrame<'a> {
     },
     Array {
         elem_ty: &'a Arc<Type>,
-        items: Vec<Constant>,
+        items: Vec<Arc<Constant>>,
     },
     PairFst {
         snd_ty: &'a Arc<Type>,
@@ -832,7 +833,7 @@ fn decode_constant(d: &mut Decoder<'_>, root_ty: &Arc<Type>) -> Result<Constant,
                     continue;
                 }
                 DecodedConst::Owned(if is_array {
-                    Constant::Array(Arc::clone(elem_ty), Vec::new())
+                    Constant::Array(Arc::clone(elem_ty), ConstantArray::new())
                 } else {
                     Constant::List(Arc::clone(elem_ty), ConstantList::new())
                 })
@@ -865,13 +866,16 @@ fn decode_constant(d: &mut Decoder<'_>, root_ty: &Arc<Type>) -> Result<Constant,
                     value = DecodedConst::Owned(Constant::List(Arc::clone(elem_ty), items));
                 }
                 Some(ConstFrame::Array { elem_ty, mut items }) => {
-                    items.push(value.into_constant());
+                    items.push(value.into_arc());
                     if d.bit()? {
                         frames.push(ConstFrame::Array { elem_ty, items });
                         cur_ty = elem_ty;
                         break;
                     }
-                    value = DecodedConst::Owned(Constant::Array(Arc::clone(elem_ty), items));
+                    value = DecodedConst::Owned(Constant::Array(
+                        Arc::clone(elem_ty),
+                        ConstantArray::from(items),
+                    ));
                 }
                 Some(ConstFrame::PairFst { snd_ty }) => {
                     frames.push(ConstFrame::PairSnd {
@@ -898,12 +902,13 @@ fn decode_plutus_data(bytes: &[u8]) -> Result<Constant, DecodeError> {
             DecodeError::InvalidPlutusData(message)
         }
     })?;
-    // Wrap in `Constant::Data` before validation so any error path drops deep
-    // `PlutusData` iteratively via `Constant::drop`.
+    // Guard `PlutusData` so any validation error drops deep trees iteratively.
     let consumed = &bytes[..decoder.position()];
-    let constant = Constant::Data(data);
+    let guard = super::data::PlutusDataGuard::new(data);
     validate_plutus_data_cbor(consumed)?;
-    Ok(constant)
+    let data = Data::try_from(guard.into_inner())
+        .map_err(|err| DecodeError::InvalidPlutusData(err.to_string()))?;
+    Ok(Constant::Data(data))
 }
 
 fn read_cbor_head(bytes: &[u8], pos: usize) -> Result<(u8, u8, u64, usize), DecodeError> {

@@ -9,6 +9,7 @@ mod crypto;
 use crate::uplc::DefaultFunction;
 use crate::uplc::cost::{BuiltinCosts, CostModel, ExBudget, SemanticsVariant};
 
+use super::collections;
 use super::{BudgetTracker, CekValue, MachineError};
 
 /// Execution context passed to every built-in function implementation.
@@ -50,6 +51,11 @@ impl<'a> BuiltinContext<'a> {
     /// [`MachineError::OutOfBudget`] if either counter drops below zero.
     pub fn spend(&mut self, cost: ExBudget) -> Result<(), MachineError> {
         self.budget.spend(cost)
+    }
+
+    #[inline]
+    pub(super) fn restricting_remaining(&self) -> Option<(i128, i128)> {
+        self.budget.restricting_remaining()
     }
 
     /// Appends a message to the script's trace log.
@@ -112,32 +118,32 @@ pub const BUILTIN_TABLE: BuiltinTable = [
     basic::choose_unit,
     basic::trace,
     // Batch 1: Pairs (29..=30)
-    unimplemented_builtin::<{ DefaultFunction::FstPair as u8 }>,
-    unimplemented_builtin::<{ DefaultFunction::SndPair as u8 }>,
+    collections::fst_pair,
+    collections::snd_pair,
     // Batch 1: Lists (31..=35)
-    unimplemented_builtin::<{ DefaultFunction::ChooseList as u8 }>,
-    unimplemented_builtin::<{ DefaultFunction::MkCons as u8 }>,
-    unimplemented_builtin::<{ DefaultFunction::HeadList as u8 }>,
-    unimplemented_builtin::<{ DefaultFunction::TailList as u8 }>,
-    unimplemented_builtin::<{ DefaultFunction::NullList as u8 }>,
+    collections::choose_list,
+    collections::mk_cons,
+    collections::head_list,
+    collections::tail_list,
+    collections::null_list,
     // Batch 1: Data (36..=50)
-    unimplemented_builtin::<{ DefaultFunction::ChooseData as u8 }>,
-    unimplemented_builtin::<{ DefaultFunction::ConstrData as u8 }>,
-    unimplemented_builtin::<{ DefaultFunction::MapData as u8 }>,
-    unimplemented_builtin::<{ DefaultFunction::ListData as u8 }>,
-    unimplemented_builtin::<{ DefaultFunction::IData as u8 }>,
-    unimplemented_builtin::<{ DefaultFunction::BData as u8 }>,
-    unimplemented_builtin::<{ DefaultFunction::UnConstrData as u8 }>,
-    unimplemented_builtin::<{ DefaultFunction::UnMapData as u8 }>,
-    unimplemented_builtin::<{ DefaultFunction::UnListData as u8 }>,
-    unimplemented_builtin::<{ DefaultFunction::UnIData as u8 }>,
-    unimplemented_builtin::<{ DefaultFunction::UnBData as u8 }>,
-    unimplemented_builtin::<{ DefaultFunction::EqualsData as u8 }>,
-    unimplemented_builtin::<{ DefaultFunction::MkPairData as u8 }>,
-    unimplemented_builtin::<{ DefaultFunction::MkNilData as u8 }>,
-    unimplemented_builtin::<{ DefaultFunction::MkNilPairData as u8 }>,
+    collections::choose_data,
+    collections::constr_data,
+    collections::map_data,
+    collections::list_data,
+    collections::i_data,
+    collections::b_data,
+    collections::un_constr_data,
+    collections::un_map_data,
+    collections::un_list_data,
+    collections::un_i_data,
+    collections::un_b_data,
+    collections::equals_data,
+    collections::mk_pair_data,
+    collections::mk_nil_data,
+    collections::mk_nil_pair_data,
     // Batch 2 (51)
-    unimplemented_builtin::<{ DefaultFunction::SerialiseData as u8 }>,
+    collections::serialise_data,
     // Batch 3: Secp256k1 (52..=53)
     crypto::verify_ecdsa_secp256k1_signature,
     crypto::verify_schnorr_secp256k1_signature,
@@ -181,10 +187,10 @@ pub const BUILTIN_TABLE: BuiltinTable = [
     crypto::ripemd_160,
     // Batch 6: ExpMod, DropList, Arrays, BLS MSM, Values (87..=100)
     super::bitwise::exp_mod_integer,
-    unimplemented_builtin::<{ DefaultFunction::DropList as u8 }>,
-    unimplemented_builtin::<{ DefaultFunction::LengthOfArray as u8 }>,
-    unimplemented_builtin::<{ DefaultFunction::ListToArray as u8 }>,
-    unimplemented_builtin::<{ DefaultFunction::IndexArray as u8 }>,
+    collections::drop_list,
+    collections::length_of_array,
+    collections::list_to_array,
+    collections::index_array,
     unimplemented_builtin::<{ DefaultFunction::Bls12_381G1MultiScalarMul as u8 }>,
     unimplemented_builtin::<{ DefaultFunction::Bls12_381G2MultiScalarMul as u8 }>,
     unimplemented_builtin::<{ DefaultFunction::InsertCoin as u8 }>,
@@ -195,7 +201,7 @@ pub const BUILTIN_TABLE: BuiltinTable = [
     unimplemented_builtin::<{ DefaultFunction::UnValueData as u8 }>,
     unimplemented_builtin::<{ DefaultFunction::ScaleValue as u8 }>,
     // Batch 7: MultiIndexArray and Value policy operations (101..=105)
-    unimplemented_builtin::<{ DefaultFunction::MultiIndexArray as u8 }>,
+    collections::multi_index_array,
     unimplemented_builtin::<{ DefaultFunction::Policies as u8 }>,
     unimplemented_builtin::<{ DefaultFunction::AssetCount as u8 }>,
     unimplemented_builtin::<{ DefaultFunction::KeepPolicies as u8 }>,
