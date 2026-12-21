@@ -472,24 +472,53 @@ fn eval_tx_respects_max_tx_ex_units() {
     let (tx_cbor, utxos) = conway4_fixture();
     let tx = MultiEraTx::decode(&tx_cbor).unwrap();
 
-    let tight_pparams = conway_pparams(
-        (9, 0),
-        CostModels {
-            plutus_v1: None,
-            plutus_v2: None,
-            plutus_v3: Some(CONWAY_V3_COST_MODEL.to_vec()),
-            unknown: BTreeMap::new(),
-        },
-        ExUnits {
-            mem: 1_000,
-            steps: 100_000,
-        },
-    );
+    // conway4 spends mem=19_728, steps=6_218_182 under CONWAY_V3_COST_MODEL;
+    // constrain both together and each limit alone so neither can be ignored.
+    let cases = [
+        (
+            "both tight",
+            ExUnits {
+                mem: 1_000,
+                steps: 100_000,
+            },
+        ),
+        (
+            "cpu only",
+            ExUnits {
+                mem: 14_000_000,
+                steps: 100_000,
+            },
+        ),
+        (
+            "mem only",
+            ExUnits {
+                mem: 1_000,
+                steps: 10_000_000_000,
+            },
+        ),
+    ];
 
-    let report = eval_tx(&tx, &tight_pparams, &utxos, &SlotConfig::default()).unwrap();
-    assert_eq!(report.len(), 1);
-    assert!(!report[0].success);
-    assert!(report[0].failure_message.is_some());
+    for (label, max_tx_ex_units) in cases {
+        let tight_pparams = conway_pparams(
+            (9, 0),
+            CostModels {
+                plutus_v1: None,
+                plutus_v2: None,
+                plutus_v3: Some(CONWAY_V3_COST_MODEL.to_vec()),
+                unknown: BTreeMap::new(),
+            },
+            max_tx_ex_units,
+        );
+
+        let report = eval_tx(&tx, &tight_pparams, &utxos, &SlotConfig::default()).unwrap();
+        assert_eq!(report.len(), 1, "{label}");
+        assert!(!report[0].success, "{label}: {report:#?}");
+        assert_eq!(
+            report[0].failure_message.as_deref(),
+            Some("execution budget exhausted"),
+            "{label}: {report:#?}"
+        );
+    }
 }
 
 #[test]

@@ -1,3 +1,4 @@
+use pallas_codec::minicbor;
 use pallas_plutus::uplc::{
     Constant, CostModel, Data, ExBudget, Language as PlutusLanguage, ProtocolVersion,
     decode_script,
@@ -53,6 +54,9 @@ pub(crate) fn eval_script(
         ScriptInvocation::V2 { script, .. } => (Language::PlutusV2, *script),
         ScriptInvocation::V3 { script, .. } => (Language::PlutusV3, *script),
     };
+
+    // Validate the CBOR byte-string envelope first to keep v1 Error::DecodeError.
+    let _: &minicbor::bytes::ByteSlice = minicbor::decode(script_bytes)?;
 
     let mut program = decode_script(script_bytes, map_language(&language), protocol)
         .map_err(Error::flat_decode)?;
@@ -123,7 +127,7 @@ fn budget_to_ex_units(budget: ExBudget) -> ExUnits {
 
 #[cfg(test)]
 mod tests {
-    use pallas_codec::{minicbor, utils::Int};
+    use pallas_codec::utils::Int;
     use pallas_primitives::{BigInt, Constr, PlutusScript};
 
     use crate::phase2::data::Data as LedgerData;
@@ -202,7 +206,7 @@ mod tests {
         )
         .unwrap_err();
 
-        assert!(matches!(err, Error::FlatDecode(_)), "got {err:?}");
+        assert!(matches!(err, Error::DecodeError(_)), "got {err:?}");
     }
 
     #[test]
@@ -223,7 +227,7 @@ mod tests {
         )
         .unwrap_err();
 
-        assert!(matches!(err, Error::FlatDecode(_)), "got {err:?}");
+        assert!(matches!(err, Error::DecodeError(_)), "got {err:?}");
     }
 
     #[test]

@@ -194,3 +194,18 @@ jobs:
         with:
           crate: ${{ matrix.crate }}
           base: ${{ github.event.pull_request.base.sha }}
+
+  public-api-phase2:
+    name: API compatibility (public-api, pallas-validate/phase2)
+    if: github.event_name == 'pull_request' && github.base_ref == 'main'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          submodules: true
+      - uses: ./.github/actions/public-api-diff
+        with:
+          crate: pallas-validate
+          base: ${{ github.event.pull_request.base.sha }}
+          features: phase2
