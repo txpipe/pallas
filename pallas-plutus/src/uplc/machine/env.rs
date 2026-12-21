@@ -36,6 +36,11 @@ impl Env {
 
     /// Extends this environment with a new innermost binding (de Bruijn index `1`).
     pub fn cons(&self, value: CekValue) -> Self {
+        self.clone().into_cons(value)
+    }
+
+    /// Extends this environment by consuming it, avoiding a root refcount increment.
+    pub(super) fn into_cons(self, value: CekValue) -> Self {
         if let Some(first) = &self.0
             && let Some(second) = &first.next.0
             && first.size == second.size
@@ -58,7 +63,7 @@ impl Env {
                 value,
                 children: None,
             }),
-            next: self.clone(),
+            next: self,
         })))
     }
 
@@ -161,18 +166,51 @@ fn drain_work(mut work: Vec<DropWork>) {
 
 impl Drop for Env {
     fn drop(&mut self) {
-        if let Some(node) = self.0.take() {
-            let mut work = Vec::new();
-            release_node(node, &mut work);
-            drain_work(work);
+        let mut cur = self.0.take();
+        while let Some(node) = cur {
+            let Some(EnvNode { tree, mut next, .. }) = Arc::into_inner(node) else {
+                return;
+            };
+            let next_node = next.0.take();
+            match Arc::into_inner(tree) {
+                None => cur = next_node,
+                Some(EnvTree {
+                    value,
+                    children: None,
+                }) if matches!(value, CekValue::Constant(_)) => {
+                    drop(value);
+                    cur = next_node;
+                }
+                Some(EnvTree {
+                    mut value,
+                    children,
+                }) => {
+                    let mut work = Vec::new();
+                    if let Some(nn) = next_node {
+                        work.push(DropWork::Node(nn));
+                    }
+                    detach_value(&mut value, &mut work);
+                    if let Some((left, right)) = children {
+                        work.push(DropWork::Tree(right));
+                        work.push(DropWork::Tree(left));
+                    }
+                    drain_work(work);
+                    return;
+                }
+            }
         }
     }
 }
 
 impl Drop for CekValue {
     fn drop(&mut self) {
+        if matches!(self, CekValue::Constant(_)) {
+            return;
+        }
         let mut work = Vec::new();
         detach_value(self, &mut work);
-        drain_work(work);
+        if !work.is_empty() {
+            drain_work(work);
+        }
     }
 }

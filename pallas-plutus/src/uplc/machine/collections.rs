@@ -174,10 +174,10 @@ fn as_list(c: &Constant) -> &ConstantList {
 }
 
 fn data_ty() -> Arc<Type> {
-    Arc::new(Type::Data)
+    Type::data_arc()
 }
 fn pair_data_ty() -> Arc<Type> {
-    Arc::new(Type::Pair(data_ty(), data_ty()))
+    Type::pair_data_arc()
 }
 
 fn constant_has_type(constant: &Constant, expected: &Type) -> bool {
@@ -293,7 +293,7 @@ pub(super) fn null_list(ctx: &mut BuiltinContext<'_>, args: Vec<CekValue>) -> Bu
     let list = unlift_const(l)?;
     charge_one(ctx, F::NullList, list.as_ref())?;
     match list.as_ref() {
-        Constant::List(_, items) => Ok(CekValue::constant(Constant::Bool(items.is_empty()))),
+        Constant::List(_, items) => Ok(CekValue::bool(items.is_empty())),
         _ => Err(unlift_err("expected a list")),
     }
 }
@@ -568,7 +568,7 @@ pub(super) fn equals_data(ctx: &mut BuiltinContext<'_>, args: Vec<CekValue>) -> 
     let b = unlift_data(b_val)?;
     let (da, db) = (as_data(&a), as_data(&b));
     charge_two(ctx, F::EqualsData, da, db)?;
-    Ok(CekValue::constant(Constant::Bool(da == db)))
+    Ok(CekValue::bool(da == db))
 }
 
 pub(super) fn mk_pair_data(ctx: &mut BuiltinContext<'_>, args: Vec<CekValue>) -> BuiltinResult {

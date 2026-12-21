@@ -20,6 +20,11 @@ pallas-primitives.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
+criterion = "0.8"
 flate2 = "1"
 proptest.workspace = true
 tar = "0.4"
+
+[[bench]]
+name = "eval"
+harness = false
