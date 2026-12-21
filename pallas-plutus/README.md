@@ -14,6 +14,25 @@ cryptographic libraries.
 - `uplc` — Untyped Plutus Core syntax (`Program`, `Term`, `Constant`, `Type`, `DefaultFunction`)
   together with `Language` and `ProtocolVersion`.
 
+## Limits and stack safety
+
+Decoding, scope checking, CEK evaluation, discharging, `Data` equality and canonical CBOR
+serialisation, and dropping of `Term`, `Type`, `Constant`, `Data`, `CekValue`, and `Env` are
+iterative and use heap-backed stacks rather than native call-stack recursion per nesting level.
+Deeply nested terms and constants are tested on a 2 MiB thread stack.
+
+Ledger script decoding (`uplc::flat::decode_script` and `uplc::flat::decode_program`) enforces:
+
+- **Maximum Plutus `Data` nesting:** `pallas_codec::tree::MAX_DECODE_DEPTH` (`16,384` enclosing
+  nodes; up to `16,383` nested container levels are accepted, and deeper payloads return
+  `DecodeError::TooDeep`).
+- **Maximum constant type header size:** `MAX_TYPE_HEADER_SIZE` (`32` 4-bit tags per header).
+- **Maximum `constr` field count:** `MAX_CONSTR_FIELDS` (`1,024` fields per `constr` term).
+- **Maximum `Data` CBOR byte-string / chunk / bignum length:** `64` bytes.
+
+Evaluation in restricting budget mode charges machine step costs in batches of
+`uplc::machine::DEFAULT_SLIPPAGE` (`200`) steps.
+
 ## Contributor sources
 
 See [`SOURCES.md`](SOURCES.md) for the specification, CIPs, and reference files that contributions to
