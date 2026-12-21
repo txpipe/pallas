@@ -14,7 +14,6 @@ use pallas_plutus::uplc::{CostModel, DefaultFunction, ExBudget, MachineError, Pr
 /// groups land.
 const PENDING: &[&str] = &[
     // builtin/semantics folders
-    "builtin/semantics/andByteString",
     "builtin/semantics/assetCount",
     "builtin/semantics/bls12_381-cardano-crypto-tests",
     "builtin/semantics/bls12_381_G1_add",
@@ -34,29 +33,16 @@ const PENDING: &[&str] = &[
     "builtin/semantics/bls12_381_G2_scalarMul",
     "builtin/semantics/bls12_381_G2_uncompress",
     "builtin/semantics/bls12_381_millerLoop",
-    "builtin/semantics/byteStringToInteger",
-    "builtin/semantics/complementByteString",
-    "builtin/semantics/countSetBits",
     "builtin/semantics/dropPolicies",
-    "builtin/semantics/expModInteger",
-    "builtin/semantics/findFirstSetBit",
     "builtin/semantics/insertCoin",
-    "builtin/semantics/integerToByteString",
     "builtin/semantics/keepPolicies",
     "builtin/semantics/lookupCoin",
-    "builtin/semantics/orByteString",
     "builtin/semantics/policies",
-    "builtin/semantics/readBit",
-    "builtin/semantics/replicateByte",
-    "builtin/semantics/rotateByteString",
     "builtin/semantics/scaleValue",
-    "builtin/semantics/shiftByteString",
     "builtin/semantics/unValueData",
     "builtin/semantics/unionValue",
     "builtin/semantics/valueContains",
     "builtin/semantics/valueData",
-    "builtin/semantics/writeBits",
-    "builtin/semantics/xorByteString",
 ];
 
 fn matches_pending_entry(case_name: &str, entry: &str) -> bool {
