@@ -934,7 +934,8 @@ fn apply_data_wraps_program_in_left_associative_applications() {
 fn builtin_table_covers_every_default_function_and_seam_supports_costs_logs_and_variants() {
     assert_eq!(BUILTIN_TABLE.len(), DefaultFunction::ALL.len());
 
-    // Implemented entries validate/dispatch rather than returning BuiltinNotImplemented;
+    // Implemented entries validate/dispatch rather than returning BuiltinNotImplemented
+    // (bitwise/conversion/expMod slots reject ill-typed dummy arguments with UnliftingError);
     // remaining entries report BuiltinNotImplemented for their exact DefaultFunction.
     let costs = CostModel::unit();
     for &fun in DefaultFunction::ALL {
@@ -974,56 +975,82 @@ fn builtin_table_covers_every_default_function_and_seam_supports_costs_logs_and_
         let mut tracker = BudgetTracker::new(&costs.machine, ExBudget::MAX, DEFAULT_SLIPPAGE);
         let mut logs = Vec::new();
         let mut ctx = BuiltinContext::new(&costs, &mut tracker, &mut logs);
-        let err = lookup_builtin(fun)(&mut ctx, Vec::new()).unwrap_err();
-        if matches!(
+        let is_bitwise = matches!(
             fun,
-            DefaultFunction::Sha2_256
-                | DefaultFunction::Sha3_256
-                | DefaultFunction::Blake2b224
-                | DefaultFunction::Blake2b256
-                | DefaultFunction::Keccak256
-                | DefaultFunction::Ripemd160
-                | DefaultFunction::VerifyEd25519Signature
-                | DefaultFunction::VerifyEcdsaSecp256k1Signature
-                | DefaultFunction::VerifySchnorrSecp256k1Signature
-        ) {
-            match err {
-                MachineError::UnliftingError(msg) => assert!(
-                    msg.contains(fun.name()),
-                    "slot mismatch for {fun}: got {msg:?}"
-                ),
-                other => panic!("expected UnliftingError for {fun}, got {other:?}"),
-            }
-        } else if matches!(
-            fun,
-            DefaultFunction::InsertCoin
-                | DefaultFunction::LookupCoin
-                | DefaultFunction::UnionValue
-                | DefaultFunction::ValueContains
-                | DefaultFunction::ValueData
-                | DefaultFunction::UnValueData
-                | DefaultFunction::ScaleValue
-                | DefaultFunction::Policies
-                | DefaultFunction::AssetCount
-                | DefaultFunction::KeepPolicies
-                | DefaultFunction::DropPolicies
-        ) {
+            DefaultFunction::IntegerToByteString
+                | DefaultFunction::ByteStringToInteger
+                | DefaultFunction::AndByteString
+                | DefaultFunction::OrByteString
+                | DefaultFunction::XorByteString
+                | DefaultFunction::ComplementByteString
+                | DefaultFunction::ReadBit
+                | DefaultFunction::WriteBits
+                | DefaultFunction::ReplicateByte
+                | DefaultFunction::ShiftByteString
+                | DefaultFunction::RotateByteString
+                | DefaultFunction::CountSetBits
+                | DefaultFunction::FindFirstSetBit
+                | DefaultFunction::ExpModInteger
+        );
+        if is_bitwise {
+            let args = vec![CekValue::constant(Constant::Unit); fun.arity()];
+            let err = lookup_builtin(fun)(&mut ctx, args).unwrap_err();
             assert!(
                 matches!(err, MachineError::UnliftingError(_)),
-                "slot mismatch for {fun}: {err:?}"
-            );
-        } else if matches!(fun.tag(), 0..=17 | 22..=28) {
-            assert_ne!(
-                err,
-                MachineError::BuiltinNotImplemented(fun),
-                "expected implemented slot for {fun}"
+                "expected UnliftingError for implemented builtin {fun}, got {err:?}"
             );
         } else {
-            assert_eq!(
-                err,
-                MachineError::BuiltinNotImplemented(fun),
-                "slot mismatch for {fun}"
-            );
+            let err = lookup_builtin(fun)(&mut ctx, Vec::new()).unwrap_err();
+            if matches!(
+                fun,
+                DefaultFunction::Sha2_256
+                    | DefaultFunction::Sha3_256
+                    | DefaultFunction::Blake2b224
+                    | DefaultFunction::Blake2b256
+                    | DefaultFunction::Keccak256
+                    | DefaultFunction::Ripemd160
+                    | DefaultFunction::VerifyEd25519Signature
+                    | DefaultFunction::VerifyEcdsaSecp256k1Signature
+                    | DefaultFunction::VerifySchnorrSecp256k1Signature
+            ) {
+                match err {
+                    MachineError::UnliftingError(msg) => assert!(
+                        msg.contains(fun.name()),
+                        "slot mismatch for {fun}: got {msg:?}"
+                    ),
+                    other => panic!("expected UnliftingError for {fun}, got {other:?}"),
+                }
+            } else if matches!(
+                fun,
+                DefaultFunction::InsertCoin
+                    | DefaultFunction::LookupCoin
+                    | DefaultFunction::UnionValue
+                    | DefaultFunction::ValueContains
+                    | DefaultFunction::ValueData
+                    | DefaultFunction::UnValueData
+                    | DefaultFunction::ScaleValue
+                    | DefaultFunction::Policies
+                    | DefaultFunction::AssetCount
+                    | DefaultFunction::KeepPolicies
+                    | DefaultFunction::DropPolicies
+            ) {
+                assert!(
+                    matches!(err, MachineError::UnliftingError(_)),
+                    "slot mismatch for {fun}: {err:?}"
+                );
+            } else if matches!(fun.tag(), 0..=17 | 22..=28) {
+                assert_ne!(
+                    err,
+                    MachineError::BuiltinNotImplemented(fun),
+                    "expected implemented slot for {fun}"
+                );
+            } else {
+                assert_eq!(
+                    err,
+                    MachineError::BuiltinNotImplemented(fun),
+                    "slot mismatch for {fun}"
+                );
+            }
         }
     }
 
