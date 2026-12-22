@@ -583,3 +583,92 @@ fn eval_tx_reports_missing_v2_cost_model() {
         "got {err:?}"
     );
 }
+
+#[test]
+fn eval_tx_and_eval_redeemer_propagate_ledger_errors_and_lookup_table() {
+    let (tx_cbor, utxos) = conway4_fixture();
+    let tx = MultiEraTx::decode(&tx_cbor).unwrap();
+    let pparams = conway_pparams(
+        (9, 0),
+        CostModels {
+            plutus_v1: None,
+            plutus_v2: None,
+            plutus_v3: Some(CONWAY_V3_COST_MODEL.to_vec()),
+            unknown: BTreeMap::new(),
+        },
+        ExUnits {
+            mem: 14_000_000,
+            steps: 10_000_000_000,
+        },
+    );
+
+    // Missing resolved input propagates ResolvedInputNotFound through Error::from_ledger.
+    let err = eval_tx(&tx, &pparams, &UtxoMap::new(), &SlotConfig::default()).unwrap_err();
+    assert!(
+        matches!(err, Error::ResolvedInputNotFound(_)),
+        "got {err:?}"
+    );
+
+    let resolved: Vec<ResolvedInput<'_>> = utxos
+        .iter()
+        .map(|(txoref, eracbor)| ResolvedInput {
+            input: pallas_primitives::TransactionInput {
+                transaction_id: txoref.0,
+                index: txoref.1.into(),
+            },
+            output: minicbor::decode(&eracbor.1).unwrap(),
+        })
+        .collect();
+    let empty_table = DataLookupTable::from_transaction(&tx, &[]);
+    let redeemer = &tx.redeemers()[0];
+
+    // Empty lookup table fails with MissingRequiredScript, proving eval_redeemer
+    // forwards the caller-supplied DataLookupTable.
+    let err = eval_redeemer(
+        redeemer,
+        &tx,
+        &resolved,
+        &empty_table,
+        &SlotConfig::default(),
+        9,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, Error::MissingRequiredScript { .. }),
+        "got {err:?}"
+    );
+
+    // Setting zero_slot past the tx validity bound propagates SlotTooFarInThePast.
+    let mut bounded_tx: Tx = minicbor::decode(&tx_cbor).unwrap();
+    let mut body = (*bounded_tx.transaction_body).clone();
+    body.validity_interval_start = Some(1);
+    let body_cbor = minicbor::to_vec(&body).unwrap();
+    bounded_tx.transaction_body = minicbor::decode(&body_cbor).unwrap();
+    let bounded_tx_cbor = minicbor::to_vec(&bounded_tx).unwrap();
+    let bounded_multi_tx = MultiEraTx::decode(&bounded_tx_cbor).unwrap();
+    let bounded_table = DataLookupTable::from_transaction(&bounded_multi_tx, &resolved);
+    let bounded_redeemer = &bounded_multi_tx.redeemers()[0];
+    let future_slot_config = SlotConfig {
+        slot_length: 1000,
+        zero_slot: u64::MAX,
+        zero_time: 1596059091000,
+    };
+    let err = eval_redeemer_with_costs(
+        bounded_redeemer,
+        &bounded_multi_tx,
+        &resolved,
+        &bounded_table,
+        &future_slot_config,
+        &pparams,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            Error::SlotTooFarInThePast {
+                oldest_allowed: u64::MAX
+            }
+        ),
+        "got {err:?}"
+    );
+}

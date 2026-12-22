@@ -155,11 +155,33 @@ impl DataLookupTable {
         self.scripts.clone()
     }
 
-    pub(crate) fn drain_datums(&mut self, drain: impl FnMut(&mut PlutusData)) {
-        let mut drain = drain;
-        for datum in self.datum.values_mut() {
-            drain(datum);
-        }
+    pub(crate) fn to_ledger(&self) -> pallas_plutus::ledger::script_context::DataLookupTable {
+        let scripts = self
+            .scripts
+            .iter()
+            .map(|(hash, version)| {
+                let mapped = match version {
+                    ScriptVersion::Native(s) => {
+                        pallas_plutus::ledger::script_context::ScriptVersion::Native(s.clone())
+                    }
+                    ScriptVersion::V1(s) => {
+                        pallas_plutus::ledger::script_context::ScriptVersion::V1(s.clone())
+                    }
+                    ScriptVersion::V2(s) => {
+                        pallas_plutus::ledger::script_context::ScriptVersion::V2(s.clone())
+                    }
+                    ScriptVersion::V3(s) => {
+                        pallas_plutus::ledger::script_context::ScriptVersion::V3(s.clone())
+                    }
+                };
+                (*hash, mapped)
+            })
+            .collect();
+
+        pallas_plutus::ledger::script_context::DataLookupTable::from_parts(
+            self.datum.clone(),
+            scripts,
+        )
     }
 }
 
