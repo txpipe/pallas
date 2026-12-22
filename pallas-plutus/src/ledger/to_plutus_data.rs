@@ -658,19 +658,23 @@ impl ToPlutusData for WithPartialCertificates<'_, Vec<Certificate>> {
 impl ToPlutusData for WithPartialCertificates<'_, Certificate> {
     fn to_plutus_data(&self) -> PlutusData {
         match self.0 {
-            Certificate::StakeRegistration(stake_credential) => {
-                wrap_with_constr(0, stake_credential.to_plutus_data())
-            }
+            Certificate::StakeRegistration(stake_credential)
+            | Certificate::Reg(stake_credential, _) => wrap_with_constr(
+                0,
+                WithWrappedStakeCredential(stake_credential).to_plutus_data(),
+            ),
 
-            Certificate::StakeDeregistration(stake_credential) => {
-                wrap_with_constr(1, stake_credential.to_plutus_data())
-            }
+            Certificate::StakeDeregistration(stake_credential)
+            | Certificate::UnReg(stake_credential, _) => wrap_with_constr(
+                1,
+                WithWrappedStakeCredential(stake_credential).to_plutus_data(),
+            ),
 
             Certificate::StakeDelegation(stake_credential, pool_keyhash) => {
                 wrap_multiple_with_constr(
                     2,
                     vec![
-                        stake_credential.to_plutus_data(),
+                        WithWrappedStakeCredential(stake_credential).to_plutus_data(),
                         pool_keyhash.to_plutus_data(),
                     ],
                 )
@@ -1559,6 +1563,54 @@ mod tests {
         assert_eq!(
             script.to_plutus_data(),
             Hasher::<224>::hash_tagged(&[0x82, 0x05, 0x00], 0).to_plutus_data()
+        );
+    }
+
+    #[test]
+    fn partial_certificates_wrap_stake_credential_in_staking_hash() {
+        let cred = StakeCredential::ScriptHash(Hash::new([0x42; 28]));
+        let pool = Hash::new([0x99; 28]);
+        let wrapped = WithWrappedStakeCredential(&cred).to_plutus_data();
+        assert_eq!(wrapped, wrap_with_constr(0, cred.to_plutus_data()));
+
+        for (cert, tag, expected_fields) in [
+            (
+                Certificate::StakeRegistration(cred.clone()),
+                0,
+                vec![wrapped.clone()],
+            ),
+            (
+                Certificate::Reg(cred.clone(), 2_000_000),
+                0,
+                vec![wrapped.clone()],
+            ),
+            (
+                Certificate::StakeDeregistration(cred.clone()),
+                1,
+                vec![wrapped.clone()],
+            ),
+            (
+                Certificate::UnReg(cred.clone(), 2_000_000),
+                1,
+                vec![wrapped.clone()],
+            ),
+            (
+                Certificate::StakeDelegation(cred.clone(), pool),
+                2,
+                vec![wrapped, pool.to_plutus_data()],
+            ),
+        ] {
+            assert_eq!(
+                WithPartialCertificates(&cert).to_plutus_data(),
+                wrap_multiple_with_constr(tag, expected_fields),
+                "cert={cert:?}"
+            );
+        }
+
+        // Rewarding purpose wraps the credential the same way.
+        assert_eq!(
+            WithWrappedTransactionId(&ScriptPurpose::Rewarding(cred.clone())).to_plutus_data(),
+            wrap_with_constr(2, WithWrappedStakeCredential(&cred).to_plutus_data())
         );
     }
 }

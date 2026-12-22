@@ -191,11 +191,13 @@ impl TxInfoV1<'_> {
         utxos: &'a [ResolvedInput<'a>],
         slot_config: &SlotConfig,
     ) -> Result<TxInfo<'a>, Error> {
-        if tx.transaction_body.reference_inputs.is_some() {
-            return Err(Error::ScriptAndInputRefNotAllowed);
-        }
-
         let inputs = get_tx_in_info_v1(&tx.transaction_body.inputs, utxos)?;
+        if let Some(refs) = &tx.transaction_body.reference_inputs {
+            let _ = get_tx_in_info_v1(&refs[..], utxos)?;
+        }
+        for output in &tx.transaction_body.outputs[..] {
+            validate_tx_out_v1(output)?;
+        }
         let certificates = get_certificates_info(&tx.transaction_body.certificates);
         let withdrawals =
             KeyValuePairs::from(get_withdrawals_info(&tx.transaction_body.withdrawals));
@@ -481,6 +483,32 @@ impl Default for SlotConfig {
 
 // --------------------- Translations
 
+fn validate_tx_out_v1(output: &TransactionOutput) -> Result<(), Error> {
+    let address = Address::from_bytes(match output {
+        TransactionOutput::Legacy(output) => output.address.as_ref(),
+        TransactionOutput::PostAlonzo(output) => output.address.as_ref(),
+    })
+    .unwrap();
+
+    match address {
+        Address::Byron(_) => {
+            return Err(Error::ByronAddressNotAllowed);
+        }
+        Address::Stake(_) => {
+            return Err(Error::NoPaymentCredential);
+        }
+        _ => {}
+    };
+
+    if let TransactionOutput::PostAlonzo(output) = output
+        && let Some(DatumOption::Data(_)) = output.datum_option.as_deref()
+    {
+        return Err(Error::InlineDatumNotAllowed);
+    }
+
+    Ok(())
+}
+
 pub fn get_tx_in_info_v1<'a>(
     inputs: &[TransactionInput],
     utxos: &'a [ResolvedInput<'a>],
@@ -493,36 +521,7 @@ pub fn get_tx_in_info_v1<'a>(
                 Some(resolved) => resolved,
                 None => return Err(Error::ResolvedInputNotFound(input.clone())),
             };
-            let address = Address::from_bytes(match &utxo.output {
-                TransactionOutput::Legacy(output) => output.address.as_ref(),
-                TransactionOutput::PostAlonzo(output) => output.address.as_ref(),
-            })
-            .unwrap();
-
-            match address {
-                Address::Byron(_) => {
-                    return Err(Error::ByronAddressNotAllowed);
-                }
-                Address::Stake(_) => {
-                    return Err(Error::NoPaymentCredential);
-                }
-                _ => {}
-            };
-
-            match &utxo.output {
-                TransactionOutput::Legacy(_) => {}
-                TransactionOutput::PostAlonzo(output) => {
-                    if let Some(DatumOption::Data(_)) =
-                        output.datum_option.clone().map(|x| x.unwrap())
-                    {
-                        return Err(Error::InlineDatumNotAllowed);
-                    }
-
-                    if output.script_ref.is_some() {
-                        return Err(Error::ScriptAndInputRefNotAllowed);
-                    }
-                }
-            }
+            validate_tx_out_v1(&utxo.output)?;
 
             Ok(TxInInfo {
                 out_ref: utxo.input.clone(),
@@ -673,7 +672,8 @@ pub fn get_data_info(witness_set: &WitnessSet) -> Vec<(DatumHash, PlutusData)> {
         .map(|s| {
             s.iter()
                 .map(|d| (d.original_hash(), d.clone().unwrap()))
-                .sorted()
+                .collect::<BTreeMap<_, _>>()
+                .into_iter()
                 .collect()
         })
         .unwrap_or_default()
@@ -875,7 +875,8 @@ pub fn find_script(
             .get(redeemer.index as usize)
             .ok_or(Error::MissingScriptForRedeemer)
             .and_then(|cert| match cert {
-                Certificate::StakeDeregistration(stake_credential)
+                Certificate::Reg(stake_credential, _)
+                | Certificate::StakeDeregistration(stake_credential)
                 | Certificate::UnReg(stake_credential, _)
                 | Certificate::VoteDeleg(stake_credential, _)
                 | Certificate::VoteRegDeleg(stake_credential, _, _)
@@ -893,7 +894,6 @@ pub fn find_script(
                 },
                 Certificate::StakeRegistration { .. }
                 | Certificate::PoolRetirement { .. }
-                | Certificate::Reg { .. }
                 | Certificate::PoolRegistration { .. } => Err(Error::UnsupportedCertificateType),
             })
             .and_then(lookup_script),
@@ -967,15 +967,20 @@ pub fn from_alonzo_value(value: &alonzo::Value) -> Value {
             for (policy_id, tokens) in assets.iter() {
                 let mut inner_btree = BTreeMap::new();
                 for (asset_name, quantity) in tokens.iter() {
-                    inner_btree.insert(
-                        asset_name.clone(),
-                        (*quantity).try_into().expect("0 Ada in output value?"),
-                    );
+                    if let Ok(positive) = PositiveCoin::try_from(*quantity) {
+                        inner_btree.insert(asset_name.clone(), positive);
+                    }
                 }
-                ma_btree.insert(*policy_id, inner_btree);
+                if !inner_btree.is_empty() {
+                    ma_btree.insert(*policy_id, inner_btree);
+                }
             }
 
-            Value::Multiasset(*coin, ma_btree)
+            if ma_btree.is_empty() {
+                Value::Coin(*coin)
+            } else {
+                Value::Multiasset(*coin, ma_btree)
+            }
         }
     }
 }
@@ -1283,5 +1288,318 @@ mod tests {
             vec![no_bytes],
             "a script built in code holds no original bytes"
         );
+    }
+
+    use super::{
+        Certificate, DatumOption, Error, RedeemerTag, ScriptVersion, SlotConfig, StakeCredential,
+        TxInfoV1, find_script, from_alonzo_value, get_data_info,
+    };
+    use pallas_codec::minicbor;
+    use pallas_codec::utils::{Bytes, PositiveCoin};
+    use pallas_primitives::{
+        ExUnits, PlutusData, alonzo,
+        conway::{BigInt, PlutusScript, Redeemer as ConwayRedeemer, Redeemers, Tx, WitnessSet},
+    };
+    use pallas_traverse::OriginalHash;
+    use std::collections::{BTreeMap, HashMap};
+
+    const EMPTY_CONWAY_TX_CBOR: [u8; 11] = [
+        0x84, // tx
+        0xa3, 0x00, 0x80, 0x01, 0x80, 0x02, 0x00, // body: inputs, outputs, fee
+        0xa0, // empty witness set
+        0xf5, 0xf6, // valid, no aux
+    ];
+
+    fn shelley_payment_address() -> Bytes {
+        let mut addr = vec![0x61];
+        addr.extend_from_slice(&[0xaa; 28]);
+        addr.into()
+    }
+
+    fn byron_address() -> Bytes {
+        // Minimal valid Byron address bytes accepted by pallas-addresses.
+        hex::decode(
+            "82d818582183581c00000000000000000000000000000000000000000000000000000000a0001a81462e8e",
+        )
+        .unwrap()
+        .into()
+    }
+
+    fn empty_conway_tx() -> Tx<'static> {
+        minicbor::decode(&EMPTY_CONWAY_TX_CBOR[..11]).unwrap()
+    }
+
+    #[test]
+    fn tx_info_v1_allows_reference_inputs_and_script_refs_but_rejects_inline_datums_and_byron() {
+        let script = PlutusScript::<1>(Bytes::from(vec![0x01, 0x00, 0x00, 0x20]));
+        let script_ref = Some(CborWrap(ScriptRef::PlutusV1Script(script)));
+        let spent_in = TransactionInput {
+            transaction_id: Hash::new([1; 32]),
+            index: 0,
+        };
+        let ref_in = TransactionInput {
+            transaction_id: Hash::new([2; 32]),
+            index: 0,
+        };
+
+        fn make_utxo<'a>(
+            input: &TransactionInput,
+            address: Bytes,
+            datum_option: Option<KeepRaw<'a, DatumOption<'a>>>,
+            sref: Option<CborWrap<ScriptRef<'a>>>,
+        ) -> ResolvedInput<'a> {
+            let out = TransactionOutput::PostAlonzo(KeepRaw::from(PostAlonzoTransactionOutput {
+                address,
+                value: Value::Coin(2_000_000),
+                datum_option,
+                script_ref: sref,
+            }));
+            ResolvedInput {
+                input: input.clone(),
+                output: out,
+            }
+        }
+
+        // Valid: reference inputs and script_ref on spent input, ref input, and output.
+        let mut tx = empty_conway_tx();
+        let mut body = (*tx.transaction_body).clone();
+        body.inputs = pallas_codec::utils::Set::from(vec![spent_in.clone()]);
+        body.reference_inputs = pallas_codec::utils::NonEmptySet::from_vec(vec![ref_in.clone()]);
+        body.outputs = vec![TransactionOutput::PostAlonzo(KeepRaw::from(
+            PostAlonzoTransactionOutput {
+                address: shelley_payment_address(),
+                value: Value::Coin(1_000_000),
+                datum_option: None,
+                script_ref: script_ref.clone(),
+            },
+        ))];
+        let body_bytes = minicbor::to_vec(&body).unwrap();
+        let decoded_body: KeepRaw<'_, super::TransactionBody<'_>> =
+            minicbor::decode(&body_bytes).unwrap();
+        tx.transaction_body = decoded_body;
+
+        let ok_utxos = vec![
+            make_utxo(
+                &spent_in,
+                shelley_payment_address(),
+                None,
+                script_ref.clone(),
+            ),
+            make_utxo(&ref_in, shelley_payment_address(), None, script_ref.clone()),
+        ];
+        let info = TxInfoV1::from_transaction(&tx, &ok_utxos, &SlotConfig::default())
+            .expect("Conway PlutusV1 should accept reference inputs and script refs");
+        let super::TxInfo::V1(v1) = info else {
+            panic!("expected TxInfo::V1");
+        };
+        assert_eq!(v1.inputs.len(), 1);
+        assert_eq!(v1.outputs.len(), 1);
+
+        let inline_datum_bytes = minicbor::to_vec(DatumOption::Data(CborWrap(KeepRaw::from(
+            PlutusData::BigInt(BigInt::Int(0_i64.into())),
+        ))))
+        .unwrap();
+        let inline_datum: KeepRaw<'_, DatumOption<'_>> =
+            minicbor::decode(&inline_datum_bytes).unwrap();
+
+        // Inline datum on spent input rejected.
+        let bad_spent = vec![
+            make_utxo(
+                &spent_in,
+                shelley_payment_address(),
+                Some(inline_datum.clone()),
+                None,
+            ),
+            make_utxo(&ref_in, shelley_payment_address(), None, script_ref.clone()),
+        ];
+        assert!(matches!(
+            TxInfoV1::from_transaction(&tx, &bad_spent, &SlotConfig::default()),
+            Err(Error::InlineDatumNotAllowed)
+        ));
+
+        // Inline datum on reference input rejected.
+        let bad_ref = vec![
+            make_utxo(&spent_in, shelley_payment_address(), None, None),
+            make_utxo(
+                &ref_in,
+                shelley_payment_address(),
+                Some(inline_datum.clone()),
+                script_ref.clone(),
+            ),
+        ];
+        assert!(matches!(
+            TxInfoV1::from_transaction(&tx, &bad_ref, &SlotConfig::default()),
+            Err(Error::InlineDatumNotAllowed)
+        ));
+
+        // Inline datum on output rejected.
+        let mut body_inline_out = body.clone();
+        body_inline_out.outputs = vec![TransactionOutput::PostAlonzo(KeepRaw::from(
+            PostAlonzoTransactionOutput {
+                address: shelley_payment_address(),
+                value: Value::Coin(1_000_000),
+                datum_option: Some(inline_datum),
+                script_ref: None,
+            },
+        ))];
+        let mut tx_inline_out = empty_conway_tx();
+        let inline_out_bytes = minicbor::to_vec(&body_inline_out).unwrap();
+        tx_inline_out.transaction_body = minicbor::decode(&inline_out_bytes).unwrap();
+        assert!(matches!(
+            TxInfoV1::from_transaction(&tx_inline_out, &ok_utxos, &SlotConfig::default()),
+            Err(Error::InlineDatumNotAllowed)
+        ));
+
+        // Byron address on spent input, ref input, and output rejected.
+        let bad_byron_spent = vec![
+            make_utxo(&spent_in, byron_address(), None, None),
+            make_utxo(&ref_in, shelley_payment_address(), None, None),
+        ];
+        assert!(matches!(
+            TxInfoV1::from_transaction(&tx, &bad_byron_spent, &SlotConfig::default()),
+            Err(Error::ByronAddressNotAllowed)
+        ));
+        let bad_byron_ref = vec![
+            make_utxo(&spent_in, shelley_payment_address(), None, None),
+            make_utxo(&ref_in, byron_address(), None, None),
+        ];
+        assert!(matches!(
+            TxInfoV1::from_transaction(&tx, &bad_byron_ref, &SlotConfig::default()),
+            Err(Error::ByronAddressNotAllowed)
+        ));
+        let mut body_byron_out = body;
+        body_byron_out.outputs = vec![TransactionOutput::PostAlonzo(KeepRaw::from(
+            PostAlonzoTransactionOutput {
+                address: byron_address(),
+                value: Value::Coin(1_000_000),
+                datum_option: None,
+                script_ref: None,
+            },
+        ))];
+        let mut tx_byron_out = empty_conway_tx();
+        let byron_out_bytes = minicbor::to_vec(&body_byron_out).unwrap();
+        tx_byron_out.transaction_body = minicbor::decode(&byron_out_bytes).unwrap();
+        assert!(matches!(
+            TxInfoV1::from_transaction(&tx_byron_out, &ok_utxos, &SlotConfig::default()),
+            Err(Error::ByronAddressNotAllowed)
+        ));
+    }
+
+    #[test]
+    fn find_script_handles_conway_reg_cert() {
+        let script_hash = Hash::new([0x11; 28]);
+        let key_hash = Hash::new([0x22; 28]);
+        let script = PlutusScript::<3>(Bytes::from(vec![0x01, 0x00, 0x00]));
+        let mut scripts = HashMap::new();
+        scripts.insert(script_hash, ScriptVersion::V3(script.clone()));
+        let table = DataLookupTable::from_parts(HashMap::new(), scripts);
+
+        let redeemer = ConwayRedeemer {
+            tag: RedeemerTag::Cert,
+            index: 0,
+            data: PlutusData::BigInt(BigInt::Int(0_i64.into())),
+            ex_units: ExUnits { mem: 1, steps: 1 },
+        };
+
+        let run_for = |cert: Certificate| {
+            let mut tx = empty_conway_tx();
+            let mut body = (*tx.transaction_body).clone();
+            body.certificates = pallas_codec::utils::NonEmptySet::from_vec(vec![cert]);
+            let body_bytes = minicbor::to_vec(&body).unwrap();
+            tx.transaction_body = minicbor::decode(&body_bytes).unwrap();
+            find_script(&redeemer, &tx, &[], &table)
+        };
+
+        let (found, datum) = run_for(Certificate::Reg(
+            StakeCredential::ScriptHash(script_hash),
+            2_000_000,
+        ))
+        .expect("Certificate::Reg with script credential should resolve script");
+        assert_eq!(found, ScriptVersion::V3(script));
+        assert!(datum.is_none());
+
+        assert!(matches!(
+            run_for(Certificate::Reg(
+                StakeCredential::AddrKeyhash(key_hash),
+                2_000_000,
+            )),
+            Err(Error::NonScriptStakeCredential)
+        ));
+
+        assert!(matches!(
+            run_for(Certificate::StakeRegistration(StakeCredential::ScriptHash(
+                script_hash
+            ))),
+            Err(Error::UnsupportedCertificateType)
+        ));
+    }
+
+    #[test]
+    fn from_alonzo_value_prunes_zero_quantities_and_empty_policies() {
+        let p1 = Hash::new([1; 28]);
+        let p2 = Hash::new([2; 28]);
+        let a_zero = Bytes::from(b"zero".to_vec());
+        let a_pos = Bytes::from(b"pos".to_vec());
+
+        // Mix of zero and positive within one policy, plus an all-zero policy.
+        let mixed = alonzo::Value::Multiasset(
+            1_500_000,
+            BTreeMap::from([
+                (
+                    p1,
+                    BTreeMap::from([(a_zero.clone(), 0), (a_pos.clone(), 42)]),
+                ),
+                (p2, BTreeMap::from([(a_zero.clone(), 0)])),
+            ]),
+        );
+        let converted = from_alonzo_value(&mixed);
+        let Value::Multiasset(coin, map) = converted else {
+            panic!("expected Multiasset");
+        };
+        assert_eq!(coin, 1_500_000);
+        assert_eq!(map.len(), 1);
+        let inner = map.get(&p1).expect("p1 retained");
+        assert_eq!(inner.len(), 1);
+        assert_eq!(
+            inner.get(&a_pos),
+            Some(&PositiveCoin::try_from(42).unwrap())
+        );
+
+        // All-zero policies collapse to Value::Coin.
+        let all_zero = alonzo::Value::Multiasset(
+            2_000_000,
+            BTreeMap::from([(p2, BTreeMap::from([(a_zero, 0)]))]),
+        );
+        assert_eq!(from_alonzo_value(&all_zero), Value::Coin(2_000_000));
+    }
+
+    #[test]
+    fn get_data_info_deduplicates_and_sorts_witness_datums() {
+        let d0 = PlutusData::BigInt(BigInt::Int(0_i64.into()));
+        let d1 = PlutusData::BigInt(BigInt::Int(1_i64.into()));
+        let d0_bytes = minicbor::to_vec(&d0).unwrap();
+        let d1_bytes = minicbor::to_vec(&d1).unwrap();
+        let k0: KeepRaw<'_, PlutusData> = minicbor::decode(&d0_bytes).unwrap();
+        let k0_dup: KeepRaw<'_, PlutusData> = minicbor::decode(&d0_bytes).unwrap();
+        let k1: KeepRaw<'_, PlutusData> = minicbor::decode(&d1_bytes).unwrap();
+
+        let h0 = k0.original_hash();
+        let h1 = k1.original_hash();
+
+        let ws = WitnessSet {
+            vkeywitness: None,
+            native_script: None,
+            bootstrap_witness: None,
+            plutus_v1_script: None,
+            plutus_data: pallas_codec::utils::NonEmptySet::from_vec(vec![k0, k1, k0_dup])
+                .map(KeepRaw::from),
+            redeemer: None::<KeepRaw<'_, Redeemers>>,
+            plutus_v2_script: None,
+            plutus_v3_script: None,
+        };
+        let info = get_data_info(&ws);
+        let mut expected = vec![(h0, d0), (h1, d1)];
+        expected.sort_by_key(|(h, _)| *h);
+        assert_eq!(info, expected);
     }
 }
