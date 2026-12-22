@@ -392,14 +392,26 @@ mod tests {
         server.join().unwrap();
     }
 
-    fn spawn_scripted_server(responses: Vec<(u16, String)>) -> (String, thread::JoinHandle<()>) {
+    fn spawn_scripted_server(
+        responses: Vec<(String, u16, String)>,
+    ) -> (String, thread::JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let handle = thread::spawn(move || {
-            for (status, body) in responses {
+            let mut expected = Vec::with_capacity(responses.len());
+            let mut observed = Vec::with_capacity(responses.len());
+            for (expected_target, status, body) in responses {
+                expected.push(expected_target);
                 let (mut stream, _) = listener.accept().unwrap();
                 let mut reader = BufReader::new(stream.try_clone().unwrap());
                 let mut req = String::new();
+                let n = reader.read_line(&mut req).unwrap();
+                let target = if n == 0 {
+                    String::new()
+                } else {
+                    req.split_whitespace().nth(1).unwrap_or("").to_string()
+                };
+                observed.push(target);
                 loop {
                     req.clear();
                     if reader.read_line(&mut req).unwrap() == 0 || req.trim().is_empty() {
@@ -418,13 +430,18 @@ mod tests {
                 stream.write_all(resp.as_bytes()).unwrap();
                 stream.flush().unwrap();
             }
+            assert_eq!(observed, expected, "unexpected HTTP request targets");
         });
         (format!("http://{addr}"), handle)
     }
 
     #[test]
     fn block_txs_cbor_errors_on_404_and_stops_on_short_page() {
-        let (url, h) = spawn_scripted_server(vec![(404, r#"{"error":"missing"}"#.into())]);
+        let (url, h) = spawn_scripted_server(vec![(
+            format!("/blocks/blk1/txs/cbor?count={PAGE_SIZE}&page=1"),
+            404,
+            r#"{"error":"missing"}"#.into(),
+        )]);
         let mut client = HttpClient::new(&url, Duration::from_secs(5)).unwrap();
         assert!(client.fetch_block_txs_cbor("blk1").is_err());
         h.join().unwrap();
@@ -435,16 +452,43 @@ mod tests {
                 .collect::<Vec<_>>(),
         )
         .unwrap();
-        let (url, h) = spawn_scripted_server(vec![(200, full_page.clone()), (404, "{}".into())]);
+        let (url, h) = spawn_scripted_server(vec![
+            (
+                format!("/blocks/blk2/txs/cbor?count={PAGE_SIZE}&page=1"),
+                200,
+                full_page.clone(),
+            ),
+            (
+                format!("/blocks/blk2/txs/cbor?count={PAGE_SIZE}&page=2"),
+                404,
+                "{}".into(),
+            ),
+        ]);
         let mut client = HttpClient::new(&url, Duration::from_secs(5)).unwrap();
         assert!(client.fetch_block_txs_cbor("blk2").is_err());
         h.join().unwrap();
 
         let (url, h) = spawn_scripted_server(vec![
-            (200, "[]".into()),
-            (200, r#"[{"cbor":"aabb"}]"#.into()),
-            (200, full_page),
-            (200, "[]".into()),
+            (
+                format!("/blocks/empty/txs/cbor?count={PAGE_SIZE}&page=1"),
+                200,
+                "[]".into(),
+            ),
+            (
+                format!("/blocks/partial/txs/cbor?count={PAGE_SIZE}&page=1"),
+                200,
+                r#"[{"cbor":"aabb"}]"#.into(),
+            ),
+            (
+                format!("/blocks/exact/txs/cbor?count={PAGE_SIZE}&page=1"),
+                200,
+                full_page,
+            ),
+            (
+                format!("/blocks/exact/txs/cbor?count={PAGE_SIZE}&page=2"),
+                200,
+                "[]".into(),
+            ),
         ]);
         let mut client = HttpClient::new(&url, Duration::from_secs(5)).unwrap();
         assert!(client.fetch_block_txs_cbor("empty").unwrap().is_empty());
@@ -460,35 +504,122 @@ mod tests {
     }
 
     #[test]
-    fn epoch_blocks_errors_on_404_and_stops_on_short_page() {
-        let (url, h) = spawn_scripted_server(vec![(404, "{}".into())]);
-        let mut client = HttpClient::new(&url, Duration::from_secs(5)).unwrap();
-        assert!(client.fetch_epoch_blocks(600).is_err());
-        h.join().unwrap();
-
-        let full_page = serde_json::to_string(
-            &(0..PAGE_SIZE)
-                .map(|i| format!("{i:064x}"))
+    fn block_txs_cbor_paginates_full_first_and_partial_second_page() {
+        let page1_bytes: Vec<Vec<u8>> = (0..PAGE_SIZE)
+            .map(|i| vec![0x01, u8::try_from(i).unwrap()])
+            .collect();
+        let page2_bytes: Vec<Vec<u8>> = (0..3)
+            .map(|i| vec![0x02, u8::try_from(i).unwrap()])
+            .collect();
+        let page1_json = serde_json::to_string(
+            &page1_bytes
+                .iter()
+                .map(|b| serde_json::json!({"cbor": hex::encode(b)}))
                 .collect::<Vec<_>>(),
         )
         .unwrap();
-        let (url, h) = spawn_scripted_server(vec![(200, full_page.clone()), (404, "{}".into())]);
+        let page2_json = serde_json::to_string(
+            &page2_bytes
+                .iter()
+                .map(|b| serde_json::json!({"cbor": hex::encode(b)}))
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+
+        let (url, h) = spawn_scripted_server(vec![
+            (
+                format!("/blocks/multi/txs/cbor?count={PAGE_SIZE}&page=1"),
+                200,
+                page1_json,
+            ),
+            (
+                format!("/blocks/multi/txs/cbor?count={PAGE_SIZE}&page=2"),
+                200,
+                page2_json,
+            ),
+        ]);
+        let mut client = HttpClient::new(&url, Duration::from_secs(5)).unwrap();
+        let mut expected = page1_bytes;
+        expected.extend(page2_bytes);
+        assert_eq!(client.fetch_block_txs_cbor("multi").unwrap(), expected);
+        h.join().unwrap();
+    }
+
+    #[test]
+    fn epoch_blocks_errors_on_404_and_stops_on_short_page() {
+        let (url, h) = spawn_scripted_server(vec![(
+            format!("/epochs/600/blocks?count={PAGE_SIZE}&page=1"),
+            404,
+            "{}".into(),
+        )]);
         let mut client = HttpClient::new(&url, Duration::from_secs(5)).unwrap();
         assert!(client.fetch_epoch_blocks(600).is_err());
         h.join().unwrap();
 
-        let (url, h) = spawn_scripted_server(vec![(200, full_page), (200, "[]".into())]);
+        let page1_hashes: Vec<String> = (0..PAGE_SIZE).map(|i| format!("{i:064x}")).collect();
+        let page2_hashes: Vec<String> = (PAGE_SIZE..PAGE_SIZE + 3)
+            .map(|i| format!("{i:064x}"))
+            .collect();
+        let full_page = serde_json::to_string(&page1_hashes).unwrap();
+        let partial_page = serde_json::to_string(&page2_hashes).unwrap();
+
+        let (url, h) = spawn_scripted_server(vec![
+            (
+                format!("/epochs/600/blocks?count={PAGE_SIZE}&page=1"),
+                200,
+                full_page.clone(),
+            ),
+            (
+                format!("/epochs/600/blocks?count={PAGE_SIZE}&page=2"),
+                404,
+                "{}".into(),
+            ),
+        ]);
+        let mut client = HttpClient::new(&url, Duration::from_secs(5)).unwrap();
+        assert!(client.fetch_epoch_blocks(600).is_err());
+        h.join().unwrap();
+
+        let (url, h) = spawn_scripted_server(vec![
+            (
+                format!("/epochs/600/blocks?count={PAGE_SIZE}&page=1"),
+                200,
+                full_page.clone(),
+            ),
+            (
+                format!("/epochs/600/blocks?count={PAGE_SIZE}&page=2"),
+                200,
+                "[]".into(),
+            ),
+        ]);
         let mut client = HttpClient::new(&url, Duration::from_secs(5)).unwrap();
         assert_eq!(client.fetch_epoch_blocks(600).unwrap().len(), PAGE_SIZE);
+        h.join().unwrap();
+
+        let (url, h) = spawn_scripted_server(vec![
+            (
+                format!("/epochs/600/blocks?count={PAGE_SIZE}&page=1"),
+                200,
+                full_page,
+            ),
+            (
+                format!("/epochs/600/blocks?count={PAGE_SIZE}&page=2"),
+                200,
+                partial_page,
+            ),
+        ]);
+        let mut client = HttpClient::new(&url, Duration::from_secs(5)).unwrap();
+        let mut expected = page1_hashes;
+        expected.extend(page2_hashes);
+        assert_eq!(client.fetch_epoch_blocks(600).unwrap(), expected);
         h.join().unwrap();
     }
 
     #[test]
     fn optional_endpoints_return_none_on_404() {
         let (url, h) = spawn_scripted_server(vec![
-            (404, "{}".into()),
-            (200, r#"{"epoch":674}"#.into()),
-            (404, "{}".into()),
+            ("/txs/missing/cbor".into(), 404, "{}".into()),
+            ("/epochs/latest".into(), 200, r#"{"epoch":674}"#.into()),
+            ("/epochs/latest".into(), 404, "{}".into()),
         ]);
         let mut client = HttpClient::new(&url, Duration::from_secs(5)).unwrap();
         assert!(client.fetch_tx_cbor("missing").unwrap().is_none());

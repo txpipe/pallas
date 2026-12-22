@@ -543,6 +543,147 @@ fn open_latest_epoch_reprocesses_when_endpoint_grows_between_runs() {
 }
 
 #[test]
+fn explicit_end_open_epoch_reprocesses_when_endpoint_grows_between_runs() {
+    let dir = TempDir::new("explicit-end-open-epoch");
+    let out = dir.path.join("summary.json");
+    let cp = dir.path.join("checkpoint.json");
+    let log = dir.path.join("mismatches.jsonl");
+    let tx_hex = CONWAY1_TX.trim().to_string();
+
+    let blk1 = block_hash(1);
+    let blk2 = block_hash(2);
+    let blk3 = block_hash(3);
+
+    let mut state = MockState {
+        latest_epoch: 600,
+        ..MockState::default()
+    };
+    state.epoch_blocks.insert(600, vec![blk1.clone()]);
+    state.block_txs.insert(blk1, vec![tx_hex]);
+    let server = MockServer::start(state);
+
+    let base_args = [
+        "--minibf-url",
+        &server.url(),
+        "--start-epoch",
+        "600",
+        "--end-epoch",
+        "600",
+        "--http-workers",
+        "1",
+        "--out",
+        out.to_str().unwrap(),
+        "--checkpoint",
+        cp.to_str().unwrap(),
+        "--mismatches",
+        log.to_str().unwrap(),
+    ];
+
+    // Run 1: explicit --end-epoch 600 while epoch 600 is still open with 1 block.
+    let r1 = Command::new(BIN).args(base_args).status().expect("run 1");
+    assert!(r1.success());
+    let s1 = read_json(&out);
+    assert_eq!(s1["end_epoch"].as_u64(), Some(600));
+    assert_eq!(epoch_ids(&s1), vec![600]);
+    assert_eq!(s1["totals"]["blocks"].as_u64(), Some(1));
+    assert_eq!(s1["totals"]["script_txs"].as_u64(), Some(1));
+    assert_eq!(read_jsonl(&log).len(), 1);
+    let cp1 = read_json(&cp);
+    assert!(cp1["last_completed_epoch"].is_null());
+    assert!(cp1["epochs"].as_array().unwrap().is_empty());
+    assert_eq!(cp1["mismatches_bytes"].as_u64(), Some(0));
+
+    // Grow epoch 600 while it remains latest.
+    {
+        let mut st = server.state.lock().unwrap();
+        st.epoch_blocks.get_mut(&600).unwrap().push(blk2);
+        st.requests.clear();
+    }
+
+    // Run 2: resume with explicit --end-epoch 600 reprocesses open epoch 600.
+    let r2 = Command::new(BIN)
+        .args(base_args)
+        .arg("--resume")
+        .status()
+        .expect("run 2");
+    assert!(r2.success());
+    {
+        let st = server.state.lock().unwrap();
+        assert!(
+            st.requests.iter().any(|p| p == "/epochs/latest"),
+            "explicit-end resume must query /epochs/latest"
+        );
+        assert!(
+            st.requests.iter().any(|p| p == "/epochs/600/blocks"),
+            "explicit-end resume must re-fetch blocks for an open epoch"
+        );
+    }
+    let s2 = read_json(&out);
+    assert_eq!(s2["end_epoch"].as_u64(), Some(600));
+    assert_eq!(epoch_ids(&s2), vec![600]);
+    assert_eq!(s2["totals"]["blocks"].as_u64(), Some(2));
+    assert_eq!(s2["totals"]["script_txs"].as_u64(), Some(1));
+    assert_eq!(read_jsonl(&log).len(), 1);
+    let cp2 = read_json(&cp);
+    assert!(cp2["last_completed_epoch"].is_null());
+    assert!(cp2["epochs"].as_array().unwrap().is_empty());
+    assert_eq!(cp2["mismatches_bytes"].as_u64(), Some(0));
+
+    // Advance latest epoch to 601 with 1 empty block.
+    {
+        let mut st = server.state.lock().unwrap();
+        st.latest_epoch = 601;
+        st.epoch_blocks.insert(601, vec![blk3]);
+        st.requests.clear();
+    }
+
+    // Run 3: epoch 600 is now closed and finalized; 601 is excluded by explicit --end-epoch 600.
+    let r3 = Command::new(BIN)
+        .args(base_args)
+        .arg("--resume")
+        .status()
+        .expect("run 3");
+    assert!(r3.success());
+    let cp3 = read_json(&cp);
+    assert_eq!(cp3["last_completed_epoch"].as_u64(), Some(600));
+    assert_eq!(epoch_ids(&cp3), vec![600]);
+    assert_eq!(
+        cp3["mismatches_bytes"].as_u64(),
+        Some(fs::metadata(&log).unwrap().len())
+    );
+    let s3 = read_json(&out);
+    assert_eq!(s3["end_epoch"].as_u64(), Some(600));
+    assert_eq!(epoch_ids(&s3), vec![600]);
+    assert_eq!(s3["totals"]["blocks"].as_u64(), Some(2));
+    assert_eq!(s3["totals"]["script_txs"].as_u64(), Some(1));
+    assert_eq!(read_jsonl(&log).len(), 1);
+
+    // Run 4: resume after closure must not refetch epoch 600 blocks.
+    server.state.lock().unwrap().requests.clear();
+    let r4 = Command::new(BIN)
+        .args(base_args)
+        .arg("--resume")
+        .status()
+        .expect("run 4");
+    assert!(r4.success());
+    assert!(
+        !server
+            .state
+            .lock()
+            .unwrap()
+            .requests
+            .iter()
+            .any(|p| p == "/epochs/600/blocks"),
+        "closed epoch must not be re-fetched on resume"
+    );
+    let s4 = read_json(&out);
+    assert_eq!(epoch_ids(&s4), vec![600]);
+    assert_eq!(s4["totals"]["blocks"].as_u64(), Some(2));
+    assert_eq!(s4["totals"]["script_txs"].as_u64(), Some(1));
+    assert_eq!(read_jsonl(&log).len(), 1);
+}
+
+#[test]
 fn resume_rejects_end_epoch_before_completed_checkpoint() {
     let dir = TempDir::new("shorter-range");
     let out = dir.path.join("summary.json");
