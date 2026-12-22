@@ -35,6 +35,7 @@ members = [
   "examples/p2p-initiator",
   "examples/leios-testnet",
   "examples/leios-tui",
+  "examples/conway-replay",
 ]
 
 [workspace.dependencies]
