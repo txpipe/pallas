@@ -42,6 +42,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo clippy -p pallas-crypto --all-targets --features bls12-381 -- -D warnings
+      - run: cargo clippy -p pallas-validate --all-targets --features phase2 -- -D warnings
 
   docs:
     name: Docs
@@ -56,6 +57,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo doc --workspace --no-deps
       - run: cargo doc -p pallas-crypto --features bls12-381 --no-deps
+      - run: cargo doc -p pallas-validate --features phase2 --no-deps
 
   test:
     name: Test (${{ matrix.os }})
@@ -86,6 +88,8 @@ jobs:
         run: cargo test -p pallas-crypto --features bls12-381
       - name: Test bls12-381-portable feature
         run: cargo test -p pallas-crypto --features bls12-381-portable
+      - name: Test phase2 feature
+        run: cargo test -p pallas-validate --features phase2
 
   features:
     name: Features (${{ matrix.flags }})
@@ -130,6 +134,7 @@ jobs:
       - run: cargo check --workspace --all-targets
       - run: cargo check -p pallas-plutus --all-features
       - run: cargo check -p pallas-crypto --all-targets --features bls12-381
+      - run: cargo check -p pallas-validate --all-targets --features phase2
 
   # main is the v1 lineage, where public API changes must be additive; see
   # "API compatibility" in AGENTS.md. Other targets, such as vnext, may break,
@@ -189,3 +194,18 @@ jobs:
         with:
           crate: ${{ matrix.crate }}
           base: ${{ github.event.pull_request.base.sha }}
+
+  public-api-phase2:
+    name: API compatibility (public-api, pallas-validate/phase2)
+    if: github.event_name == 'pull_request' && github.base_ref == 'main'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          submodules: true
+      - uses: ./.github/actions/public-api-diff
+        with:
+          crate: pallas-validate
+          base: ${{ github.event.pull_request.base.sha }}
+          features: phase2

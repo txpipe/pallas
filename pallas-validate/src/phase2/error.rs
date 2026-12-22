@@ -1,4 +1,4 @@
-use amaru_uplc::flat::FlatDecodeError;
+use amaru_uplc::flat::FlatDecodeError; // v2: remove amaru-uplc; FlatDecode wraps pallas_plutus::uplc::flat::DecodeError
 use pallas_primitives::{
     TransactionInput,
     conway::{ExUnits, Language},
@@ -10,6 +10,8 @@ pub enum Error {
     Address(#[from] pallas_addresses::Error),
     #[error("only shelley reward addresses can be a part of withdrawals")]
     BadWithdrawalAddress,
+    /// Script or flat decoding error; the inner error type changes in v2.
+    // v2: remove amaru-uplc; FlatDecode wraps pallas_plutus::uplc::flat::DecodeError
     #[error("flat decode error: {0}")]
     FlatDecode(#[from] FlatDecodeError),
     #[error("fragment decode error: {0}")]
@@ -89,6 +91,12 @@ pub enum Error {
     SlotTooFarInThePast { oldest_allowed: u64 },
     #[error("could not build script context")]
     ScriptContextBuildError,
+}
+
+impl Error {
+    pub(crate) fn flat_decode(err: pallas_plutus::uplc::DecodeError) -> Self {
+        Self::FlatDecode(FlatDecodeError::Message(err.to_string()))
+    }
 }
 
 fn format_machine_traces(logs: &[String]) -> String {

@@ -8,6 +8,10 @@ inputs:
   base:
     description: The revision to diff against. It must be fetched.
     required: true
+  features:
+    description: Optional space- or comma-separated features to activate.
+    required: false
+    default: ""
 
 runs:
   using: composite
@@ -28,4 +32,10 @@ runs:
       env:
         CRATE: ${{ inputs.crate }}
         BASE: ${{ inputs.base }}
-      run: cargo +nightly-2026-05-25 public-api -p "$CRATE" diff --deny=changed --deny=removed "$BASE..$GITHUB_SHA"
+        FEATURES: ${{ inputs.features }}
+      run: |
+        args=(-p "$CRATE")
+        if [ -n "$FEATURES" ]; then
+          args+=(--features "$FEATURES")
+        fi
+        cargo +nightly-2026-05-25 public-api "${args[@]}" diff --deny=changed --deny=removed "$BASE..$GITHUB_SHA"

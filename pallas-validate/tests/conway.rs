@@ -1332,7 +1332,7 @@ mod conway_tests {
                 numerator: 2,
                 denominator: 10,
             },
-            protocol_version: (7, 0),
+            protocol_version: (9, 0),
             min_pool_cost: 340000000,
             ada_per_utxo_byte: 4310,
             cost_models_for_script_languages: CostModels {
@@ -1677,7 +1677,7 @@ mod conway_tests {
                 numerator: 2,
                 denominator: 10,
             },
-            protocol_version: (8, 0),
+            protocol_version: (9, 0),
             min_pool_cost: 340000000,
             ada_per_utxo_byte: 4310,
             cost_models_for_script_languages: CostModels {

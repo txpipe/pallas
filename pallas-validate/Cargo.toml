@@ -25,7 +25,8 @@ itertools.workspace = true
 tracing.workspace = true
 
 # phase2 dependencies
-amaru-uplc = { version = "0.1.0", optional = true }
+pallas-plutus = { workspace = true, optional = true }
+amaru-uplc = { version = "0.1.0", optional = true } # v2: remove amaru-uplc; FlatDecode wraps pallas_plutus::uplc::flat::DecodeError
 
 [features]
-phase2 = ["amaru-uplc"]
+phase2 = ["dep:pallas-plutus", "amaru-uplc"]

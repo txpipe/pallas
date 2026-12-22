@@ -3,7 +3,6 @@ use itertools::Itertools;
 use pallas_addresses::{Address, Network, StakePayload};
 use pallas_codec::utils::{Bytes, KeyValuePairs, NonEmptySet, PositiveCoin};
 use pallas_crypto::hash::Hash;
-use pallas_primitives::conway::RedeemersValue;
 use pallas_primitives::{
     alonzo,
     conway::{
@@ -154,6 +153,13 @@ impl DataLookupTable {
 impl DataLookupTable {
     pub fn scripts(&self) -> HashMap<ScriptHash, ScriptVersion> {
         self.scripts.clone()
+    }
+
+    pub(crate) fn drain_datums(&mut self, drain: impl FnMut(&mut PlutusData)) {
+        let mut drain = drain;
+        for datum in self.datum.values_mut() {
+            drain(datum);
+        }
     }
 }
 
@@ -675,41 +681,40 @@ pub fn get_redeemers_info<'a>(
             .redeemer
             .as_deref()
             .map(|m| {
-                let redeemers = match m {
-                    pallas_primitives::conway::Redeemers::List(arr) => arr
-                        .deref()
-                        .iter()
-                        .map(|r| {
-                            (
-                                RedeemersKey {
-                                    tag: r.tag,
-                                    index: r.index,
-                                },
-                                RedeemersValue {
-                                    data: r.data.clone(),
-                                    ex_units: r.ex_units,
-                                },
-                            )
-                        })
-                        .collect::<Vec<_>>(),
-                    pallas_primitives::conway::Redeemers::Map(arr) => arr
-                        .iter()
-                        .map(|(k, v)| (k.clone(), v.clone()))
-                        .collect::<Vec<_>>(),
-                };
+                let redeemers: Vec<(RedeemersKey, &PlutusData, pallas_primitives::ExUnits)> =
+                    match m {
+                        pallas_primitives::conway::Redeemers::List(arr) => arr
+                            .deref()
+                            .iter()
+                            .map(|r| {
+                                (
+                                    RedeemersKey {
+                                        tag: r.tag,
+                                        index: r.index,
+                                    },
+                                    &r.data,
+                                    r.ex_units,
+                                )
+                            })
+                            .collect(),
+                        pallas_primitives::conway::Redeemers::Map(arr) => arr
+                            .iter()
+                            .map(|(k, v)| (k.clone(), &v.data, v.ex_units))
+                            .collect(),
+                    };
 
                 redeemers
-                    .iter()
+                    .into_iter()
                     .sorted_by(|a, b| sort_redeemers(&a.0, &b.0))
-                    .map(|(redeemer_key, redeemer_value)| {
+                    .map(|(redeemer_key, data, ex_units)| {
                         let redeemer = Redeemer {
                             tag: redeemer_key.tag,
                             index: redeemer_key.index,
-                            data: redeemer_value.data.clone(),
-                            ex_units: redeemer_value.ex_units,
+                            data: data.clone(),
+                            ex_units,
                         };
 
-                        to_script_purpose(redeemer_key).map(|purpose| (purpose, redeemer))
+                        to_script_purpose(&redeemer_key).map(|purpose| (purpose, redeemer))
                     })
                     .collect::<Result<Vec<_>, _>>()
             })

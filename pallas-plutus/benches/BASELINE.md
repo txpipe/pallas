@@ -41,6 +41,28 @@ divided by the `eval_tx` baseline median.
 
 The combined fixture median ratio is **0.60×**, well within the 1.5× target.
 
+### Post-Adoption `eval_tx` Comparison
+
+Measured on the same machine, toolchain, and Conway fixtures after switching
+`pallas-validate`'s `phase2` evaluator to `pallas-plutus` (with
+`CostModel::from_ledger` populated from protocol parameters and `PlutusData`
+converted directly to `pallas_plutus::uplc::Data` on every `eval_tx` call):
+
+| Benchmark | Baseline (`eval_tx` on `main`) | Post-adoption `eval_tx` | Ratio vs Baseline |
+| --- | --- | --- | --- |
+| `conway4_spend_0` | 16.428 µs [16.236, 16.640] | 23.118 µs [22.770, 23.551] | **1.41×** |
+| `conway5_spend_0` | 14.675 µs [14.614, 14.742] | 22.166 µs [21.771, 22.626] | **1.51×** |
+| `all` | 31.015 µs [30.721, 31.341] | 46.747 µs [46.361, 47.146] | **1.51×** |
+
+Standalone `pallas-plutus` (`cargo bench -p pallas-plutus --bench eval`) on the
+same tree measures `9.442 µs` [9.312, 9.627] (`conway4_spend_0`), `9.287 µs`
+[9.204, 9.390] (`conway5_spend_0`), and `18.709 µs` [18.559, 18.894] (`all`,
+**0.60×** vs baseline). Unlike the `main` baseline—which evaluated with library
+defaults and ignored protocol parameter cost models—post-adoption `eval_tx`
+loads `CostModel::from_ledger` from `pparams` (~1.4 µs after precomputing
+positional layouts) and builds/drops `pallas_plutus::uplc::Data` from the
+intermediate `PlutusData` script context on every call.
+
 ## Tuning Summary
 
 Pre-tuning profiling showed fixture time split roughly evenly between flat decoding (~5.2 µs) and
@@ -54,13 +76,20 @@ CEK evaluation (~6.4 µs). Changes stay strictly inside `pallas-plutus/src/`:
 - **Environment lifecycle (`uplc/machine/env.rs`):** Added `Env::into_cons` to consume the parent
   environment without an extra refcount bump in `apply_value`. Added a fast path in `Env::drop` and
   `CekValue::drop` so unique single-node environments and constants do not allocate a `Vec<DropWork>`.
-- **Static singletons (`uplc/mod.rs`, `uplc/machine/`, `uplc/flat.rs`):** Cached shared `LazyLock`
-  `Arc` singletons for `Constant::Unit`, `Constant::Bool`, primitive `Type` variants, and
-  `Pair(Data, Data)`.
+- **Static singletons (`uplc/mod.rs`, `uplc/machine/`, `uplc/flat.rs`, `uplc/data.rs`):** Cached
+  shared `LazyLock` `Arc` singletons for `Constant::Unit`, `Constant::Bool`, primitive `Type`
+  variants, `Pair(Data, Data)`, small `Data` integers `0..=6`, and empty `Data` byte strings.
 - **Flat decoder fast paths (`uplc/flat.rs`):** Pre-allocated the term decoder frame stack, read
   type headers into a 32-byte stack buffer (spilling to `Vec` only if exceeded), fast-pathed
   single-tag primitive types, and decoded version components and integers up to 126 bits directly
   into `u64`/`u128` without allocating temporary `Vec<u8>` or `UBig` buffers.
+- **Positional ledger cost-model layout (`uplc/cost/mod.rs`, `uplc/cost/builtins.rs`):** Precomputed
+  `LazyLock` index tables mapping `(Language, CostModelVariant)` ledger parameter positions directly
+  into `MachineCosts` and `BuiltinCosts`, eliminating per-call key formatting and `HashMap`
+  construction in `CostModel::from_ledger`.
+- **Direct `PlutusData` conversion (`uplc/data.rs`, `uplc/list.rs`):** Built `ConstantList`
+  tail-to-head via `into_cons` while iterating `PlutusData` children in reverse, avoiding
+  intermediate `Vec<Data>` / `Vec<(Data, Data)>` allocations per container node.
 
 ## Reproducing
 
