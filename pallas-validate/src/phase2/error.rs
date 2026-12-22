@@ -97,6 +97,47 @@ impl Error {
     pub(crate) fn flat_decode(err: pallas_plutus::uplc::DecodeError) -> Self {
         Self::FlatDecode(FlatDecodeError::Message(err.to_string()))
     }
+
+    pub(crate) fn from_ledger(err: pallas_plutus::ledger::Error) -> Self {
+        match err {
+            pallas_plutus::ledger::Error::BadWithdrawalAddress => Self::BadWithdrawalAddress,
+            pallas_plutus::ledger::Error::ExtraneousRedeemer => Self::ExtraneousRedeemer,
+            pallas_plutus::ledger::Error::ResolvedInputNotFound(input) => {
+                Self::ResolvedInputNotFound(input)
+            }
+            pallas_plutus::ledger::Error::NonScriptWithdrawal => Self::NonScriptWithdrawal,
+            pallas_plutus::ledger::Error::NonScriptStakeCredential => {
+                Self::NonScriptStakeCredential
+            }
+            pallas_plutus::ledger::Error::NoGuardrailScriptForProcedure => {
+                Self::NoGuardrailScriptForProcedure
+            }
+            pallas_plutus::ledger::Error::ByronAddressNotAllowed => Self::ByronAddressNotAllowed,
+            pallas_plutus::ledger::Error::InlineDatumNotAllowed => Self::InlineDatumNotAllowed,
+            pallas_plutus::ledger::Error::ScriptAndInputRefNotAllowed => {
+                Self::ScriptAndInputRefNotAllowed
+            }
+            pallas_plutus::ledger::Error::NoPaymentCredential => Self::NoPaymentCredential,
+            pallas_plutus::ledger::Error::MissingRequiredDatum { hash } => {
+                Self::MissingRequiredDatum { hash }
+            }
+            pallas_plutus::ledger::Error::MissingRequiredScript { hash } => {
+                Self::MissingRequiredScript { hash }
+            }
+            pallas_plutus::ledger::Error::MissingRequiredInlineDatumOrHash => {
+                Self::MissingRequiredInlineDatumOrHash
+            }
+            pallas_plutus::ledger::Error::UnsupportedCertificateType => {
+                Self::UnsupportedCertificateType
+            }
+            pallas_plutus::ledger::Error::MissingScriptForRedeemer => {
+                Self::MissingScriptForRedeemer
+            }
+            pallas_plutus::ledger::Error::SlotTooFarInThePast { oldest_allowed } => {
+                Self::SlotTooFarInThePast { oldest_allowed }
+            }
+        }
+    }
 }
 
 fn format_machine_traces(logs: &[String]) -> String {
@@ -123,4 +164,98 @@ fn indent_trace(trace: &str) -> String {
         })
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use pallas_crypto::hash::Hash;
+    use pallas_plutus::ledger::Error as LedgerError;
+    use pallas_primitives::TransactionInput;
+
+    use super::Error;
+
+    #[test]
+    fn from_ledger_maps_all_variants_and_preserves_display() {
+        let input = TransactionInput {
+            transaction_id: Hash::new([1; 32]),
+            index: 7,
+        };
+        let cases = vec![
+            (
+                LedgerError::BadWithdrawalAddress,
+                Error::BadWithdrawalAddress,
+            ),
+            (LedgerError::ExtraneousRedeemer, Error::ExtraneousRedeemer),
+            (
+                LedgerError::ResolvedInputNotFound(input.clone()),
+                Error::ResolvedInputNotFound(input),
+            ),
+            (LedgerError::NonScriptWithdrawal, Error::NonScriptWithdrawal),
+            (
+                LedgerError::NonScriptStakeCredential,
+                Error::NonScriptStakeCredential,
+            ),
+            (
+                LedgerError::NoGuardrailScriptForProcedure,
+                Error::NoGuardrailScriptForProcedure,
+            ),
+            (
+                LedgerError::ByronAddressNotAllowed,
+                Error::ByronAddressNotAllowed,
+            ),
+            (
+                LedgerError::InlineDatumNotAllowed,
+                Error::InlineDatumNotAllowed,
+            ),
+            (
+                LedgerError::ScriptAndInputRefNotAllowed,
+                Error::ScriptAndInputRefNotAllowed,
+            ),
+            (LedgerError::NoPaymentCredential, Error::NoPaymentCredential),
+            (
+                LedgerError::MissingRequiredDatum {
+                    hash: "aa".to_string(),
+                },
+                Error::MissingRequiredDatum {
+                    hash: "aa".to_string(),
+                },
+            ),
+            (
+                LedgerError::MissingRequiredScript {
+                    hash: "bb".to_string(),
+                },
+                Error::MissingRequiredScript {
+                    hash: "bb".to_string(),
+                },
+            ),
+            (
+                LedgerError::MissingRequiredInlineDatumOrHash,
+                Error::MissingRequiredInlineDatumOrHash,
+            ),
+            (
+                LedgerError::UnsupportedCertificateType,
+                Error::UnsupportedCertificateType,
+            ),
+            (
+                LedgerError::MissingScriptForRedeemer,
+                Error::MissingScriptForRedeemer,
+            ),
+            (
+                LedgerError::SlotTooFarInThePast { oldest_allowed: 42 },
+                Error::SlotTooFarInThePast { oldest_allowed: 42 },
+            ),
+        ];
+
+        for (ledger_err, expected) in cases {
+            let expected_msg = expected.to_string();
+            let ledger_msg = ledger_err.to_string();
+            let mapped = Error::from_ledger(ledger_err);
+            assert_eq!(mapped.to_string(), ledger_msg);
+            assert_eq!(mapped.to_string(), expected_msg);
+            assert_eq!(
+                std::mem::discriminant(&mapped),
+                std::mem::discriminant(&expected)
+            );
+        }
+    }
 }

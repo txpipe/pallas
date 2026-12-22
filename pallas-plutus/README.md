@@ -13,6 +13,10 @@ cryptographic libraries.
 
 - `uplc` — Untyped Plutus Core syntax (`Program`, `Term`, `Constant`, `Type`, `DefaultFunction`)
   together with `Language` and `ProtocolVersion`.
+- `ledger` — script context construction (`script_context`), `PlutusData` encoding
+  (`to_plutus_data`), `Data` helpers (`data`), and ledger error types (`Error`). `pallas-plutus`
+  stays experimental while `pallas-validate` retains its own v1 modules unchanged for API
+  compatibility.
 
 ## Limits and stack safety
 
