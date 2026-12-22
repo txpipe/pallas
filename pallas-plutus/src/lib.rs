@@ -13,6 +13,12 @@
 //!   `DefaultFunction`), ledger [`uplc::Language`], [`uplc::ProtocolVersion`], flat/script
 //!   deserialisation in [`uplc::flat`], [`uplc::cost`] (costing functions, value size
 //!   measures, `BuiltinCosts`, and `CostModel`), and the CEK evaluator in [`uplc::machine`].
+//! - [`ledger`] — script context construction (`TxInfo`, `ScriptContext`, `DataLookupTable`),
+//!   `ToPlutusData` encoding, and `Data` helpers. `pallas-plutus` remains experimental while
+//!   `pallas-validate` retains its own v1 modules unchanged.
+
+/// Script context construction and `PlutusData` encoding for Cardano transactions.
+pub mod ledger;
 
 /// Untyped Plutus Core syntax, constant universe, and built-in functions.
 pub mod uplc;

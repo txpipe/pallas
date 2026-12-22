@@ -3,17 +3,23 @@ use crate::utils::{MultiEraProtocolParameters, UtxoMap};
 use super::{
     error::Error,
     evaluator::{self, ScriptInvocation},
-    script_context::{
-        DataLookupTable, ResolvedInput, ScriptContext, ScriptInfo, ScriptVersion, SlotConfig,
-        TxInfo, TxInfoV1, TxInfoV2, TxInfoV3, find_script,
-    },
-    to_plutus_data::ToPlutusData,
+    script_context::{DataLookupTable, ResolvedInput, SlotConfig},
 };
 use pallas_codec::utils::{KeyValuePairs, MaybeIndefArray};
-use pallas_plutus::uplc::{CostModel, ExBudget, ProtocolVersion};
+use pallas_plutus::{
+    ledger::{
+        script_context::{
+            self as ledger_sc, DataLookupTable as LedgerDataLookupTable,
+            ResolvedInput as LedgerResolvedInput, ScriptContext, ScriptInfo, ScriptVersion,
+            SlotConfig as LedgerSlotConfig, TxInfo, TxInfoV1, TxInfoV2, TxInfoV3, find_script,
+        },
+        to_plutus_data::ToPlutusData,
+    },
+    uplc::{CostModel, ExBudget, ProtocolVersion},
+};
 use pallas_primitives::{
     ExUnits, PlutusData, alonzo,
-    conway::{Language, Redeemer, RedeemerTag},
+    conway::{DatumOption, Language, Redeemer, RedeemerTag, TransactionOutput},
 };
 use pallas_traverse::{MultiEraRedeemer, MultiEraTx};
 
@@ -197,7 +203,7 @@ pub fn eval_tx(
     let utxos = utxos
         .iter()
         .map(|(txoref, eracbor)| {
-            Ok(ResolvedInput {
+            Ok(LedgerResolvedInput {
                 input: pallas_primitives::TransactionInput {
                     transaction_id: txoref.0,
                     index: txoref.1.into(),
@@ -207,19 +213,24 @@ pub fn eval_tx(
         })
         .collect::<Result<Vec<_>, pallas_codec::minicbor::decode::Error>>()?;
 
-    let mut lookup_table = DataLookupTable::from_transaction(tx, &utxos);
+    let lookup_table = DrainLookupTable(LedgerDataLookupTable::from_transaction(tx, &utxos));
+    let ledger_slot_config = to_ledger_slot_config(slot_config);
     let mut costs = CostModelSource::from_pparams(pparams);
     let redeemers = tx.redeemers();
 
-    let result = redeemers
+    redeemers
         .iter()
-        .map(|r| eval_redeemer_inner(r, tx, &utxos, &lookup_table, slot_config, &mut costs))
-        .collect();
-
-    let mut stack = Vec::new();
-    lookup_table.drain_datums(|d| drain_plutus_data(d, &mut stack));
-
-    result
+        .map(|r| {
+            eval_redeemer_inner(
+                r,
+                tx,
+                &utxos,
+                &lookup_table.0,
+                &ledger_slot_config,
+                &mut costs,
+            )
+        })
+        .collect()
 }
 
 struct EvalEnv<'a> {
@@ -289,9 +300,9 @@ fn execute_script(
 fn eval_redeemer_inner(
     redeemer: &MultiEraRedeemer,
     tx: &MultiEraTx,
-    utxos: &[ResolvedInput],
-    lookup_table: &DataLookupTable,
-    slot_config: &SlotConfig,
+    utxos: &[LedgerResolvedInput],
+    lookup_table: &LedgerDataLookupTable,
+    slot_config: &LedgerSlotConfig,
     costs: &mut CostModelSource<'_>,
 ) -> Result<TxEvalResult, Error> {
     // TODO: trickle down the use of MultiEraX structs instead of dealing with
@@ -305,13 +316,14 @@ fn eval_redeemer_inner(
     let protocol = costs.protocol();
     let budget = costs.budget();
 
-    match find_script(&redeemer.0, tx, utxos, lookup_table)? {
+    match find_script(&redeemer.0, tx, utxos, lookup_table).map_err(Error::from_ledger)? {
         (ScriptVersion::Native(_), _) => Err(Error::NativeScriptPhaseTwo),
 
         (ScriptVersion::V1(script), datum) => {
             let mut datum = DrainDatum(datum);
             let cost_model = costs.get(Language::PlutusV1)?;
-            let tx_info = TxInfoV1::from_transaction(tx, utxos, slot_config)?;
+            let tx_info =
+                TxInfoV1::from_transaction(tx, utxos, slot_config).map_err(Error::from_ledger)?;
             execute_script(
                 Language::PlutusV1,
                 tx_info,
@@ -329,7 +341,8 @@ fn eval_redeemer_inner(
         (ScriptVersion::V2(script), datum) => {
             let mut datum = DrainDatum(datum);
             let cost_model = costs.get(Language::PlutusV2)?;
-            let tx_info = TxInfoV2::from_transaction(tx, utxos, slot_config)?;
+            let tx_info =
+                TxInfoV2::from_transaction(tx, utxos, slot_config).map_err(Error::from_ledger)?;
             execute_script(
                 Language::PlutusV2,
                 tx_info,
@@ -347,7 +360,8 @@ fn eval_redeemer_inner(
         (ScriptVersion::V3(script), datum) => {
             let mut datum = DrainDatum(datum);
             let cost_model = costs.get(Language::PlutusV3)?;
-            let tx_info = TxInfoV3::from_transaction(tx, utxos, slot_config)?;
+            let tx_info =
+                TxInfoV3::from_transaction(tx, utxos, slot_config).map_err(Error::from_ledger)?;
             execute_script(
                 Language::PlutusV3,
                 tx_info,
@@ -360,6 +374,71 @@ fn eval_redeemer_inner(
                     budget,
                 },
             )
+        }
+    }
+}
+
+fn to_ledger_slot_config(config: &SlotConfig) -> LedgerSlotConfig {
+    ledger_sc::SlotConfig {
+        slot_length: config.slot_length,
+        zero_slot: config.zero_slot,
+        zero_time: config.zero_time,
+    }
+}
+
+fn to_ledger_utxos<'a>(utxos: &'a [ResolvedInput<'a>]) -> Vec<LedgerResolvedInput<'a>> {
+    utxos
+        .iter()
+        .map(|u| ledger_sc::ResolvedInput {
+            input: u.input.clone(),
+            output: u.output.clone(),
+        })
+        .collect()
+}
+
+fn eval_redeemer_v1(
+    redeemer: &MultiEraRedeemer,
+    tx: &MultiEraTx,
+    utxos: &[ResolvedInput],
+    lookup_table: &DataLookupTable,
+    slot_config: &SlotConfig,
+    costs: &mut CostModelSource<'_>,
+) -> Result<TxEvalResult, Error> {
+    let ledger_utxos = DrainResolvedInputs(to_ledger_utxos(utxos));
+    let ledger_lookup_table = DrainLookupTable(lookup_table.to_ledger());
+    let ledger_slot_config = to_ledger_slot_config(slot_config);
+    eval_redeemer_inner(
+        redeemer,
+        tx,
+        &ledger_utxos.0,
+        &ledger_lookup_table.0,
+        &ledger_slot_config,
+        costs,
+    )
+}
+
+struct DrainLookupTable(LedgerDataLookupTable);
+
+impl Drop for DrainLookupTable {
+    fn drop(&mut self) {
+        let mut stack = Vec::new();
+        self.0.drain_datums(|d| drain_plutus_data(d, &mut stack));
+    }
+}
+
+struct DrainResolvedInputs<'a>(Vec<LedgerResolvedInput<'a>>);
+
+impl Drop for DrainResolvedInputs<'_> {
+    fn drop(&mut self) {
+        let mut stack = Vec::new();
+        for utxo in &mut self.0 {
+            if let TransactionOutput::PostAlonzo(output) = &mut utxo.output
+                && let Some(raw_datum) = output.datum_option.take()
+                && let DatumOption::Data(wrapped) = raw_datum.unwrap()
+            {
+                let mut data = wrapped.0.unwrap();
+                drain_plutus_data(&mut data, &mut stack);
+            }
         }
     }
 }
@@ -500,7 +579,7 @@ pub fn eval_redeemer(
 ) -> Result<TxEvalResult, Error> {
     let mut costs =
         CostModelSource::mainnet_default(ProtocolVersion::new(protocol_version_major, 0));
-    eval_redeemer_inner(redeemer, tx, utxos, lookup_table, slot_config, &mut costs)
+    eval_redeemer_v1(redeemer, tx, utxos, lookup_table, slot_config, &mut costs)
 }
 
 /// Evaluates a single redeemer using the cost models, protocol version, and
@@ -515,5 +594,5 @@ pub fn eval_redeemer_with_costs(
     pparams: &MultiEraProtocolParameters,
 ) -> Result<TxEvalResult, Error> {
     let mut costs = CostModelSource::from_pparams(pparams);
-    eval_redeemer_inner(redeemer, tx, utxos, lookup_table, slot_config, &mut costs)
+    eval_redeemer_v1(redeemer, tx, utxos, lookup_table, slot_config, &mut costs)
 }
