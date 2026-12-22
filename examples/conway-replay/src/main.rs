@@ -202,9 +202,12 @@ fn main() -> Result<()> {
 
     let timeout = Duration::from_secs(cli.http_timeout_secs);
     let mut control = HttpClient::new(&cli.minibf_url, timeout)?;
-    let end_epoch = match cli.end_epoch {
-        Some(e) => e,
-        None => control.fetch_latest_epoch()?,
+    let (end_epoch, mut latest_epoch) = match cli.end_epoch {
+        Some(e) => (e, None),
+        None => {
+            let latest = control.fetch_latest_epoch()?;
+            (latest, Some(latest))
+        }
     };
     if cli.start_epoch > end_epoch {
         bail!(
@@ -218,25 +221,66 @@ fn main() -> Result<()> {
             .then(|| cli.out.with_extension("checkpoint.json"))
     });
 
-    let (mut epochs_done, resume_from) = if cli.resume {
+    let (
+        mut committed_epochs,
+        mut committed_last_epoch,
+        mut committed_mismatches_bytes,
+        resume_from,
+        resume_mismatches_offset,
+    ) = if cli.resume {
         let cp_path = checkpoint_path.as_ref().expect("checkpoint path set");
         let cp = Checkpoint::load(cp_path)?;
-        cp.validate_start(cli.start_epoch)?;
-        let next = cp.last_completed_epoch + 1;
-        eprintln!(
-            "resuming from checkpoint {} (completed through epoch {})",
-            cp_path.display(),
-            cp.last_completed_epoch
-        );
-        (cp.epochs, next)
+        cp.validate_range(cli.start_epoch, end_epoch)?;
+        let next = cp.next_epoch()?;
+        let resume_offset = if cli.mismatches.is_some() {
+            match cp.mismatches_bytes {
+                Some(offset) => Some(offset),
+                None if cp.epochs.is_empty() => Some(0),
+                None => bail!(
+                    "checkpoint {} is missing mismatches_bytes; cannot safely resume --mismatches",
+                    cp_path.display()
+                ),
+            }
+        } else {
+            None
+        };
+        match cp.last_completed_epoch {
+            Some(last) => eprintln!(
+                "resuming from checkpoint {} (completed through epoch {last})",
+                cp_path.display()
+            ),
+            None => eprintln!(
+                "resuming from checkpoint {} (no finalized epochs yet)",
+                cp_path.display()
+            ),
+        }
+        (
+            cp.epochs,
+            cp.last_completed_epoch,
+            resume_offset.or(cp.mismatches_bytes),
+            next,
+            resume_offset,
+        )
     } else {
-        (Vec::new(), cli.start_epoch)
+        (
+            Vec::new(),
+            None,
+            cli.mismatches.as_ref().map(|_| 0),
+            cli.start_epoch,
+            None,
+        )
     };
 
     let mut mismatch_writer = match &cli.mismatches {
-        Some(p) => Some(MismatchWriter::open(p, cli.resume)?),
+        Some(p) => Some(MismatchWriter::open(p, resume_mismatches_offset)?),
         None => None,
     };
+
+    if latest_epoch.is_none() && resume_from <= end_epoch {
+        latest_epoch = control.fetch_latest_epoch_optional()?;
+    }
+
+    let mut open_epochs: Vec<EpochSummary> = Vec::new();
 
     let mut imm = match &cli.immutable_dir {
         Some(dir) if resume_from <= end_epoch => {
@@ -408,9 +452,11 @@ fn main() -> Result<()> {
             }
         }
 
-        if let Some(w) = mismatch_writer.as_mut() {
-            w.flush()?;
-        }
+        let flushed_bytes = match mismatch_writer.as_mut() {
+            Some(w) => Some(w.flush()?),
+            None => None,
+        };
+        let is_closed = use_imm || latest_epoch.is_none_or(|latest| epoch < latest);
         timings.total_secs = ep_start.elapsed().as_secs_f64();
         eprintln!(
             "epoch {epoch} (PV {}.{}, {source}): {} blocks, {} script txs, {} ok, {} over, {} fail, {} err, {} missing, {:.2}s",
@@ -426,33 +472,49 @@ fn main() -> Result<()> {
             timings.total_secs,
         );
 
-        epochs_done.push(EpochSummary {
+        let ep_summary = EpochSummary {
             epoch,
             protocol_major: params.protocol_major_ver,
             protocol_minor: params.protocol_minor_ver,
             source: source.to_string(),
             stats,
             timings,
-        });
+        };
+
+        if is_closed {
+            committed_epochs.push(ep_summary);
+            committed_last_epoch = Some(epoch);
+            committed_mismatches_bytes = flushed_bytes;
+        } else {
+            eprintln!(
+                "epoch {epoch} is still open at the endpoint; included in summary but not finalized in checkpoint"
+            );
+            open_epochs.push(ep_summary);
+        }
 
         if let Some(cp_path) = &checkpoint_path {
             let cp = Checkpoint {
                 start_epoch: cli.start_epoch,
-                last_completed_epoch: epoch,
-                epochs: epochs_done.clone(),
+                last_completed_epoch: committed_last_epoch,
+                mismatches_bytes: committed_mismatches_bytes,
+                epochs: committed_epochs.clone(),
             };
             cp.save(cp_path)?;
         }
+        let mut all_epochs = committed_epochs.clone();
+        all_epochs.extend(open_epochs.iter().cloned());
         write_summary(
             &cli.out,
-            &build_summary(cli.start_epoch, end_epoch, epochs_done.clone()),
+            &build_summary(cli.start_epoch, end_epoch, all_epochs),
         )?;
     }
 
-    if epochs_done.is_empty() || resume_from > end_epoch {
+    if (committed_epochs.is_empty() && open_epochs.is_empty()) || resume_from > end_epoch {
+        let mut all_epochs = committed_epochs;
+        all_epochs.extend(open_epochs);
         write_summary(
             &cli.out,
-            &build_summary(cli.start_epoch, end_epoch, epochs_done),
+            &build_summary(cli.start_epoch, end_epoch, all_epochs),
         )?;
     }
     Ok(())

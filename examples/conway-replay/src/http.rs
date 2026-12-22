@@ -11,6 +11,8 @@ use serde::de::DeserializeOwned;
 
 use crate::decode::MinibfEpochParams;
 
+const PAGE_SIZE: usize = 100;
+
 #[derive(Deserialize)]
 struct LatestEpoch {
     epoch: u64,
@@ -199,28 +201,33 @@ impl HttpClient {
         Ok(Some(parsed))
     }
 
+    pub fn get_required_json<T: DeserializeOwned>(&mut self, path: &str) -> Result<T> {
+        self.get_json(path)?
+            .with_context(|| format!("GET {path} returned 404"))
+    }
+
+    pub fn fetch_latest_epoch_optional(&mut self) -> Result<Option<u64>> {
+        let resp: Option<LatestEpoch> = self.get_json("/epochs/latest")?;
+        Ok(resp.map(|r| r.epoch))
+    }
+
     pub fn fetch_latest_epoch(&mut self) -> Result<u64> {
-        let resp: LatestEpoch = self
-            .get_json("/epochs/latest")?
-            .context("GET /epochs/latest returned 404")?;
-        Ok(resp.epoch)
+        self.fetch_latest_epoch_optional()?
+            .context("GET /epochs/latest returned 404")
     }
 
     pub fn fetch_epoch_parameters(&mut self, epoch: u64) -> Result<MinibfEpochParams> {
-        self.get_json(&format!("/epochs/{epoch}/parameters"))?
-            .with_context(|| format!("GET /epochs/{epoch}/parameters returned 404"))
+        self.get_required_json(&format!("/epochs/{epoch}/parameters"))
     }
 
     pub fn fetch_epoch_blocks(&mut self, epoch: u64) -> Result<Vec<String>> {
         let mut out = Vec::new();
         for page in 1u64.. {
-            let path = format!("/epochs/{epoch}/blocks?count=100&page={page}");
-            let Some(hashes): Option<Vec<String>> = self.get_json(&path)? else {
-                break;
-            };
+            let path = format!("/epochs/{epoch}/blocks?count={PAGE_SIZE}&page={page}");
+            let hashes: Vec<String> = self.get_required_json(&path)?;
             let n = hashes.len();
             out.extend(hashes);
-            if n < 100 {
+            if n < PAGE_SIZE {
                 break;
             }
         }
@@ -230,17 +237,15 @@ impl HttpClient {
     pub fn fetch_block_txs_cbor(&mut self, block_hash: &str) -> Result<Vec<Vec<u8>>> {
         let mut out = Vec::new();
         for page in 1u64.. {
-            let path = format!("/blocks/{block_hash}/txs/cbor?count=100&page={page}");
-            let Some(entries): Option<Vec<TxCborEntry>> = self.get_json(&path)? else {
-                break;
-            };
+            let path = format!("/blocks/{block_hash}/txs/cbor?count={PAGE_SIZE}&page={page}");
+            let entries: Vec<TxCborEntry> = self.get_required_json(&path)?;
             let n = entries.len();
             for entry in entries {
                 let bytes = hex::decode(entry.cbor.trim())
                     .with_context(|| format!("decode tx cbor hex in block {block_hash}"))?;
                 out.push(bytes);
             }
-            if n < 100 {
+            if n < PAGE_SIZE {
                 break;
             }
         }
@@ -385,5 +390,110 @@ mod tests {
         );
         assert!(client.get_optional("/missing").unwrap().is_none());
         server.join().unwrap();
+    }
+
+    fn spawn_scripted_server(responses: Vec<(u16, String)>) -> (String, thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = thread::spawn(move || {
+            for (status, body) in responses {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut req = String::new();
+                loop {
+                    req.clear();
+                    if reader.read_line(&mut req).unwrap() == 0 || req.trim().is_empty() {
+                        break;
+                    }
+                }
+                let reason = match status {
+                    200 => "OK",
+                    404 => "Not Found",
+                    _ => "Error",
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(resp.as_bytes()).unwrap();
+                stream.flush().unwrap();
+            }
+        });
+        (format!("http://{addr}"), handle)
+    }
+
+    #[test]
+    fn block_txs_cbor_errors_on_404_and_stops_on_short_page() {
+        let (url, h) = spawn_scripted_server(vec![(404, r#"{"error":"missing"}"#.into())]);
+        let mut client = HttpClient::new(&url, Duration::from_secs(5)).unwrap();
+        assert!(client.fetch_block_txs_cbor("blk1").is_err());
+        h.join().unwrap();
+
+        let full_page = serde_json::to_string(
+            &(0..PAGE_SIZE)
+                .map(|_| serde_json::json!({"cbor": "0102"}))
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        let (url, h) = spawn_scripted_server(vec![(200, full_page.clone()), (404, "{}".into())]);
+        let mut client = HttpClient::new(&url, Duration::from_secs(5)).unwrap();
+        assert!(client.fetch_block_txs_cbor("blk2").is_err());
+        h.join().unwrap();
+
+        let (url, h) = spawn_scripted_server(vec![
+            (200, "[]".into()),
+            (200, r#"[{"cbor":"aabb"}]"#.into()),
+            (200, full_page),
+            (200, "[]".into()),
+        ]);
+        let mut client = HttpClient::new(&url, Duration::from_secs(5)).unwrap();
+        assert!(client.fetch_block_txs_cbor("empty").unwrap().is_empty());
+        assert_eq!(
+            client.fetch_block_txs_cbor("partial").unwrap(),
+            vec![vec![0xaa, 0xbb]]
+        );
+        assert_eq!(
+            client.fetch_block_txs_cbor("exact").unwrap().len(),
+            PAGE_SIZE
+        );
+        h.join().unwrap();
+    }
+
+    #[test]
+    fn epoch_blocks_errors_on_404_and_stops_on_short_page() {
+        let (url, h) = spawn_scripted_server(vec![(404, "{}".into())]);
+        let mut client = HttpClient::new(&url, Duration::from_secs(5)).unwrap();
+        assert!(client.fetch_epoch_blocks(600).is_err());
+        h.join().unwrap();
+
+        let full_page = serde_json::to_string(
+            &(0..PAGE_SIZE)
+                .map(|i| format!("{i:064x}"))
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        let (url, h) = spawn_scripted_server(vec![(200, full_page.clone()), (404, "{}".into())]);
+        let mut client = HttpClient::new(&url, Duration::from_secs(5)).unwrap();
+        assert!(client.fetch_epoch_blocks(600).is_err());
+        h.join().unwrap();
+
+        let (url, h) = spawn_scripted_server(vec![(200, full_page), (200, "[]".into())]);
+        let mut client = HttpClient::new(&url, Duration::from_secs(5)).unwrap();
+        assert_eq!(client.fetch_epoch_blocks(600).unwrap().len(), PAGE_SIZE);
+        h.join().unwrap();
+    }
+
+    #[test]
+    fn optional_endpoints_return_none_on_404() {
+        let (url, h) = spawn_scripted_server(vec![
+            (404, "{}".into()),
+            (200, r#"{"epoch":674}"#.into()),
+            (404, "{}".into()),
+        ]);
+        let mut client = HttpClient::new(&url, Duration::from_secs(5)).unwrap();
+        assert!(client.fetch_tx_cbor("missing").unwrap().is_none());
+        assert_eq!(client.fetch_latest_epoch_optional().unwrap(), Some(674));
+        assert_eq!(client.fetch_latest_epoch_optional().unwrap(), None);
+        h.join().unwrap();
     }
 }

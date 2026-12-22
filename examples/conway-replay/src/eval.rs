@@ -298,10 +298,25 @@ pub fn classify_and_record(
                 }
             } else if any_script_fail || !over_diffs.is_empty() {
                 stats.invalid_rejected = 1;
-                TxClassification {
-                    stats,
-                    mismatch: None,
-                }
+                let mismatch = if !over_diffs.is_empty() {
+                    let detail = if any_script_fail {
+                        format!(
+                            "{} redeemer(s) over declared budget (script also failed: {})",
+                            over_diffs.len(),
+                            first_fail_msg.unwrap_or_else(|| "script failed".to_string())
+                        )
+                    } else {
+                        format!("{} redeemer(s) over declared budget", over_diffs.len())
+                    };
+                    Some(make_mismatch(
+                        "invalid_over_budget",
+                        Some(detail),
+                        over_diffs,
+                    ))
+                } else {
+                    None
+                };
+                TxClassification { stats, mismatch }
             } else {
                 stats.invalid_accepted = 1;
                 *stats
@@ -540,7 +555,59 @@ mod tests {
             vec![],
         );
         assert_eq!(inv_over.stats.invalid_rejected, 1);
-        assert!(inv_over.mismatch.is_none());
+        assert_eq!(inv_over.stats.budget_over, 1);
+        let inv_over_m = inv_over
+            .mismatch
+            .expect("every over-budget tx must have a JSONL record");
+        assert_eq!(inv_over_m.kind, "invalid_over_budget");
+        assert!(!inv_over_m.on_chain_valid);
+        assert_eq!(inv_over_m.over_budget_redeemers.len(), 1);
+        assert_eq!(inv_over_m.over_budget_redeemers[0].eval_mem, 101);
+        assert_eq!(inv_over_m.over_budget_redeemers[0].decl_mem, 100);
+
+        let inv_over_steps = classify_and_record(
+            600,
+            10,
+            "t10b".into(),
+            false,
+            &r,
+            EvalOutcome::Ok(vec![eval("Spend", 0, 100, 1001, true)]),
+            vec![],
+        );
+        assert_eq!(inv_over_steps.stats.invalid_rejected, 1);
+        assert_eq!(inv_over_steps.stats.budget_over, 1);
+        let inv_over_steps_m = inv_over_steps
+            .mismatch
+            .expect("invalid steps overrun must have a JSONL record");
+        assert_eq!(inv_over_steps_m.kind, "invalid_over_budget");
+        assert!(!inv_over_steps_m.on_chain_valid);
+        assert_eq!(inv_over_steps_m.over_budget_redeemers.len(), 1);
+        assert_eq!(inv_over_steps_m.over_budget_redeemers[0].eval_steps, 1001);
+        assert_eq!(inv_over_steps_m.over_budget_redeemers[0].decl_steps, 1000);
+
+        let inv_fail_and_over = classify_and_record(
+            600,
+            10,
+            "t10c".into(),
+            false,
+            &r,
+            EvalOutcome::Ok(vec![eval("Spend", 0, 101, 1001, false)]),
+            vec![],
+        );
+        assert_eq!(inv_fail_and_over.stats.invalid_rejected, 1);
+        assert_eq!(inv_fail_and_over.stats.budget_over, 1);
+        let inv_fail_and_over_m = inv_fail_and_over
+            .mismatch
+            .expect("invalid script failure with overrun must have a JSONL record");
+        assert_eq!(inv_fail_and_over_m.kind, "invalid_over_budget");
+        assert!(!inv_fail_and_over_m.on_chain_valid);
+        assert_eq!(inv_fail_and_over_m.over_budget_redeemers.len(), 1);
+        assert!(
+            inv_fail_and_over_m
+                .detail
+                .as_deref()
+                .is_some_and(|d| d.contains("script also failed"))
+        );
 
         let inv_accepted = classify_and_record(
             600,

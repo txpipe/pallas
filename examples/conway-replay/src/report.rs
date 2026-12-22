@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufWriter, Write};
+use std::io::{BufWriter, Seek, SeekFrom, Write};
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
@@ -127,7 +127,9 @@ pub fn build_summary(start_epoch: u64, end_epoch: u64, epochs: Vec<EpochSummary>
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Checkpoint {
     pub start_epoch: u64,
-    pub last_completed_epoch: u64,
+    pub last_completed_epoch: Option<u64>,
+    #[serde(default)]
+    pub mismatches_bytes: Option<u64>,
     pub epochs: Vec<EpochSummary>,
 }
 
@@ -152,6 +154,48 @@ impl Checkpoint {
             );
         }
         Ok(())
+    }
+
+    pub fn validate_range(&self, start_epoch: u64, end_epoch: u64) -> Result<()> {
+        self.validate_start(start_epoch)?;
+        if let Some(last) = self.last_completed_epoch {
+            if last > end_epoch {
+                bail!(
+                    "checkpoint last_completed_epoch ({last}) exceeds requested --end-epoch ({end_epoch})"
+                );
+            }
+            if last.checked_add(1).is_none_or(|next| next < start_epoch) {
+                bail!(
+                    "checkpoint last_completed_epoch ({last}) is incompatible with requested --start-epoch ({start_epoch})"
+                );
+            }
+        }
+        for ep in &self.epochs {
+            if ep.epoch < start_epoch || ep.epoch > end_epoch {
+                bail!(
+                    "checkpoint contains epoch {} outside requested range {start_epoch}..={end_epoch}",
+                    ep.epoch
+                );
+            }
+            if let Some(last) = self.last_completed_epoch
+                && ep.epoch > last
+            {
+                bail!(
+                    "checkpoint contains epoch {} after last_completed_epoch ({last})",
+                    ep.epoch
+                );
+            }
+        }
+        Ok(())
+    }
+
+    pub fn next_epoch(&self) -> Result<u64> {
+        match self.last_completed_epoch {
+            Some(last) => last
+                .checked_add(1)
+                .context("checkpoint last_completed_epoch overflow"),
+            None => Ok(self.start_epoch),
+        }
     }
 }
 
@@ -207,19 +251,49 @@ pub struct MismatchWriter {
 }
 
 impl MismatchWriter {
-    pub fn open(path: &Path, append: bool) -> Result<Self> {
+    pub fn open(path: &Path, resume_offset: Option<u64>) -> Result<Self> {
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
             fs::create_dir_all(parent)?;
         }
-        let file = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .append(append)
-            .truncate(!append)
-            .open(path)
-            .with_context(|| format!("open mismatches file {}", path.display()))?;
+        let file = match resume_offset {
+            Some(offset) if offset > 0 => {
+                let mut file = OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(path)
+                    .with_context(|| {
+                        format!("open mismatches file {} for resume", path.display())
+                    })?;
+                let len = file
+                    .metadata()
+                    .with_context(|| format!("stat mismatches file {}", path.display()))?
+                    .len();
+                if len < offset {
+                    bail!(
+                        "mismatches file {} ({len} bytes) is shorter than checkpoint offset ({offset} bytes)",
+                        path.display()
+                    );
+                }
+                file.set_len(offset).with_context(|| {
+                    format!(
+                        "truncate mismatches file {} to {offset} bytes",
+                        path.display()
+                    )
+                })?;
+                file.seek(SeekFrom::Start(offset)).with_context(|| {
+                    format!("seek mismatches file {} to {offset}", path.display())
+                })?;
+                file
+            }
+            _ => OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(path)
+                .with_context(|| format!("open mismatches file {}", path.display()))?,
+        };
         Ok(Self {
             writer: BufWriter::new(file),
         })
@@ -231,9 +305,10 @@ impl MismatchWriter {
         Ok(())
     }
 
-    pub fn flush(&mut self) -> Result<()> {
+    pub fn flush(&mut self) -> Result<u64> {
         self.writer.flush()?;
-        Ok(())
+        self.writer.get_ref().sync_data()?;
+        Ok(self.writer.stream_position()?)
     }
 }
 
@@ -282,20 +357,97 @@ mod tests {
     }
 
     #[test]
-    fn checkpoint_round_trip_and_start_epoch_validation() {
+    fn checkpoint_round_trip_and_range_validation() {
         let dir = std::env::temp_dir().join(format!("conway-replay-test-{}", std::process::id()));
         let path = dir.join("checkpoint.json");
         let cp = Checkpoint {
             start_epoch: 507,
-            last_completed_epoch: 508,
+            last_completed_epoch: Some(508),
+            mismatches_bytes: Some(128),
             epochs: vec![ep(507, 9, 5, 5, 1.0), ep(508, 9, 6, 6, 1.0)],
         };
         cp.save(&path).unwrap();
         let loaded = Checkpoint::load(&path).unwrap();
-        assert_eq!(loaded.last_completed_epoch, 508);
+        assert_eq!(loaded.last_completed_epoch, Some(508));
+        assert_eq!(loaded.mismatches_bytes, Some(128));
         assert_eq!(loaded.epochs.len(), 2);
-        assert!(loaded.validate_start(507).is_ok());
-        assert!(loaded.validate_start(508).is_err());
+        assert_eq!(loaded.next_epoch().unwrap(), 509);
+        assert!(loaded.validate_range(507, 508).is_ok());
+        assert!(loaded.validate_range(507, 510).is_ok());
+        assert!(loaded.validate_range(508, 510).is_err());
+        assert!(loaded.validate_range(507, 507).is_err());
+
+        let open_cp = Checkpoint {
+            start_epoch: 600,
+            last_completed_epoch: None,
+            mismatches_bytes: Some(0),
+            epochs: vec![],
+        };
+        assert_eq!(open_cp.next_epoch().unwrap(), 600);
+        assert!(open_cp.validate_range(600, 600).is_ok());
+        assert!(open_cp.validate_range(600, 605).is_ok());
+
+        let pre_start = Checkpoint {
+            start_epoch: 600,
+            last_completed_epoch: Some(599),
+            mismatches_bytes: None,
+            epochs: vec![],
+        };
+        assert_eq!(pre_start.next_epoch().unwrap(), 600);
+        assert!(pre_start.validate_range(600, 600).is_ok());
+
+        let bad_epoch = Checkpoint {
+            start_epoch: 600,
+            last_completed_epoch: Some(600),
+            mismatches_bytes: Some(0),
+            epochs: vec![ep(601, 11, 1, 1, 1.0)],
+        };
+        assert!(bad_epoch.validate_range(600, 605).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mismatch_writer_truncates_to_committed_offset_and_rejects_short_file() {
+        let dir =
+            std::env::temp_dir().join(format!("conway-replay-mismatch-{}", std::process::id()));
+        let path = dir.join("mismatches.jsonl");
+        let rec = |hash: &str| MismatchRecord {
+            epoch: 600,
+            protocol_major: 11,
+            tx_hash: hash.into(),
+            on_chain_valid: true,
+            kind: "valid_eval_err".into(),
+            detail: Some("err".into()),
+            over_budget_redeemers: vec![],
+            missing_utxos: vec![],
+        };
+
+        let mut w = MismatchWriter::open(&path, None).unwrap();
+        w.write(&rec("committed")).unwrap();
+        let committed = w.flush().unwrap();
+        w.write(&rec("uncommitted")).unwrap();
+        let dirty_len = w.flush().unwrap();
+        assert!(dirty_len > committed);
+        drop(w);
+
+        let mut w2 = MismatchWriter::open(&path, Some(committed)).unwrap();
+        w2.write(&rec("replayed")).unwrap();
+        let final_len = w2.flush().unwrap();
+        drop(w2);
+
+        assert_eq!(fs::metadata(&path).unwrap().len(), final_len);
+        let lines: Vec<MismatchRecord> = fs::read_to_string(&path)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].tx_hash, "committed");
+        assert_eq!(lines[1].tx_hash, "replayed");
+
+        assert!(MismatchWriter::open(&path, Some(final_len + 10)).is_err());
+
         let _ = fs::remove_dir_all(&dir);
     }
 }
