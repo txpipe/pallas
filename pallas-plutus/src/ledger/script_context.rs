@@ -469,6 +469,11 @@ pub struct SlotConfig {
     pub slot_length: u64,
     pub zero_slot: u64,
     pub zero_time: u64,
+    /// Duration of a pre-`zero_slot` (Byron-era) slot in milliseconds.
+    ///
+    /// When `None`, slots earlier than `zero_slot` fail with
+    /// [`Error::SlotTooFarInThePast`].
+    pub byron_slot_length: Option<u64>,
 }
 
 impl Default for SlotConfig {
@@ -477,6 +482,7 @@ impl Default for SlotConfig {
             slot_length: 1000,
             zero_slot: 4492800,
             zero_time: 1596059091000,
+            byron_slot_length: Some(20_000),
         }
     }
 }
@@ -625,9 +631,24 @@ pub fn get_validity_range_info(
 ) -> Result<TimeRange, Error> {
     fn slot_to_begin_posix_time(slot: u64, sc: &SlotConfig) -> Result<u64, Error> {
         if slot < sc.zero_slot {
-            return Err(Error::SlotTooFarInThePast {
-                oldest_allowed: sc.zero_slot,
-            });
+            let Some(byron_slot_length) = sc.byron_slot_length else {
+                return Err(Error::SlotTooFarInThePast {
+                    oldest_allowed: sc.zero_slot,
+                });
+            };
+            let slots_before = sc.zero_slot - slot;
+            let ms_before =
+                slots_before
+                    .checked_mul(byron_slot_length)
+                    .ok_or(Error::SlotTooFarInThePast {
+                        oldest_allowed: sc.zero_slot,
+                    })?;
+            return sc
+                .zero_time
+                .checked_sub(ms_before)
+                .ok_or(Error::SlotTooFarInThePast {
+                    oldest_allowed: sc.zero_slot,
+                });
         }
         let ms_after_begin = (slot - sc.zero_slot) * sc.slot_length;
         Ok(sc.zero_time + ms_after_begin)
@@ -1040,11 +1061,19 @@ fn sort_value(value: &Value) -> Value {
             for (policy_id, tokens) in ma.iter().sorted() {
                 let mut inner_btree = BTreeMap::new();
                 for (asset_name, quantity) in tokens.iter().sorted() {
-                    inner_btree.insert(asset_name.clone(), *quantity);
+                    if u64::from(*quantity) != 0 {
+                        inner_btree.insert(asset_name.clone(), *quantity);
+                    }
                 }
-                ma_btree.insert(*policy_id, inner_btree);
+                if !inner_btree.is_empty() {
+                    ma_btree.insert(*policy_id, inner_btree);
+                }
             }
-            Value::Multiasset(*coin, ma_btree)
+            if ma_btree.is_empty() {
+                Value::Coin(*coin)
+            } else {
+                Value::Multiasset(*coin, ma_btree)
+            }
         }
     }
 }
@@ -1601,5 +1630,122 @@ mod tests {
         let mut expected = vec![(h0, d0), (h1, d1)];
         expected.sort_by_key(|(h, _)| *h);
         assert_eq!(info, expected);
+    }
+
+    #[test]
+    fn get_validity_range_info_translates_byron_and_shelley_slots() {
+        use super::{TimeRange, get_validity_range_info};
+
+        let sc = SlotConfig::default();
+        let eval_range = |start: Option<u64>, ttl: Option<u64>, config: &SlotConfig| {
+            let tx = empty_conway_tx();
+            let mut body = (*tx.transaction_body).clone();
+            body.validity_interval_start = start;
+            body.ttl = ttl;
+            get_validity_range_info(&body, config)
+        };
+
+        for (slot, expected_ms) in [
+            (0, 1_506_203_091_000),
+            (1_000, 1_506_223_091_000),
+            (58_312, 1_507_369_331_000),
+            (4_492_799, 1_596_059_071_000),
+            (4_492_800, 1_596_059_091_000),
+            (4_492_801, 1_596_059_092_000),
+        ] {
+            let range = eval_range(Some(slot), Some(slot), &sc).expect("valid slot");
+            assert_eq!(
+                range,
+                TimeRange {
+                    lower_bound: Some(expected_ms),
+                    upper_bound: Some(expected_ms),
+                },
+                "slot={slot}"
+            );
+        }
+
+        // Disabled Byron translation rejects slots before zero_slot.
+        let no_byron = SlotConfig {
+            byron_slot_length: None,
+            ..sc.clone()
+        };
+        assert!(matches!(
+            eval_range(Some(1_000), None, &no_byron),
+            Err(Error::SlotTooFarInThePast {
+                oldest_allowed: 4_492_800
+            })
+        ));
+
+        // Multiplication overflow returns SlotTooFarInThePast instead of panicking.
+        let mul_overflow = SlotConfig {
+            slot_length: 1_000,
+            zero_slot: u64::MAX,
+            zero_time: 1_596_059_091_000,
+            byron_slot_length: Some(20_000),
+        };
+        assert!(matches!(
+            eval_range(Some(0), None, &mul_overflow),
+            Err(Error::SlotTooFarInThePast {
+                oldest_allowed: u64::MAX
+            })
+        ));
+
+        // Subtraction underflow returns SlotTooFarInThePast instead of panicking.
+        let sub_underflow = SlotConfig {
+            slot_length: 1_000,
+            zero_slot: 100,
+            zero_time: 1_000,
+            byron_slot_length: Some(20_000),
+        };
+        assert!(matches!(
+            eval_range(Some(0), None, &sub_underflow),
+            Err(Error::SlotTooFarInThePast {
+                oldest_allowed: 100
+            })
+        ));
+    }
+
+    #[test]
+    fn sort_value_prunes_zero_quantities_and_empty_policies() {
+        use super::sort_value;
+
+        let zero: PositiveCoin = minicbor::decode(&[0x00]).unwrap();
+        let pos = PositiveCoin::try_from(42).unwrap();
+        let p1 = Hash::new([1; 28]);
+        let p2 = Hash::new([2; 28]);
+        let p3 = Hash::new([3; 28]);
+        let a_zero = Bytes::from(b"zero".to_vec());
+        let a_pos = Bytes::from(b"pos".to_vec());
+
+        // Mixed policy keeps only positive asset; all-zero and empty policies are dropped.
+        let mixed = Value::Multiasset(
+            1_500_000,
+            BTreeMap::from([
+                (
+                    p1,
+                    BTreeMap::from([(a_zero.clone(), zero), (a_pos.clone(), pos)]),
+                ),
+                (p2, BTreeMap::from([(a_zero.clone(), zero)])),
+                (p3, BTreeMap::new()),
+            ]),
+        );
+        assert_eq!(
+            sort_value(&mixed),
+            Value::Multiasset(
+                1_500_000,
+                BTreeMap::from([(p1, BTreeMap::from([(a_pos, pos)]))])
+            )
+        );
+
+        // All-zero multiasset collapses to Value::Coin.
+        let all_zero = Value::Multiasset(
+            2_000_000,
+            BTreeMap::from([(p2, BTreeMap::from([(a_zero, zero)]))]),
+        );
+        assert_eq!(sort_value(&all_zero), Value::Coin(2_000_000));
+
+        // Empty policy map collapses to Value::Coin.
+        let empty = Value::Multiasset(3_000_000, BTreeMap::new());
+        assert_eq!(sort_value(&empty), Value::Coin(3_000_000));
     }
 }

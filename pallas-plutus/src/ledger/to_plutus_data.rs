@@ -13,11 +13,11 @@ use pallas_codec::utils::{
 use pallas_crypto::hash::Hash;
 use pallas_primitives::NonZeroInt;
 use pallas_primitives::conway::{
-    AssetName, BigInt, Certificate, Coin, Constitution, Constr, DRep, DRepVotingThresholds,
-    DatumOption, ExUnitPrices, ExUnits, GovAction, GovActionId, Mint, PlutusData, PolicyId,
-    PoolVotingThresholds, ProposalProcedure, ProtocolParamUpdate, RationalNumber, Redeemer,
-    ScriptRef, StakeCredential, TransactionInput, TransactionOutput, Value, Vote, Voter,
-    VotingProcedure,
+    AssetName, BigInt, Certificate, Coin, Constitution, Constr, CostModels, DRep,
+    DRepVotingThresholds, DatumOption, ExUnitPrices, ExUnits, GovAction, GovActionId, Mint,
+    PlutusData, PolicyId, PoolVotingThresholds, ProposalProcedure, ProtocolParamUpdate,
+    RationalNumber, Redeemer, ScriptRef, StakeCredential, TransactionInput, TransactionOutput,
+    Value, Vote, Voter, VotingProcedure,
 };
 use pallas_traverse::{ComputeHash, MultiEraNativeScript};
 
@@ -353,6 +353,24 @@ impl ToPlutusData for PositiveCoin {
     }
 }
 
+fn normalize_multiassets(
+    multiassets: &BTreeMap<PolicyId, BTreeMap<AssetName, PositiveCoin>>,
+) -> Vec<(PolicyId, NonEmptyKeyValuePairs<AssetName, PositiveCoin>)> {
+    multiassets
+        .iter()
+        .filter_map(|(policy_id, tokens)| {
+            let non_zero: Vec<(AssetName, PositiveCoin)> = tokens
+                .iter()
+                .filter(|(_, amount)| u64::from(**amount) != 0)
+                .map(|(asset_name, amount)| (asset_name.clone(), *amount))
+                .collect();
+            NonEmptyKeyValuePairs::try_from(non_zero)
+                .ok()
+                .map(|kvp| (*policy_id, kvp))
+        })
+        .collect()
+}
+
 impl ToPlutusData for WithZeroAdaAsset<'_, Value> {
     fn to_plutus_data(&self) -> PlutusData {
         match self.0 {
@@ -360,20 +378,7 @@ impl ToPlutusData for WithZeroAdaAsset<'_, Value> {
                 PlutusData::Map(KeyValuePairs::Def(vec![coin_to_plutus_data(coin)]))
             }
             Value::Multiasset(coin, multiassets) => {
-                let transformed: Vec<(PolicyId, NonEmptyKeyValuePairs<AssetName, PositiveCoin>)> =
-                    multiassets
-                        .iter()
-                        .map(|(policy_id, tokens)| {
-                            let kvp = NonEmptyKeyValuePairs::try_from(
-                                tokens
-                                    .iter()
-                                    .map(|(asset_name, amount)| (asset_name.clone(), *amount))
-                                    .collect::<Vec<_>>(),
-                            )
-                            .expect("Empty tokens map");
-                            (*policy_id, kvp)
-                        })
-                        .collect();
+                let transformed = normalize_multiassets(multiassets);
 
                 value_to_plutus_data(
                     transformed.iter(),
@@ -394,20 +399,7 @@ impl ToPlutusData for Value {
                 vec![]
             })),
             Value::Multiasset(coin, multiassets) => {
-                let transformed: Vec<(PolicyId, NonEmptyKeyValuePairs<AssetName, PositiveCoin>)> =
-                    multiassets
-                        .iter()
-                        .map(|(policy_id, tokens)| {
-                            let kvp = NonEmptyKeyValuePairs::try_from(
-                                tokens
-                                    .iter()
-                                    .map(|(asset_name, amount)| (asset_name.clone(), *amount))
-                                    .collect::<Vec<_>>(),
-                            )
-                            .expect("Empty tokens map");
-                            (*policy_id, kvp)
-                        })
-                        .collect();
+                let transformed = normalize_multiassets(multiassets);
 
                 value_to_plutus_data(
                     transformed.iter(),
@@ -1143,9 +1135,8 @@ impl ToPlutusData for ProtocolParamUpdate {
             push(17, p.to_plutus_data());
         }
 
-        #[allow(clippy::redundant_pattern_matching)]
-        if let Some(_) = self.cost_models_for_script_languages {
-            unimplemented!("TODO: ToPlutusData for cost models.");
+        if let Some(ref p) = self.cost_models_for_script_languages {
+            push(18, p.to_plutus_data());
         }
 
         if let Some(ref p) = self.execution_costs {
@@ -1209,6 +1200,28 @@ impl ToPlutusData for ProtocolParamUpdate {
         }
 
         Data::map(pparams)
+    }
+}
+
+impl ToPlutusData for CostModels {
+    fn to_plutus_data(&self) -> PlutusData {
+        let mut models: BTreeMap<u64, &Vec<i64>> =
+            self.unknown.iter().map(|(k, v)| (*k, v)).collect();
+        if let Some(ref v1) = self.plutus_v1 {
+            models.insert(0, v1);
+        }
+        if let Some(ref v2) = self.plutus_v2 {
+            models.insert(1, v2);
+        }
+        if let Some(ref v3) = self.plutus_v3 {
+            models.insert(2, v3);
+        }
+        Data::map(
+            models
+                .into_iter()
+                .map(|(lang, params)| (lang.to_plutus_data(), params.to_plutus_data()))
+                .collect(),
+        )
     }
 }
 
@@ -1612,5 +1625,128 @@ mod tests {
             WithWrappedTransactionId(&ScriptPurpose::Rewarding(cred.clone())).to_plutus_data(),
             wrap_with_constr(2, WithWrappedStakeCredential(&cred).to_plutus_data())
         );
+    }
+
+    #[test]
+    fn cost_models_and_pparam_update_encode_key_18_sorted_by_language() {
+        let empty = CostModels {
+            plutus_v1: None,
+            plutus_v2: None,
+            plutus_v3: None,
+            unknown: BTreeMap::new(),
+        };
+        assert_eq!(empty.to_plutus_data(), Data::map(vec![]));
+
+        // Known language fields override duplicates in `unknown`, and output is sorted.
+        let models = CostModels {
+            plutus_v1: Some(vec![10, -5]),
+            plutus_v2: Some(vec![20]),
+            plutus_v3: Some(vec![30, 0, -1]),
+            unknown: BTreeMap::from([(1, vec![999]), (5, vec![50, 51]), (3, vec![33])]),
+        };
+        let expected_models = Data::map(vec![
+            (0_u64.to_plutus_data(), vec![10_i64, -5].to_plutus_data()),
+            (1_u64.to_plutus_data(), vec![20_i64].to_plutus_data()),
+            (2_u64.to_plutus_data(), vec![30_i64, 0, -1].to_plutus_data()),
+            (3_u64.to_plutus_data(), vec![33_i64].to_plutus_data()),
+            (5_u64.to_plutus_data(), vec![50_i64, 51].to_plutus_data()),
+        ]);
+        assert_eq!(models.to_plutus_data(), expected_models);
+
+        let update = ProtocolParamUpdate {
+            minfee_a: None,
+            minfee_b: None,
+            max_block_body_size: None,
+            max_transaction_size: None,
+            max_block_header_size: None,
+            key_deposit: None,
+            pool_deposit: None,
+            maximum_epoch: None,
+            desired_number_of_stake_pools: None,
+            pool_pledge_influence: None,
+            expansion_rate: None,
+            treasury_growth_rate: None,
+            min_pool_cost: None,
+            ada_per_utxo_byte: Some(4310),
+            cost_models_for_script_languages: Some(models),
+            execution_costs: Some(ExUnitPrices {
+                mem_price: RationalNumber {
+                    numerator: 1,
+                    denominator: 2,
+                },
+                step_price: RationalNumber {
+                    numerator: 3,
+                    denominator: 4,
+                },
+            }),
+            max_tx_ex_units: None,
+            max_block_ex_units: None,
+            max_value_size: None,
+            collateral_percentage: None,
+            max_collateral_inputs: None,
+            pool_voting_thresholds: None,
+            drep_voting_thresholds: None,
+            min_committee_size: None,
+            committee_term_limit: None,
+            governance_action_validity_period: None,
+            governance_action_deposit: None,
+            drep_deposit: None,
+            drep_inactivity_period: None,
+            minfee_refscript_cost_per_byte: None,
+        };
+        let PlutusData::Map(KeyValuePairs::Def(entries)) = update.to_plutus_data() else {
+            panic!("expected definite map");
+        };
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[0].0, 17_usize.to_plutus_data());
+        assert_eq!(entries[1], (18_usize.to_plutus_data(), expected_models));
+        assert_eq!(entries[2].0, 19_usize.to_plutus_data());
+    }
+
+    #[test]
+    fn value_to_plutus_data_drops_zero_quantities_and_empty_policies() {
+        let zero: PositiveCoin = pallas_codec::minicbor::decode(&[0x00]).unwrap();
+        let pos = PositiveCoin::try_from(7).unwrap();
+        let p1 = Hash::new([1; 28]);
+        let p2 = Hash::new([2; 28]);
+        let p3 = Hash::new([3; 28]);
+        let a_zero = Bytes::from(b"zero".to_vec());
+        let a_pos = Bytes::from(b"pos".to_vec());
+
+        let mixed = Value::Multiasset(
+            1_000_000,
+            BTreeMap::from([
+                (
+                    p1,
+                    BTreeMap::from([(a_zero.clone(), zero), (a_pos.clone(), pos)]),
+                ),
+                (p2, BTreeMap::from([(a_zero.clone(), zero)])),
+                (p3, BTreeMap::new()),
+            ]),
+        );
+        let expected_mixed = Value::Multiasset(
+            1_000_000,
+            BTreeMap::from([(p1, BTreeMap::from([(a_pos, pos)]))]),
+        );
+        assert_eq!(mixed.to_plutus_data(), expected_mixed.to_plutus_data());
+        assert_eq!(
+            WithZeroAdaAsset(&mixed).to_plutus_data(),
+            WithZeroAdaAsset(&expected_mixed).to_plutus_data()
+        );
+
+        for coin in [0_u64, 1_500_000] {
+            let all_zero = Value::Multiasset(
+                coin,
+                BTreeMap::from([(p2, BTreeMap::from([(a_zero.clone(), zero)]))]),
+            );
+            assert_eq!(
+                all_zero.to_plutus_data(),
+                Value::Coin(coin).to_plutus_data()
+            );
+            assert_eq!(
+                WithZeroAdaAsset(&all_zero).to_plutus_data(),
+                WithZeroAdaAsset(&Value::Coin(coin)).to_plutus_data()
+            );
+        }
     }
 }

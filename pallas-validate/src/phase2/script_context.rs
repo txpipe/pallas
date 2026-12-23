@@ -982,15 +982,21 @@ pub fn from_alonzo_value(value: &alonzo::Value) -> Value {
             for (policy_id, tokens) in assets.iter() {
                 let mut inner_btree = BTreeMap::new();
                 for (asset_name, quantity) in tokens.iter() {
-                    inner_btree.insert(
-                        asset_name.clone(),
-                        (*quantity).try_into().expect("0 Ada in output value?"),
-                    );
+                    if let Ok(positive) = PositiveCoin::try_from(*quantity) {
+                        inner_btree.insert(asset_name.clone(), positive);
+                    }
                 }
-                ma_btree.insert(*policy_id, inner_btree);
+                // Preserve originally empty policies for v1 compatibility; drop policies emptied by skipping zeros.
+                if tokens.is_empty() || !inner_btree.is_empty() {
+                    ma_btree.insert(*policy_id, inner_btree);
+                }
             }
 
-            Value::Multiasset(*coin, ma_btree)
+            if ma_btree.is_empty() {
+                Value::Coin(*coin)
+            } else {
+                Value::Multiasset(*coin, ma_btree)
+            }
         }
     }
 }
@@ -1298,5 +1304,98 @@ mod tests {
             vec![no_bytes],
             "a script built in code holds no original bytes"
         );
+    }
+
+    #[test]
+    fn from_alonzo_value_prunes_zero_quantities_and_empty_policies() {
+        use super::from_alonzo_value;
+        use pallas_codec::utils::PositiveCoin;
+        use pallas_primitives::alonzo;
+        use std::collections::BTreeMap;
+
+        let p1 = Hash::new([1; 28]);
+        let p2 = Hash::new([2; 28]);
+        let a_zero = pallas_codec::utils::Bytes::from(b"zero".to_vec());
+        let a_pos = pallas_codec::utils::Bytes::from(b"pos".to_vec());
+
+        let mixed = alonzo::Value::Multiasset(
+            1_500_000,
+            BTreeMap::from([
+                (
+                    p1,
+                    BTreeMap::from([(a_zero.clone(), 0), (a_pos.clone(), 42)]),
+                ),
+                (p2, BTreeMap::from([(a_zero.clone(), 0)])),
+            ]),
+        );
+        assert_eq!(
+            from_alonzo_value(&mixed),
+            Value::Multiasset(
+                1_500_000,
+                BTreeMap::from([(
+                    p1,
+                    BTreeMap::from([(a_pos, PositiveCoin::try_from(42).unwrap())])
+                )]),
+            )
+        );
+
+        let all_zero = alonzo::Value::Multiasset(
+            2_000_000,
+            BTreeMap::from([(p2, BTreeMap::from([(a_zero, 0)]))]),
+        );
+        assert_eq!(from_alonzo_value(&all_zero), Value::Coin(2_000_000));
+    }
+
+    #[test]
+    fn from_alonzo_value_preserves_originally_empty_policies() {
+        use super::from_alonzo_value;
+        use pallas_codec::utils::PositiveCoin;
+        use pallas_primitives::alonzo;
+        use std::collections::BTreeMap;
+
+        let p1 = Hash::new([1; 28]);
+        let p2 = Hash::new([2; 28]);
+        let a_zero = pallas_codec::utils::Bytes::from(b"zero".to_vec());
+        let a_pos = pallas_codec::utils::Bytes::from(b"pos".to_vec());
+
+        let empty_policy =
+            alonzo::Value::Multiasset(1_500_000, BTreeMap::from([(p1, BTreeMap::new())]));
+        assert_eq!(
+            from_alonzo_value(&empty_policy),
+            Value::Multiasset(1_500_000, BTreeMap::from([(p1, BTreeMap::new())]))
+        );
+
+        let empty_and_positive = alonzo::Value::Multiasset(
+            1_500_000,
+            BTreeMap::from([
+                (p1, BTreeMap::new()),
+                (p2, BTreeMap::from([(a_pos.clone(), 42)])),
+            ]),
+        );
+        assert_eq!(
+            from_alonzo_value(&empty_and_positive),
+            Value::Multiasset(
+                1_500_000,
+                BTreeMap::from([
+                    (p1, BTreeMap::new()),
+                    (
+                        p2,
+                        BTreeMap::from([(a_pos, PositiveCoin::try_from(42).unwrap())])
+                    ),
+                ]),
+            )
+        );
+
+        let empty_and_zero_only = alonzo::Value::Multiasset(
+            1_500_000,
+            BTreeMap::from([(p1, BTreeMap::new()), (p2, BTreeMap::from([(a_zero, 0)]))]),
+        );
+        assert_eq!(
+            from_alonzo_value(&empty_and_zero_only),
+            Value::Multiasset(1_500_000, BTreeMap::from([(p1, BTreeMap::new())]))
+        );
+
+        let empty_outer = alonzo::Value::Multiasset(1_500_000, BTreeMap::new());
+        assert_eq!(from_alonzo_value(&empty_outer), Value::Coin(1_500_000));
     }
 }

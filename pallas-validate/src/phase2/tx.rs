@@ -379,10 +379,19 @@ fn eval_redeemer_inner(
 }
 
 fn to_ledger_slot_config(config: &SlotConfig) -> LedgerSlotConfig {
+    let byron_slot_length = match (config.slot_length, config.zero_slot, config.zero_time) {
+        // Mainnet, preprod, and legacy testnet (20s Byron slots).
+        (1_000, 4_492_800, 1_596_059_091_000)
+        | (1_000, 86_400, 1_655_769_600_000)
+        | (1_000, 1_598_400, 1_595_967_616_000) => Some(20_000),
+        _ => None,
+    };
+
     ledger_sc::SlotConfig {
         slot_length: config.slot_length,
         zero_slot: config.zero_slot,
         zero_time: config.zero_time,
+        byron_slot_length,
     }
 }
 
