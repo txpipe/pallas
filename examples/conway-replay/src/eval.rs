@@ -1,16 +1,16 @@
 use std::any::Any;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use pallas_codec::minicbor;
 use pallas_crypto::hash::Hash;
+use pallas_plutus::ledger::script_context::{
+    DataLookupTable, ResolvedInput, ScriptVersion, find_script,
+};
 use pallas_primitives::ExUnits;
 use pallas_traverse::{MultiEraRedeemerTag, MultiEraTx};
 use pallas_validate::{
-    phase2::{
-        script_context::{DataLookupTable, ResolvedInput, ScriptVersion, SlotConfig, find_script},
-        tx::eval_tx,
-    },
+    phase2::{script_context::SlotConfig, tx::eval_tx},
     utils::{MultiEraProtocolParameters, TxoRef, UtxoMap},
 };
 use rayon::prelude::*;
@@ -223,22 +223,39 @@ pub fn classify_and_record(
             }
         }
         EvalOutcome::Ok(evals) => {
-            let decl_map: HashMap<(&str, u32), &RedeemerInfo> = redeemers
-                .iter()
-                .map(|r| ((r.tag.as_str(), r.index), r))
-                .collect();
+            let positional = redeemers.len() == evals.len()
+                && redeemers
+                    .iter()
+                    .zip(evals.iter())
+                    .all(|(r, ev)| r.tag == ev.tag && r.index == ev.index);
+            let mut decl_queues: HashMap<(&str, u32), VecDeque<&RedeemerInfo>> = HashMap::new();
+            if !positional {
+                for r in redeemers {
+                    decl_queues
+                        .entry((r.tag.as_str(), r.index))
+                        .or_default()
+                        .push_back(r);
+                }
+            }
             let mut any_script_fail = false;
             let mut first_fail_msg = None;
             let mut over_diffs = Vec::new();
 
-            for ev in &evals {
+            for (pos, ev) in evals.iter().enumerate() {
                 if !ev.success {
                     any_script_fail = true;
                     if first_fail_msg.is_none() {
                         first_fail_msg = ev.failure_message.clone();
                     }
                 }
-                if let Some(info) = decl_map.get(&(ev.tag.as_str(), ev.index)) {
+                let matched = if positional {
+                    redeemers.get(pos)
+                } else {
+                    decl_queues
+                        .get_mut(&(ev.tag.as_str(), ev.index))
+                        .and_then(VecDeque::pop_front)
+                };
+                if let Some(info) = matched {
                     let over_mem = ev.units.mem > info.declared.mem;
                     let over_steps = ev.units.steps > info.declared.steps;
                     if over_mem || over_steps {
@@ -651,5 +668,217 @@ mod tests {
     fn normalize_cause_collapses_hex_runs() {
         let s = "missing datum 0123456789abcdef0123456789abcdef\nsecond line";
         assert_eq!(normalize_cause(s), "missing datum <hex>");
+    }
+
+    #[test]
+    fn duplicate_redeemer_keys_match_positionally() {
+        let r = [info("Mint", 0, 500, 5000), info("Mint", 0, 100, 1000)];
+
+        let ok = classify_and_record(
+            509,
+            9,
+            "dup-ok".into(),
+            true,
+            &r,
+            EvalOutcome::Ok(vec![
+                eval("Mint", 0, 400, 4000, true),
+                eval("Mint", 0, 100, 1000, true),
+            ]),
+            vec![],
+        );
+        assert_eq!(ok.stats.valid_ok, 1);
+        assert_eq!(ok.stats.valid_over_budget, 0);
+        assert_eq!(ok.stats.budget_under, 1);
+        assert_eq!(ok.stats.budget_exact, 1);
+        assert_eq!(ok.stats.budget_over, 0);
+        assert!(ok.mismatch.is_none());
+
+        let over = classify_and_record(
+            509,
+            9,
+            "dup-over".into(),
+            true,
+            &r,
+            EvalOutcome::Ok(vec![
+                eval("Mint", 0, 501, 4000, true),
+                eval("Mint", 0, 100, 1000, true),
+            ]),
+            vec![],
+        );
+        assert_eq!(over.stats.valid_over_budget, 1);
+        assert_eq!(over.stats.budget_over, 1);
+        assert_eq!(over.stats.budget_exact, 1);
+        let mismatch = over.mismatch.expect("expected valid_over_budget mismatch");
+        assert_eq!(mismatch.kind, "valid_over_budget");
+        assert_eq!(mismatch.over_budget_redeemers.len(), 1);
+        assert_eq!(mismatch.over_budget_redeemers[0].decl_mem, 500);
+        assert_eq!(mismatch.over_budget_redeemers[0].eval_mem, 501);
+    }
+
+    #[test]
+    fn duplicate_redeemer_keys_fallback_to_fifo_queue() {
+        let r = [
+            info("Mint", 0, 500, 5000),
+            info("Spend", 0, 200, 2000),
+            info("Mint", 0, 100, 1000),
+        ];
+
+        let res = classify_and_record(
+            509,
+            9,
+            "dup-fifo".into(),
+            true,
+            &r,
+            EvalOutcome::Ok(vec![
+                eval("Spend", 0, 200, 2000, true),
+                eval("Mint", 0, 400, 4000, true),
+                eval("Mint", 0, 100, 1000, true),
+            ]),
+            vec![],
+        );
+        assert_eq!(res.stats.valid_ok, 1);
+        assert_eq!(res.stats.valid_over_budget, 0);
+        assert_eq!(res.stats.budget_exact, 2);
+        assert_eq!(res.stats.budget_under, 1);
+        assert_eq!(res.stats.budget_over, 0);
+        assert!(res.mismatch.is_none());
+    }
+
+    const EMPTY_CONWAY_TX_CBOR: [u8; 11] = [
+        0x84, // tx
+        0xa3, 0x00, 0x80, 0x01, 0x80, 0x02, 0x00, // body: inputs, outputs, fee
+        0xa0, // empty witness set
+        0xf5, 0xf6, // valid, no aux
+    ];
+
+    fn empty_conway_tx() -> pallas_primitives::conway::Tx<'static> {
+        minicbor::decode(&EMPTY_CONWAY_TX_CBOR).unwrap()
+    }
+
+    #[test]
+    fn redeemer_infos_classifies_conway_reg_certificate() {
+        use pallas_codec::utils::{Bytes, KeepRaw, NonEmptySet};
+        use pallas_primitives::conway::{
+            BigInt, Certificate, PlutusData, PlutusScript, Redeemer, RedeemerTag, Redeemers,
+            StakeCredential, WitnessSet,
+        };
+        use pallas_traverse::ComputeHash;
+
+        let script = PlutusScript::<3>(Bytes::from(vec![0x01, 0x00, 0x00]));
+        let script_hash = script.compute_hash();
+
+        let mut tx = empty_conway_tx();
+        let mut body = (*tx.transaction_body).clone();
+        body.certificates = NonEmptySet::from_vec(vec![Certificate::Reg(
+            StakeCredential::ScriptHash(script_hash),
+            2_000_000,
+        )]);
+        let body_bytes = minicbor::to_vec(&body).unwrap();
+        tx.transaction_body = minicbor::decode(&body_bytes).unwrap();
+
+        let redeemer = Redeemer {
+            tag: RedeemerTag::Cert,
+            index: 0,
+            data: PlutusData::BigInt(BigInt::Int(0_i64.into())),
+            ex_units: ExUnits { mem: 10, steps: 20 },
+        };
+        let ws = WitnessSet {
+            vkeywitness: None,
+            native_script: None,
+            bootstrap_witness: None,
+            plutus_v1_script: None,
+            plutus_data: None,
+            redeemer: Some(KeepRaw::from(Redeemers::List(vec![redeemer]))),
+            plutus_v2_script: None,
+            plutus_v3_script: NonEmptySet::from_vec(vec![script]),
+        };
+        let ws_bytes = minicbor::to_vec(&ws).unwrap();
+        tx.transaction_witness_set = minicbor::decode(&ws_bytes).unwrap();
+
+        let tx_cbor = minicbor::to_vec(&tx).unwrap();
+        let multi_tx = MultiEraTx::decode(&tx_cbor).unwrap();
+        let infos = redeemer_infos(&multi_tx, &UtxoMap::new());
+        assert_eq!(infos.len(), 1);
+        assert_eq!(infos[0].tag, "Cert");
+        assert_eq!(infos[0].index, 0);
+        assert_eq!(infos[0].language, "PlutusV3");
+    }
+
+    #[test]
+    fn redeemer_infos_handles_legacy_zero_quantity_native_asset() {
+        use std::collections::BTreeMap;
+
+        use pallas_codec::utils::{Bytes, KeepRaw, NonEmptySet, Set};
+        use pallas_primitives::{
+            alonzo,
+            conway::{
+                BigInt, PlutusData, PlutusScript, Redeemer, RedeemerTag, Redeemers,
+                TransactionInput, TransactionOutput, WitnessSet,
+            },
+        };
+        use pallas_traverse::{ComputeHash, Era, OriginalHash};
+        use pallas_validate::utils::EraCbor;
+
+        let script = PlutusScript::<2>(Bytes::from(vec![0x01, 0x00, 0x00]));
+        let script_hash = script.compute_hash();
+
+        let datum = PlutusData::BigInt(BigInt::Int(0_i64.into()));
+        let datum_bytes = minicbor::to_vec(&datum).unwrap();
+        let datum_raw: KeepRaw<'_, PlutusData> = minicbor::decode(&datum_bytes).unwrap();
+        let datum_hash = datum_raw.original_hash();
+
+        let spent_in = TransactionInput {
+            transaction_id: Hash::new([0x42; 32]),
+            index: 0,
+        };
+
+        let mut tx = empty_conway_tx();
+        let mut body = (*tx.transaction_body).clone();
+        body.inputs = Set::from(vec![spent_in.clone()]);
+        let body_bytes = minicbor::to_vec(&body).unwrap();
+        tx.transaction_body = minicbor::decode(&body_bytes).unwrap();
+
+        let redeemer = Redeemer {
+            tag: RedeemerTag::Spend,
+            index: 0,
+            data: PlutusData::BigInt(BigInt::Int(0_i64.into())),
+            ex_units: ExUnits { mem: 10, steps: 20 },
+        };
+        let ws = WitnessSet {
+            vkeywitness: None,
+            native_script: None,
+            bootstrap_witness: None,
+            plutus_v1_script: None,
+            plutus_data: NonEmptySet::from_vec(vec![datum_raw]).map(KeepRaw::from),
+            redeemer: Some(KeepRaw::from(Redeemers::List(vec![redeemer]))),
+            plutus_v2_script: NonEmptySet::from_vec(vec![script]),
+            plutus_v3_script: None,
+        };
+        let ws_bytes = minicbor::to_vec(&ws).unwrap();
+        tx.transaction_witness_set = minicbor::decode(&ws_bytes).unwrap();
+
+        let mut addr = vec![0x71];
+        addr.extend_from_slice(script_hash.as_ref());
+        let assets = BTreeMap::from([(Bytes::from(b"ZERO".to_vec()), 0u64)]);
+        let multiasset = BTreeMap::from([(Hash::new([0xaa; 28]), assets)]);
+        let legacy_out = TransactionOutput::Legacy(KeepRaw::from(alonzo::TransactionOutput {
+            address: Bytes::from(addr),
+            amount: alonzo::Value::Multiasset(2_000_000, multiasset),
+            datum_hash: Some(datum_hash),
+        }));
+        let out_cbor = minicbor::to_vec(&legacy_out).unwrap();
+        let mut utxos = UtxoMap::new();
+        utxos.insert(
+            TxoRef(spent_in.transaction_id, spent_in.index as u32),
+            EraCbor(Era::Alonzo, out_cbor),
+        );
+
+        let tx_cbor = minicbor::to_vec(&tx).unwrap();
+        let multi_tx = MultiEraTx::decode(&tx_cbor).unwrap();
+        let infos = redeemer_infos(&multi_tx, &utxos);
+        assert_eq!(infos.len(), 1);
+        assert_eq!(infos[0].tag, "Spend");
+        assert_eq!(infos[0].index, 0);
+        assert_eq!(infos[0].language, "PlutusV2");
     }
 }

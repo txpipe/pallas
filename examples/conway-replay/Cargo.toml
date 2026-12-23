@@ -13,6 +13,7 @@ pallas-addresses = { path = "../../pallas-addresses" }
 pallas-codec = { path = "../../pallas-codec" }
 pallas-crypto = { path = "../../pallas-crypto" }
 pallas-hardano = { path = "../../pallas-hardano" }
+pallas-plutus = { path = "../../pallas-plutus" }
 pallas-primitives = { path = "../../pallas-primitives" }
 pallas-traverse = { path = "../../pallas-traverse" }
 pallas-validate = { path = "../../pallas-validate", features = ["phase2"] }
