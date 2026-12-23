@@ -231,3 +231,93 @@ fn mainnet_conway_plutus_v1_duplicate_datums_ep520() {
         include_str!("../../test_data/mainnet_epoch_507.cost_models"),
     );
 }
+
+#[test]
+// Mainnet 4afb418ebeff1832a365f67d9cdd6e13c31661aabd7c709875220a40d75c3636 (epoch 515, PV 9):
+// validity_interval_start = 1000 (Byron era slot).
+fn mainnet_conway_byron_validity_start_ep515() {
+    assert_on_chain_units(
+        include_str!("../../test_data/mainnet_conway_byron_slot_ep515.tx"),
+        include_str!("../../test_data/mainnet_conway_byron_slot_ep515.utxos"),
+        (9, 0),
+        include_str!("../../test_data/mainnet_epoch_507.cost_models"),
+    );
+}
+
+#[test]
+// Mainnet 526d77225ca39291d55e834794e7887533f9457f2e867e1342c628a0cdd53c8c (epoch 632, PV 10):
+// validity_interval_start = 1000 (Byron era slot).
+fn mainnet_conway_byron_validity_start_ep632() {
+    assert_on_chain_units(
+        include_str!("../../test_data/mainnet_conway_byron_slot_ep632.tx"),
+        include_str!("../../test_data/mainnet_conway_byron_slot_ep632.utxos"),
+        (10, 0),
+        include_str!("../../test_data/mainnet_epoch_600.cost_models"),
+    );
+}
+
+#[test]
+// Mainnet ecda4e47f7c7b669beed2eeb73b6180a090b2cf3678487736a3db9e6c0683bd3 (epoch 673, PV 11):
+// validity_interval_start = 0 (Byron genesis slot).
+fn mainnet_conway_byron_validity_start_ep673() {
+    assert_on_chain_units(
+        include_str!("../../test_data/mainnet_conway_byron_slot_ep673.tx"),
+        include_str!("../../test_data/mainnet_conway_byron_slot_ep673.utxos"),
+        (11, 0),
+        include_str!("../../test_data/mainnet_epoch_661.cost_models"),
+    );
+}
+
+#[test]
+// Mainnet 51f495aa23f4b3b3aa90afde4a0e67823bb7ac4ac65f5ffbb138373b863f2f74 (epoch 518, PV 9):
+// Propose governance action updating ProtocolParamUpdate cost_models_for_script_languages (key 18).
+fn mainnet_conway_propose_cost_models_ep518() {
+    assert_on_chain_units(
+        include_str!("../../test_data/mainnet_conway_propose_cm_ep518.tx"),
+        include_str!("../../test_data/mainnet_conway_propose_cm_ep518.utxos"),
+        (9, 0),
+        include_str!("../../test_data/mainnet_epoch_507.cost_models"),
+    );
+}
+
+#[test]
+// Mainnet c82f3834898e4d70d3605fa0d92ffe31345701075b107a54309c1525f9581f62 (epoch 633, PV 10):
+// Propose governance action updating ProtocolParamUpdate cost_models_for_script_languages (key 18).
+fn mainnet_conway_propose_cost_models_ep633() {
+    assert_on_chain_units(
+        include_str!("../../test_data/mainnet_conway_propose_cm_ep633.tx"),
+        include_str!("../../test_data/mainnet_conway_propose_cm_ep633.utxos"),
+        (10, 0),
+        include_str!("../../test_data/mainnet_epoch_600.cost_models"),
+    );
+}
+
+#[test]
+// Mainnet 9edff91bb58d0e187a9a793039cd0b4305bee807b38dfcea340951682c4fcd48 (epoch 517, PV 9):
+// spends a PostAlonzo output containing a zero-quantity native asset entry.
+fn mainnet_conway_zero_quantity_post_alonzo_asset() {
+    let utxos_text = include_str!("../../test_data/mainnet_conway_zero_post_alonzo_ep517.utxos");
+    let utxos = load_utxos(utxos_text);
+    let has_zero_post_alonzo_asset = utxos.values().any(|era_cbor| {
+        if let Ok(TransactionOutput::PostAlonzo(output)) = minicbor::decode(&era_cbor.1)
+            && let pallas_primitives::conway::Value::Multiasset(_, ref assets) = output.value
+        {
+            assets
+                .values()
+                .any(|tokens| tokens.values().any(|qty| u64::from(*qty) == 0))
+        } else {
+            false
+        }
+    });
+    assert!(
+        has_zero_post_alonzo_asset,
+        "fixture must contain a PostAlonzo output with a 0-quantity native asset"
+    );
+
+    assert_on_chain_units(
+        include_str!("../../test_data/mainnet_conway_zero_post_alonzo_ep517.tx"),
+        utxos_text,
+        (9, 0),
+        include_str!("../../test_data/mainnet_epoch_507.cost_models"),
+    );
+}
