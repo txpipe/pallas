@@ -889,6 +889,19 @@ fn get_script_hash_from_input(input: &TransactionInput, utxos: &UTxOs) -> Option
     }
 }
 
+/// The reference script of a reference input. The output may date from the
+/// Babbage era, so it is not necessarily a Conway one.
+fn get_script_ref_from_reference_input<'a>(
+    ref_input: &'a TransactionInput,
+    utxos: &'a UTxOs,
+) -> Option<ScriptRef<'a>> {
+    utxos
+        .get(&MultiEraInput::from_alonzo_compatible(ref_input))?
+        .multi_era_script_ref()?
+        .as_conway()
+        .cloned()
+}
+
 /// Whether a reference input carries a Plutus reference script, and its hash
 /// if so.
 ///
@@ -904,85 +917,63 @@ fn get_script_kind_from_reference_input(
     ref_input: &TransactionInput,
     utxos: &UTxOs,
 ) -> Option<ScriptKind> {
-    match utxos
-        .get(&MultiEraInput::from_alonzo_compatible(ref_input))
-        .and_then(MultiEraOutput::as_conway)
-    {
-        Some(TransactionOutput::Legacy(_)) => None,
-        Some(TransactionOutput::PostAlonzo(output)) => {
-            let script_ref_cborwrap = output.script_ref.as_ref()?;
-            Some(match script_ref_cborwrap.clone().unwrap() {
-                ScriptRef::NativeScript(_) => ScriptKind::Native,
-                ScriptRef::PlutusV1Script(plutus_v1_script) => {
-                    // First, the PlutusV1Script header.
-                    let mut val_to_hash: Vec<u8> = vec![1];
-                    // Then, the CBOR content.
-                    val_to_hash.extend_from_slice(plutus_v1_script.as_ref());
-                    ScriptKind::Plutus(pallas_crypto::hash::Hasher::<224>::hash(&val_to_hash))
-                }
-                ScriptRef::PlutusV2Script(plutus_v2_script) => {
-                    // First, the PlutusV2Script header.
-                    let mut val_to_hash: Vec<u8> = vec![2];
-                    // Then, the CBOR content.
-                    val_to_hash.extend_from_slice(plutus_v2_script.as_ref());
-                    ScriptKind::Plutus(pallas_crypto::hash::Hasher::<224>::hash(&val_to_hash))
-                }
-                ScriptRef::PlutusV3Script(plutus_v3_script) => {
-                    // First, the PlutusV3Script header.
-                    let mut val_to_hash: Vec<u8> = vec![3];
-                    // Then, the CBOR content.
-                    val_to_hash.extend_from_slice(plutus_v3_script.as_ref());
-                    ScriptKind::Plutus(pallas_crypto::hash::Hasher::<224>::hash(&val_to_hash))
-                }
-            })
-        }
-        _ => None,
-    }
+    Some(
+        match get_script_ref_from_reference_input(ref_input, utxos)? {
+            ScriptRef::NativeScript(_) => ScriptKind::Native,
+            ScriptRef::PlutusV1Script(plutus_v1_script) => {
+                // First, the PlutusV1Script header.
+                let mut val_to_hash: Vec<u8> = vec![1];
+                // Then, the CBOR content.
+                val_to_hash.extend_from_slice(plutus_v1_script.as_ref());
+                ScriptKind::Plutus(pallas_crypto::hash::Hasher::<224>::hash(&val_to_hash))
+            }
+            ScriptRef::PlutusV2Script(plutus_v2_script) => {
+                // First, the PlutusV2Script header.
+                let mut val_to_hash: Vec<u8> = vec![2];
+                // Then, the CBOR content.
+                val_to_hash.extend_from_slice(plutus_v2_script.as_ref());
+                ScriptKind::Plutus(pallas_crypto::hash::Hasher::<224>::hash(&val_to_hash))
+            }
+            ScriptRef::PlutusV3Script(plutus_v3_script) => {
+                // First, the PlutusV3Script header.
+                let mut val_to_hash: Vec<u8> = vec![3];
+                // Then, the CBOR content.
+                val_to_hash.extend_from_slice(plutus_v3_script.as_ref());
+                ScriptKind::Plutus(pallas_crypto::hash::Hasher::<224>::hash(&val_to_hash))
+            }
+        },
+    )
 }
 
 fn get_script_hash_from_reference_input(
     ref_input: &TransactionInput,
     utxos: &UTxOs,
 ) -> Option<PolicyId> {
-    match utxos
-        .get(&MultiEraInput::from_alonzo_compatible(ref_input))
-        .and_then(MultiEraOutput::as_conway)
-    {
-        Some(TransactionOutput::Legacy(_)) => None,
-        Some(TransactionOutput::PostAlonzo(output)) => {
-            if let Some(script_ref_cborwrap) = &output.script_ref {
-                match script_ref_cborwrap.clone().unwrap() {
-                    ScriptRef::NativeScript(native_script) => {
-                        return Some(
-                            MultiEraNativeScript::from_alonzo_compatible(&native_script).hash(),
-                        );
-                    }
-                    ScriptRef::PlutusV1Script(plutus_v1_script) => {
-                        // First, the PlutusV1Script header.
-                        let mut val_to_hash: Vec<u8> = vec![1];
-                        // Then, the CBOR content.
-                        val_to_hash.extend_from_slice(plutus_v1_script.as_ref());
-                        return Some(pallas_crypto::hash::Hasher::<224>::hash(&val_to_hash));
-                    }
-                    ScriptRef::PlutusV2Script(plutus_v2_script) => {
-                        // First, the PlutusV2Script header.
-                        let mut val_to_hash: Vec<u8> = vec![2];
-                        // Then, the CBOR content.
-                        val_to_hash.extend_from_slice(plutus_v2_script.as_ref());
-                        return Some(pallas_crypto::hash::Hasher::<224>::hash(&val_to_hash));
-                    }
-                    ScriptRef::PlutusV3Script(plutus_v3_script) => {
-                        // First, the PlutusV3Script header.
-                        let mut val_to_hash: Vec<u8> = vec![3];
-                        // Then, the CBOR content.
-                        val_to_hash.extend_from_slice(plutus_v3_script.as_ref());
-                        return Some(pallas_crypto::hash::Hasher::<224>::hash(&val_to_hash));
-                    }
-                }
-            }
-            None
+    match get_script_ref_from_reference_input(ref_input, utxos)? {
+        ScriptRef::NativeScript(native_script) => {
+            Some(MultiEraNativeScript::from_alonzo_compatible(&native_script).hash())
         }
-        _ => None,
+        ScriptRef::PlutusV1Script(plutus_v1_script) => {
+            // First, the PlutusV1Script header.
+            let mut val_to_hash: Vec<u8> = vec![1];
+            // Then, the CBOR content.
+            val_to_hash.extend_from_slice(plutus_v1_script.as_ref());
+            Some(pallas_crypto::hash::Hasher::<224>::hash(&val_to_hash))
+        }
+        ScriptRef::PlutusV2Script(plutus_v2_script) => {
+            // First, the PlutusV2Script header.
+            let mut val_to_hash: Vec<u8> = vec![2];
+            // Then, the CBOR content.
+            val_to_hash.extend_from_slice(plutus_v2_script.as_ref());
+            Some(pallas_crypto::hash::Hasher::<224>::hash(&val_to_hash))
+        }
+        ScriptRef::PlutusV3Script(plutus_v3_script) => {
+            // First, the PlutusV3Script header.
+            let mut val_to_hash: Vec<u8> = vec![3];
+            // Then, the CBOR content.
+            val_to_hash.extend_from_slice(plutus_v3_script.as_ref());
+            Some(pallas_crypto::hash::Hasher::<224>::hash(&val_to_hash))
+        }
     }
 }
 
@@ -1625,6 +1616,21 @@ fn any_reference_inputs(reference_inputs: &Option<Vec<TransactionInput>>) -> boo
     }
 }
 
+/// Whether a reference input carries a Plutus script that the tx runs. The
+/// ledger leaves other reference scripts out of the script integrity hash.
+fn is_needed_plutus_reference_script(
+    ref_input: &TransactionInput,
+    tx_body: &TransactionBody,
+    utxos: &UTxOs,
+) -> bool {
+    let Some(ScriptKind::Plutus(hash)) = get_script_kind_from_reference_input(ref_input, utxos)
+    else {
+        return false;
+    };
+    mk_plutus_script_redeemer_pointers(&[], &[], &[], &[hash], tx_body, utxos)
+        .is_ok_and(|pointers| !pointers.is_empty())
+}
+
 fn tx_languages(mtx: &Tx, utxos: &UTxOs) -> Vec<Language> {
     let mut v1_scripts: bool = false;
     let mut v2_scripts: bool = false;
@@ -1646,12 +1652,10 @@ fn tx_languages(mtx: &Tx, utxos: &UTxOs) -> Vec<Language> {
     }
     if let Some(reference_inputs) = &mtx.transaction_body.reference_inputs {
         for ref_input in reference_inputs.iter() {
-            if let Some(TransactionOutput::PostAlonzo(output)) = utxos
-                .get(&MultiEraInput::from_alonzo_compatible(ref_input))
-                .and_then(MultiEraOutput::as_conway)
-                && let Some(script_ref_cborwrap) = &output.script_ref
+            if let Some(script_ref) = get_script_ref_from_reference_input(ref_input, utxos)
+                && is_needed_plutus_reference_script(ref_input, &mtx.transaction_body, utxos)
             {
-                match script_ref_cborwrap.clone().unwrap() {
+                match script_ref {
                     ScriptRef::PlutusV1Script(_) => v1_scripts = true,
                     ScriptRef::PlutusV2Script(_) => v2_scripts = true,
                     ScriptRef::PlutusV3Script(_) => v3_scripts = true,
@@ -1890,5 +1894,53 @@ mod tests {
             Some("f4d124eaaac12b8958bf62a02a8813d9ea4b87bf94aef009240ecd5f"),
             "the hash mainnet keys that script by"
         );
+    }
+
+    #[test]
+    fn reference_scripts_in_babbage_outputs_are_found() {
+        use pallas_primitives::babbage;
+        use pallas_traverse::{ComputeHash, Era};
+
+        let script = PlutusScript::<2>(Bytes::from(vec![0x01, 0x02]));
+        let output = babbage::PostAlonzoTransactionOutput {
+            address: Bytes::from(vec![0x61; 29]),
+            value: pallas_primitives::alonzo::Value::Coin(2_000_000),
+            datum_option: None,
+            script_ref: Some(CborWrap(babbage::ScriptRef::PlutusV2Script(script.clone()))),
+        };
+        let output = minicbor::to_vec(&output).expect("output encodes");
+        let input = ref_input(0xAA, 0);
+        let mut utxos: UTxOs = HashMap::new();
+        utxos.insert(
+            MultiEraInput::from_alonzo_compatible(&input),
+            MultiEraOutput::decode(Era::Babbage, &output).expect("output decodes"),
+        );
+
+        let tx = hex::decode(include_str!("../../../test_data/conway3.tx").trim()).unwrap();
+        let mut mtx: Tx = minicbor::decode(&tx).expect("tx decodes");
+        let expected = script.compute_hash();
+        let mut body = (*mtx.transaction_body).clone();
+        body.reference_inputs =
+            Some(NonEmptySet::try_from(vec![input.clone()]).expect("non-empty"));
+        body.mint = None;
+        mtx.transaction_body = KeepRaw::from(body.clone());
+
+        assert_eq!(
+            get_reference_script_hashes(&mtx.transaction_body, &utxos),
+            vec![expected]
+        );
+        assert_eq!(
+            get_plutus_reference_script_hashes(&mtx.transaction_body, &utxos),
+            vec![expected]
+        );
+        assert!(
+            tx_languages(&mtx, &utxos).is_empty(),
+            "nothing in the tx runs the script"
+        );
+
+        let minted = [(Bytes::from(vec![0x01]), 1.try_into().unwrap())];
+        body.mint = Some([(expected, minted.into())].into());
+        mtx.transaction_body = KeepRaw::from(body);
+        assert!(tx_languages(&mtx, &utxos) == vec![Language::PlutusV2]);
     }
 }
