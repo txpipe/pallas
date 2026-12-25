@@ -256,13 +256,13 @@ impl<'a> DataCursor<'a> {
             }
             PlutusData::Array(MaybeIndefArray::Def(xs) | MaybeIndefArray::Indef(xs)) => {
                 if !xs.is_empty() {
-                    self.stack.push(DataFrame::Slice(xs.as_slice().iter()));
+                    self.stack.push(DataFrame::Slice(xs.iter()));
                 }
             }
             PlutusData::Map(KeyValuePairs::Def(kvs) | KeyValuePairs::Indef(kvs)) => {
                 if !kvs.is_empty() {
                     self.stack.push(DataFrame::Map {
-                        iter: kvs.as_slice().iter(),
+                        iter: kvs.iter(),
                         pending_value: None,
                     });
                 }
