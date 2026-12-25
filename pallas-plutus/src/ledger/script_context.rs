@@ -191,6 +191,25 @@ impl TxInfoV1<'_> {
         utxos: &'a [ResolvedInput<'a>],
         slot_config: &SlotConfig,
     ) -> Result<TxInfo<'a>, Error> {
+        Self::from_transaction_inner(tx, utxos, slot_config, true)
+    }
+
+    /// Builds a [`TxInfoV1`] while keeping all raw duplicate redeemer entries
+    /// instead of applying last-wins deduplication.
+    pub fn from_transaction_raw_redeemers<'a>(
+        tx: &'a Tx<'a>,
+        utxos: &'a [ResolvedInput<'a>],
+        slot_config: &SlotConfig,
+    ) -> Result<TxInfo<'a>, Error> {
+        Self::from_transaction_inner(tx, utxos, slot_config, false)
+    }
+
+    fn from_transaction_inner<'a>(
+        tx: &'a Tx<'a>,
+        utxos: &'a [ResolvedInput<'a>],
+        slot_config: &SlotConfig,
+        deduplicate_redeemers: bool,
+    ) -> Result<TxInfo<'a>, Error> {
         let inputs = get_tx_in_info_v1(&tx.transaction_body.inputs, utxos)?;
         if let Some(refs) = &tx.transaction_body.reference_inputs {
             let _ = get_tx_in_info_v1(&refs[..], utxos)?;
@@ -203,9 +222,10 @@ impl TxInfoV1<'_> {
             KeyValuePairs::from(get_withdrawals_info(&tx.transaction_body.withdrawals));
         let mint = get_mint_info(&tx.transaction_body.mint);
 
-        let redeemers = get_redeemers_info(
+        let redeemers = get_redeemers_info_inner(
             &tx.transaction_witness_set,
             script_purpose_builder(&inputs[..], &mint, &certificates, &withdrawals, &[], &[]),
+            deduplicate_redeemers,
         )?;
 
         Ok(TxInfo::V1(TxInfoV1 {
@@ -246,15 +266,35 @@ impl TxInfoV2<'_> {
         utxos: &'a [ResolvedInput<'a>],
         slot_config: &SlotConfig,
     ) -> Result<TxInfo<'a>, Error> {
+        Self::from_transaction_inner(tx, utxos, slot_config, true)
+    }
+
+    /// Builds a [`TxInfoV2`] while keeping all raw duplicate redeemer entries
+    /// instead of applying last-wins deduplication.
+    pub fn from_transaction_raw_redeemers<'a>(
+        tx: &'a Tx<'a>,
+        utxos: &'a [ResolvedInput<'a>],
+        slot_config: &SlotConfig,
+    ) -> Result<TxInfo<'a>, Error> {
+        Self::from_transaction_inner(tx, utxos, slot_config, false)
+    }
+
+    fn from_transaction_inner<'a>(
+        tx: &'a Tx<'a>,
+        utxos: &'a [ResolvedInput<'a>],
+        slot_config: &SlotConfig,
+        deduplicate_redeemers: bool,
+    ) -> Result<TxInfo<'a>, Error> {
         let inputs = get_tx_in_info_v2(&tx.transaction_body.inputs, utxos)?;
         let certificates = get_certificates_info(&tx.transaction_body.certificates);
         let withdrawals =
             KeyValuePairs::from(get_withdrawals_info(&tx.transaction_body.withdrawals));
         let mint = get_mint_info(&tx.transaction_body.mint);
 
-        let redeemers = get_redeemers_info(
+        let redeemers = get_redeemers_info_inner(
             &tx.transaction_witness_set,
             script_purpose_builder(&inputs[..], &mint, &certificates, &withdrawals, &[], &[]),
+            deduplicate_redeemers,
         )?;
 
         let reference_inputs = tx
@@ -308,6 +348,25 @@ impl TxInfoV3<'_> {
         utxos: &'a [ResolvedInput<'a>],
         slot_config: &SlotConfig,
     ) -> Result<TxInfo<'a>, Error> {
+        Self::from_transaction_inner(tx, utxos, slot_config, true)
+    }
+
+    /// Builds a [`TxInfoV3`] while keeping all raw duplicate redeemer entries
+    /// instead of applying last-wins deduplication.
+    pub fn from_transaction_raw_redeemers<'a>(
+        tx: &'a Tx<'a>,
+        utxos: &'a [ResolvedInput<'a>],
+        slot_config: &SlotConfig,
+    ) -> Result<TxInfo<'a>, Error> {
+        Self::from_transaction_inner(tx, utxos, slot_config, false)
+    }
+
+    fn from_transaction_inner<'a>(
+        tx: &'a Tx<'a>,
+        utxos: &'a [ResolvedInput<'a>],
+        slot_config: &SlotConfig,
+        deduplicate_redeemers: bool,
+    ) -> Result<TxInfo<'a>, Error> {
         let inputs = get_tx_in_info_v2(&tx.transaction_body.inputs, utxos)?;
 
         let certificates = get_certificates_info(&tx.transaction_body.certificates);
@@ -322,7 +381,7 @@ impl TxInfoV3<'_> {
 
         let votes = get_votes_info(&tx.transaction_body.voting_procedures);
 
-        let redeemers = get_redeemers_info(
+        let redeemers = get_redeemers_info_inner(
             &tx.transaction_witness_set,
             script_purpose_builder(
                 &inputs[..],
@@ -332,6 +391,7 @@ impl TxInfoV3<'_> {
                 &proposal_procedures,
                 &votes.iter().map(|(k, _v)| k).collect_vec()[..],
             ),
+            deduplicate_redeemers,
         )?;
 
         let reference_inputs = tx
@@ -704,12 +764,23 @@ pub fn get_redeemers_info<'a>(
     witness_set: &'a WitnessSet,
     to_script_purpose: impl for<'b> Fn(&'b RedeemersKey) -> Result<ScriptPurpose, Error>,
 ) -> Result<KeyValuePairs<ScriptPurpose, Redeemer>, Error> {
+    get_redeemers_info_inner(witness_set, to_script_purpose, true)
+}
+
+fn get_redeemers_info_inner<'a>(
+    witness_set: &'a WitnessSet,
+    to_script_purpose: impl for<'b> Fn(&'b RedeemersKey) -> Result<ScriptPurpose, Error>,
+    deduplicate_last_wins: bool,
+) -> Result<KeyValuePairs<ScriptPurpose, Redeemer>, Error> {
     Ok(KeyValuePairs::from(
         witness_set
             .redeemer
             .as_deref()
             .map(|m| {
-                let redeemers: Vec<(RedeemersKey, &PlutusData, pallas_primitives::ExUnits)> =
+                let raw_iter = |m: &'a pallas_primitives::conway::Redeemers| -> Vec<(
+                    RedeemersKey,
+                    (&'a PlutusData, pallas_primitives::ExUnits),
+                )> {
                     match m {
                         pallas_primitives::conway::Redeemers::List(arr) => arr
                             .deref()
@@ -720,21 +791,33 @@ pub fn get_redeemers_info<'a>(
                                         tag: r.tag,
                                         index: r.index,
                                     },
-                                    &r.data,
-                                    r.ex_units,
+                                    (&r.data, r.ex_units),
                                 )
                             })
                             .collect(),
                         pallas_primitives::conway::Redeemers::Map(arr) => arr
                             .iter()
-                            .map(|(k, v)| (k.clone(), &v.data, v.ex_units))
+                            .map(|(k, v)| (k.clone(), (&v.data, v.ex_units)))
                             .collect(),
+                    }
+                };
+
+                let entries: Vec<(RedeemersKey, (&PlutusData, pallas_primitives::ExUnits))> =
+                    if deduplicate_last_wins {
+                        // Before PV 12, Cardano ledger decodes Redeemers via Map.fromList (last-wins on duplicate keys).
+                        raw_iter(m)
+                            .into_iter()
+                            .collect::<BTreeMap<_, _>>()
+                            .into_iter()
+                            .collect()
+                    } else {
+                        raw_iter(m)
                     };
 
-                redeemers
+                entries
                     .into_iter()
                     .sorted_by(|a, b| sort_redeemers(&a.0, &b.0))
-                    .map(|(redeemer_key, data, ex_units)| {
+                    .map(|(redeemer_key, (data, ex_units))| {
                         let redeemer = Redeemer {
                             tag: redeemer_key.tag,
                             index: redeemer_key.index,
@@ -1747,5 +1830,296 @@ mod tests {
         // Empty policy map collapses to Value::Coin.
         let empty = Value::Multiasset(3_000_000, BTreeMap::new());
         assert_eq!(sort_value(&empty), Value::Coin(3_000_000));
+    }
+
+    fn encode_raw_redeemer_map(entries: &[(RedeemerTag, u32, PlutusData, ExUnits)]) -> Vec<u8> {
+        let mut buf = Vec::new();
+        let mut enc = minicbor::Encoder::new(&mut buf);
+        enc.map(entries.len() as u64).unwrap();
+        for (tag, index, data, ex_units) in entries {
+            enc.array(2).unwrap();
+            enc.encode(tag).unwrap();
+            enc.u32(*index).unwrap();
+            enc.array(2).unwrap();
+            enc.encode(data).unwrap();
+            enc.encode(ex_units).unwrap();
+        }
+        buf
+    }
+
+    #[test]
+    fn get_redeemers_info_deduplicates_list_last_wins() {
+        use super::{ScriptPurpose, get_redeemers_info};
+
+        let p_mint = Hash::new([0xaa; 28]);
+        let p_cert =
+            Certificate::StakeRegistration(StakeCredential::AddrKeyhash(Hash::new([0xbb; 28])));
+        let to_purpose = |k: &super::RedeemersKey| match k.tag {
+            RedeemerTag::Mint => Ok(ScriptPurpose::Minting(p_mint)),
+            RedeemerTag::Cert => Ok(ScriptPurpose::Certifying(k.index as usize, p_cert.clone())),
+            _ => Err(Error::ExtraneousRedeemer),
+        };
+
+        let d1 = PlutusData::BigInt(BigInt::Int(1_i64.into()));
+        let d2 = PlutusData::BigInt(BigInt::Int(2_i64.into()));
+        let d3 = PlutusData::BigInt(BigInt::Int(3_i64.into()));
+
+        // Earlier smaller budget + later larger budget, plus an unsorted Cert entry.
+        let ws_grow = WitnessSet {
+            vkeywitness: None,
+            native_script: None,
+            bootstrap_witness: None,
+            plutus_v1_script: None,
+            plutus_data: None,
+            redeemer: Some(KeepRaw::from(Redeemers::List(vec![
+                ConwayRedeemer {
+                    tag: RedeemerTag::Mint,
+                    index: 0,
+                    data: d1.clone(),
+                    ex_units: ExUnits { mem: 10, steps: 20 },
+                },
+                ConwayRedeemer {
+                    tag: RedeemerTag::Cert,
+                    index: 0,
+                    data: d3.clone(),
+                    ex_units: ExUnits { mem: 30, steps: 40 },
+                },
+                ConwayRedeemer {
+                    tag: RedeemerTag::Mint,
+                    index: 0,
+                    data: d2.clone(),
+                    ex_units: ExUnits {
+                        mem: 100,
+                        steps: 200,
+                    },
+                },
+            ]))),
+            plutus_v2_script: None,
+            plutus_v3_script: None,
+        };
+        let info_grow = get_redeemers_info(&ws_grow, to_purpose).unwrap();
+        assert_eq!(info_grow.len(), 2);
+        assert_eq!(info_grow[0].0, ScriptPurpose::Minting(p_mint));
+        assert_eq!(info_grow[0].1.data, d2);
+        assert_eq!(
+            info_grow[0].1.ex_units,
+            ExUnits {
+                mem: 100,
+                steps: 200
+            }
+        );
+        assert_eq!(info_grow[1].0, ScriptPurpose::Certifying(0, p_cert.clone()));
+        assert_eq!(info_grow[1].1.data, d3);
+
+        // Earlier larger budget + later smaller budget.
+        let ws_shrink = WitnessSet {
+            vkeywitness: None,
+            native_script: None,
+            bootstrap_witness: None,
+            plutus_v1_script: None,
+            plutus_data: None,
+            redeemer: Some(KeepRaw::from(Redeemers::List(vec![
+                ConwayRedeemer {
+                    tag: RedeemerTag::Mint,
+                    index: 0,
+                    data: d1,
+                    ex_units: ExUnits {
+                        mem: 500,
+                        steps: 900,
+                    },
+                },
+                ConwayRedeemer {
+                    tag: RedeemerTag::Mint,
+                    index: 0,
+                    data: d2.clone(),
+                    ex_units: ExUnits { mem: 50, steps: 90 },
+                },
+            ]))),
+            plutus_v2_script: None,
+            plutus_v3_script: None,
+        };
+        let info_shrink = get_redeemers_info(&ws_shrink, to_purpose).unwrap();
+        assert_eq!(info_shrink.len(), 1);
+        assert_eq!(info_shrink[0].0, ScriptPurpose::Minting(p_mint));
+        assert_eq!(info_shrink[0].1.data, d2);
+        assert_eq!(info_shrink[0].1.ex_units, ExUnits { mem: 50, steps: 90 });
+    }
+
+    #[test]
+    fn get_redeemers_info_deduplicates_map_last_wins() {
+        use super::{ScriptPurpose, get_redeemers_info};
+
+        let p_mint = Hash::new([0xcc; 28]);
+        let to_purpose = |_: &super::RedeemersKey| Ok(ScriptPurpose::Minting(p_mint));
+
+        let d1 = PlutusData::BigInt(BigInt::Int(11_i64.into()));
+        let d2 = PlutusData::BigInt(BigInt::Int(22_i64.into()));
+
+        for (first_units, second_units) in [
+            (
+                ExUnits { mem: 10, steps: 20 },
+                ExUnits {
+                    mem: 100,
+                    steps: 200,
+                },
+            ),
+            (
+                ExUnits {
+                    mem: 500,
+                    steps: 900,
+                },
+                ExUnits { mem: 50, steps: 90 },
+            ),
+        ] {
+            let redeemer_map_cbor = encode_raw_redeemer_map(&[
+                (RedeemerTag::Mint, 0, d1.clone(), first_units),
+                (RedeemerTag::Mint, 0, d2.clone(), second_units),
+            ]);
+            let mut ws_cbor = vec![0xa1, 0x05]; // { 5: <redeemers> }
+            ws_cbor.extend_from_slice(&redeemer_map_cbor);
+            let ws: WitnessSet<'_> = minicbor::decode(&ws_cbor).unwrap();
+
+            let info = get_redeemers_info(&ws, to_purpose).unwrap();
+            assert_eq!(info.len(), 1);
+            assert_eq!(info[0].0, ScriptPurpose::Minting(p_mint));
+            assert_eq!(info[0].1.data, d2);
+            assert_eq!(info[0].1.ex_units, second_units);
+        }
+    }
+
+    #[test]
+    fn tx_info_v2_redeemers_contains_one_last_entry_per_purpose() {
+        use super::{MintValue, ScriptPurpose, TxInfo, TxInfoV2};
+        use pallas_primitives::NonZeroInt;
+
+        let policy_id = Hash::new([0xdd; 28]);
+        let asset_name = Bytes::from(b"tok".to_vec());
+        let mut mint_assets = BTreeMap::new();
+        mint_assets.insert(asset_name, NonZeroInt::try_from(1).unwrap());
+        let mut mint = BTreeMap::new();
+        mint.insert(policy_id, mint_assets);
+
+        let mut tx = empty_conway_tx();
+        let mut body = (*tx.transaction_body).clone();
+        body.mint = Some(mint.clone());
+        let body_bytes = minicbor::to_vec(&body).unwrap();
+        tx.transaction_body = minicbor::decode(&body_bytes).unwrap();
+
+        let d1 = PlutusData::BigInt(BigInt::Int(1_i64.into()));
+        let d2 = PlutusData::BigInt(BigInt::Int(2_i64.into()));
+        let ws = WitnessSet {
+            vkeywitness: None,
+            native_script: None,
+            bootstrap_witness: None,
+            plutus_v1_script: None,
+            plutus_data: None,
+            redeemer: Some(KeepRaw::from(Redeemers::List(vec![
+                ConwayRedeemer {
+                    tag: RedeemerTag::Mint,
+                    index: 0,
+                    data: d1,
+                    ex_units: ExUnits { mem: 10, steps: 20 },
+                },
+                ConwayRedeemer {
+                    tag: RedeemerTag::Mint,
+                    index: 0,
+                    data: d2.clone(),
+                    ex_units: ExUnits {
+                        mem: 100,
+                        steps: 200,
+                    },
+                },
+            ]))),
+            plutus_v2_script: None,
+            plutus_v3_script: None,
+        };
+        let ws_bytes = minicbor::to_vec(&ws).unwrap();
+        tx.transaction_witness_set = minicbor::decode(&ws_bytes).unwrap();
+
+        let TxInfo::V2(info) =
+            TxInfoV2::from_transaction(&tx, &[], &SlotConfig::default()).unwrap()
+        else {
+            panic!("expected TxInfo::V2");
+        };
+        assert_eq!(info.mint, MintValue { mint_value: mint });
+        assert_eq!(info.redeemers.len(), 1);
+        assert_eq!(info.redeemers[0].0, ScriptPurpose::Minting(policy_id));
+        assert_eq!(info.redeemers[0].1.data, d2);
+        assert_eq!(
+            info.redeemers[0].1.ex_units,
+            ExUnits {
+                mem: 100,
+                steps: 200
+            }
+        );
+    }
+
+    #[test]
+    fn get_redeemers_info_raw_preserves_duplicates_for_list_and_map() {
+        use super::{ScriptPurpose, get_redeemers_info, get_redeemers_info_inner};
+
+        let p_mint = Hash::new([0xee; 28]);
+        let to_purpose = |_: &super::RedeemersKey| Ok(ScriptPurpose::Minting(p_mint));
+
+        let d1 = PlutusData::BigInt(BigInt::Int(1_i64.into()));
+        let d2 = PlutusData::BigInt(BigInt::Int(2_i64.into()));
+        let u1 = ExUnits { mem: 10, steps: 20 };
+        let u2 = ExUnits {
+            mem: 100,
+            steps: 200,
+        };
+
+        let list_ws = WitnessSet {
+            vkeywitness: None,
+            native_script: None,
+            bootstrap_witness: None,
+            plutus_v1_script: None,
+            plutus_data: None,
+            redeemer: Some(KeepRaw::from(Redeemers::List(vec![
+                ConwayRedeemer {
+                    tag: RedeemerTag::Mint,
+                    index: 0,
+                    data: d1.clone(),
+                    ex_units: u1,
+                },
+                ConwayRedeemer {
+                    tag: RedeemerTag::Mint,
+                    index: 0,
+                    data: d2.clone(),
+                    ex_units: u2,
+                },
+            ]))),
+            plutus_v2_script: None,
+            plutus_v3_script: None,
+        };
+        let list_raw = get_redeemers_info_inner(&list_ws, to_purpose, false).unwrap();
+        assert_eq!(list_raw.len(), 2);
+        assert_eq!(list_raw[0].1.data, d1);
+        assert_eq!(list_raw[0].1.ex_units, u1);
+        assert_eq!(list_raw[1].1.data, d2);
+        assert_eq!(list_raw[1].1.ex_units, u2);
+        let list_dedup = get_redeemers_info(&list_ws, to_purpose).unwrap();
+        assert_eq!(list_dedup.len(), 1);
+        assert_eq!(list_dedup[0].1.data, d2);
+        assert_eq!(list_dedup[0].1.ex_units, u2);
+
+        let redeemer_map_cbor = encode_raw_redeemer_map(&[
+            (RedeemerTag::Mint, 0, d1.clone(), u1),
+            (RedeemerTag::Mint, 0, d2.clone(), u2),
+        ]);
+        let mut ws_cbor = vec![0xa1, 0x05];
+        ws_cbor.extend_from_slice(&redeemer_map_cbor);
+        let map_ws: WitnessSet<'_> = minicbor::decode(&ws_cbor).unwrap();
+
+        // Redeemers::Map decodes into a BTreeMap, so duplicate map keys are
+        // already collapsed last-wins during CBOR decoding.
+        let map_raw = get_redeemers_info_inner(&map_ws, to_purpose, false).unwrap();
+        assert_eq!(map_raw.len(), 1);
+        assert_eq!(map_raw[0].1.data, d2);
+        assert_eq!(map_raw[0].1.ex_units, u2);
+        let map_dedup = get_redeemers_info(&map_ws, to_purpose).unwrap();
+        assert_eq!(map_dedup.len(), 1);
+        assert_eq!(map_dedup[0].1.data, d2);
+        assert_eq!(map_dedup[0].1.ex_units, u2);
     }
 }

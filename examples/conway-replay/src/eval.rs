@@ -8,9 +8,9 @@ use pallas_plutus::ledger::script_context::{
     DataLookupTable, ResolvedInput, ScriptVersion, find_script,
 };
 use pallas_primitives::ExUnits;
-use pallas_traverse::{MultiEraRedeemerTag, MultiEraTx};
+use pallas_traverse::{MultiEraRedeemer, MultiEraRedeemerTag, MultiEraTx};
 use pallas_validate::{
-    phase2::{script_context::SlotConfig, tx::eval_tx},
+    phase2::{script_context::SlotConfig, tx::eval_tx_last_wins},
     utils::{MultiEraProtocolParameters, TxoRef, UtxoMap},
 };
 use rayon::prelude::*;
@@ -104,6 +104,25 @@ fn panic_message(payload: Box<dyn Any + Send>) -> String {
     }
 }
 
+fn deduplicate_redeemers_last_wins<'a>(
+    redeemers: Vec<MultiEraRedeemer<'a>>,
+) -> Vec<MultiEraRedeemer<'a>> {
+    // Before PV 12, duplicate (tag, index) entries overwrite earlier ones (last-wins).
+    let mut deduped: Vec<MultiEraRedeemer<'a>> = Vec::with_capacity(redeemers.len());
+    for redeemer in redeemers {
+        let key = (redeemer.multi_era_tag(), redeemer.index());
+        if let Some(existing) = deduped
+            .iter_mut()
+            .find(|entry| (entry.multi_era_tag(), entry.index()) == key)
+        {
+            *existing = redeemer;
+        } else {
+            deduped.push(redeemer);
+        }
+    }
+    deduped
+}
+
 fn redeemer_infos(tx: &MultiEraTx, utxos: &UtxoMap) -> Vec<RedeemerInfo> {
     let resolved: Vec<ResolvedInput> = utxos
         .iter()
@@ -121,8 +140,8 @@ fn redeemer_infos(tx: &MultiEraTx, utxos: &UtxoMap) -> Vec<RedeemerInfo> {
     let table = DataLookupTable::from_transaction(tx, &resolved);
     let conway_tx = tx.as_conway();
 
-    tx.redeemers()
-        .iter()
+    deduplicate_redeemers_last_wins(tx.redeemers())
+        .into_iter()
         .map(|r| {
             let language = conway_tx
                 .and_then(|ctx| {
@@ -387,7 +406,7 @@ pub fn evaluate_batch(
             let caught = catch_unwind(AssertUnwindSafe(|| {
                 let tx = MultiEraTx::decode(&job.cbor).map_err(|e| format!("decode tx: {e}"))?;
                 let infos = redeemer_infos(&tx, &job.resolved_utxos);
-                let eval_res = eval_tx(&tx, pparams, &job.resolved_utxos, slot_config)
+                let eval_res = eval_tx_last_wins(&tx, pparams, &job.resolved_utxos, slot_config)
                     .map(|results| {
                         results
                             .into_iter()
@@ -880,5 +899,124 @@ mod tests {
         assert_eq!(infos[0].tag, "Spend");
         assert_eq!(infos[0].index, 0);
         assert_eq!(infos[0].language, "PlutusV2");
+    }
+
+    #[test]
+    fn redeemer_infos_deduplicates_list_and_map_last_wins() {
+        use pallas_codec::utils::KeepRaw;
+        use pallas_primitives::conway::{BigInt, PlutusData, Redeemer, RedeemerTag, Redeemers};
+
+        let make_list_tx = |redeemers: Vec<Redeemer>| {
+            let mut tx = empty_conway_tx();
+            let mut ws = (*tx.transaction_witness_set).clone();
+            ws.redeemer = Some(KeepRaw::from(Redeemers::List(redeemers)));
+            let ws_bytes = minicbor::to_vec(&ws).unwrap();
+            tx.transaction_witness_set = minicbor::decode(&ws_bytes).unwrap();
+            minicbor::to_vec(&tx).unwrap()
+        };
+
+        let d0 = PlutusData::BigInt(BigInt::Int(0_i64.into()));
+
+        // Smaller then larger budget.
+        let grow_cbor = make_list_tx(vec![
+            Redeemer {
+                tag: RedeemerTag::Mint,
+                index: 0,
+                data: d0.clone(),
+                ex_units: ExUnits { mem: 10, steps: 20 },
+            },
+            Redeemer {
+                tag: RedeemerTag::Mint,
+                index: 0,
+                data: d0.clone(),
+                ex_units: ExUnits {
+                    mem: 100,
+                    steps: 200,
+                },
+            },
+        ]);
+        let grow_infos = redeemer_infos(&MultiEraTx::decode(&grow_cbor).unwrap(), &UtxoMap::new());
+        assert_eq!(grow_infos.len(), 1);
+        assert_eq!(grow_infos[0].tag, "Mint");
+        assert_eq!(grow_infos[0].index, 0);
+        assert_eq!(
+            grow_infos[0].declared,
+            ExUnits {
+                mem: 100,
+                steps: 200
+            }
+        );
+
+        // Larger then smaller budget, with interleaved distinct key preserving order.
+        let shrink_cbor = make_list_tx(vec![
+            Redeemer {
+                tag: RedeemerTag::Mint,
+                index: 0,
+                data: d0.clone(),
+                ex_units: ExUnits {
+                    mem: 500,
+                    steps: 900,
+                },
+            },
+            Redeemer {
+                tag: RedeemerTag::Cert,
+                index: 0,
+                data: d0.clone(),
+                ex_units: ExUnits { mem: 30, steps: 40 },
+            },
+            Redeemer {
+                tag: RedeemerTag::Mint,
+                index: 0,
+                data: d0.clone(),
+                ex_units: ExUnits { mem: 50, steps: 90 },
+            },
+        ]);
+        let shrink_infos =
+            redeemer_infos(&MultiEraTx::decode(&shrink_cbor).unwrap(), &UtxoMap::new());
+        assert_eq!(shrink_infos.len(), 2);
+        assert_eq!(shrink_infos[0].tag, "Mint");
+        assert_eq!(shrink_infos[0].index, 0);
+        assert_eq!(shrink_infos[0].declared, ExUnits { mem: 50, steps: 90 });
+        assert_eq!(shrink_infos[1].tag, "Cert");
+        assert_eq!(shrink_infos[1].index, 0);
+        assert_eq!(shrink_infos[1].declared, ExUnits { mem: 30, steps: 40 });
+
+        // Raw CBOR map with duplicate keys.
+        for (first_units, second_units) in [
+            (
+                ExUnits { mem: 10, steps: 20 },
+                ExUnits {
+                    mem: 100,
+                    steps: 200,
+                },
+            ),
+            (
+                ExUnits {
+                    mem: 500,
+                    steps: 900,
+                },
+                ExUnits { mem: 50, steps: 90 },
+            ),
+        ] {
+            let mut map_bytes = Vec::new();
+            let mut enc = minicbor::Encoder::new(&mut map_bytes);
+            enc.map(2).unwrap();
+            for units in [first_units, second_units] {
+                enc.array(2).unwrap();
+                enc.encode(RedeemerTag::Mint).unwrap();
+                enc.u32(0).unwrap();
+                enc.array(2).unwrap();
+                enc.encode(&d0).unwrap();
+                enc.encode(units).unwrap();
+            }
+            let mut cbor = vec![0x84, 0xa3, 0x00, 0x80, 0x01, 0x80, 0x02, 0x00, 0xa1, 0x05];
+            cbor.extend_from_slice(&map_bytes);
+            cbor.extend_from_slice(&[0xf5, 0xf6]);
+            let infos = redeemer_infos(&MultiEraTx::decode(&cbor).unwrap(), &UtxoMap::new());
+            assert_eq!(infos.len(), 1);
+            assert_eq!(infos[0].tag, "Mint");
+            assert_eq!(infos[0].index, 0);
+            assert_eq!(infos[0].declared, second_units);
+        }
     }
 }

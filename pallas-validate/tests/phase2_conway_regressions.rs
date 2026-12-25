@@ -10,7 +10,11 @@ use pallas_primitives::{
 };
 use pallas_traverse::{Era, MultiEraTx};
 use pallas_validate::{
-    phase2::{script_context::SlotConfig, tx::eval_tx},
+    phase2::{
+        evaluate_tx, evaluate_tx_last_wins,
+        script_context::{DataLookupTable, ResolvedInput, SlotConfig},
+        tx::{eval_redeemer_with_costs, eval_tx, eval_tx_last_wins},
+    },
     utils::{ConwayProtParams, EraCbor, MultiEraProtocolParameters, TxoRef, UtxoMap},
 };
 
@@ -320,4 +324,338 @@ fn mainnet_conway_zero_quantity_post_alonzo_asset() {
         (9, 0),
         include_str!("../../test_data/mainnet_epoch_507.cost_models"),
     );
+}
+
+fn resolved_inputs_from_utxos<'a>(
+    utxos: &'a UtxoMap,
+) -> Vec<pallas_plutus::ledger::script_context::ResolvedInput<'a>> {
+    utxos
+        .iter()
+        .map(
+            |(txoref, eracbor)| pallas_plutus::ledger::script_context::ResolvedInput {
+                input: pallas_primitives::TransactionInput {
+                    transaction_id: txoref.0,
+                    index: txoref.1.into(),
+                },
+                output: minicbor::decode(&eracbor.1).unwrap(),
+            },
+        )
+        .collect()
+}
+
+fn v1_resolved_inputs_from_utxos<'a>(utxos: &'a UtxoMap) -> Vec<ResolvedInput<'a>> {
+    utxos
+        .iter()
+        .map(|(txoref, eracbor)| ResolvedInput {
+            input: pallas_primitives::TransactionInput {
+                transaction_id: txoref.0,
+                index: txoref.1.into(),
+            },
+            output: minicbor::decode(&eracbor.1).unwrap(),
+        })
+        .collect()
+}
+
+fn fits_budget(eval: ExUnits, declared: ExUnits) -> bool {
+    eval.mem <= declared.mem && eval.steps <= declared.steps
+}
+
+fn assert_duplicate_mint_redeemer_last_wins(
+    tx_hex: &str,
+    utxos_text: &str,
+    expected_raw_len: usize,
+) {
+    use pallas_plutus::ledger::script_context::{SlotConfig as LedgerSlotConfig, TxInfo, TxInfoV2};
+    use pallas_primitives::conway::RedeemerTag;
+
+    let cbor = hex_fixture(tx_hex);
+    let tx = MultiEraTx::decode(&cbor).unwrap();
+    let raw_redeemers = tx.redeemers();
+    assert_eq!(raw_redeemers.len(), expected_raw_len);
+    let last = raw_redeemers.last().unwrap();
+
+    let utxos = load_utxos(utxos_text);
+    let params = pparams(
+        (9, 0),
+        include_str!("../../test_data/mainnet_epoch_507.cost_models"),
+    );
+    let report = eval_tx_last_wins(&tx, &params, &utxos, &SlotConfig::default()).unwrap();
+    let facade_report =
+        evaluate_tx_last_wins(&tx, &params, &utxos, &SlotConfig::default()).unwrap();
+
+    assert_eq!(report.len(), 1);
+    assert_eq!(facade_report.len(), 1);
+    assert_eq!(facade_report[0].tag, report[0].tag);
+    assert_eq!(facade_report[0].index, report[0].index);
+    assert_eq!(facade_report[0].units, report[0].units);
+    assert_eq!(facade_report[0].success, report[0].success);
+
+    let result = &report[0];
+    assert!(
+        result.success,
+        "{:?}[{}] failed: {:?}",
+        result.tag, result.index, result.failure_message
+    );
+    assert_eq!(result.tag, RedeemerTag::Mint);
+    assert_eq!(result.index, 0);
+    assert!(
+        fits_budget(result.units, last.ex_units()),
+        "eval {:?} must fit last declared {:?}",
+        result.units,
+        last.ex_units()
+    );
+
+    let conway_tx = tx.as_conway().unwrap();
+    let resolved = resolved_inputs_from_utxos(&utxos);
+    let TxInfo::V2(tx_info) =
+        TxInfoV2::from_transaction(conway_tx, &resolved, &LedgerSlotConfig::default()).unwrap()
+    else {
+        panic!("expected TxInfo::V2");
+    };
+    assert_eq!(tx_info.redeemers.len(), 1);
+    assert_eq!(tx_info.redeemers[0].1.ex_units, last.ex_units());
+    assert_eq!(&tx_info.redeemers[0].1.data, last.data());
+}
+
+#[test]
+// Mainnet e4945931b9c51a03f39eeb5bdb5c41d61612ea5c45b0143efacab71f226b2fca (epoch 523, PV 9):
+// duplicate (Mint, 0) list entries where entry 0 declares a smaller budget than surviving entry 1.
+fn mainnet_conway_dup_redeemer_ep523() {
+    use pallas_primitives::conway::RedeemerTag;
+
+    let tx_hex = include_str!("../../test_data/mainnet_conway_dup_redeemer_ep523.tx");
+    let utxos_text = include_str!("../../test_data/mainnet_conway_dup_redeemer_ep523.utxos");
+    assert_duplicate_mint_redeemer_last_wins(tx_hex, utxos_text, 2);
+
+    let cbor = hex_fixture(tx_hex);
+    let tx = MultiEraTx::decode(&cbor).unwrap();
+    let raw = tx.redeemers();
+    let utxos = load_utxos(utxos_text);
+    let params = pparams(
+        (9, 0),
+        include_str!("../../test_data/mainnet_epoch_507.cost_models"),
+    );
+    let report = eval_tx_last_wins(&tx, &params, &utxos, &SlotConfig::default()).unwrap();
+    assert!(
+        !fits_budget(report[0].units, raw[0].ex_units()),
+        "eval {:?} should exceed overwritten entry 0 {:?}",
+        report[0].units,
+        raw[0].ex_units()
+    );
+
+    // Legacy v1 entry points keep one report per raw redeemer and build context for overwritten entries.
+    let legacy_report = eval_tx(&tx, &params, &utxos, &SlotConfig::default()).unwrap();
+    let legacy_facade = evaluate_tx(&tx, &params, &utxos, &SlotConfig::default()).unwrap();
+    assert_eq!(legacy_report.len(), raw.len());
+    assert_eq!(legacy_facade.len(), raw.len());
+    for entry in legacy_report.iter().chain(legacy_facade.iter()) {
+        assert_eq!(entry.tag, RedeemerTag::Mint);
+        assert_eq!(entry.index, 0);
+    }
+
+    let v1_resolved = v1_resolved_inputs_from_utxos(&utxos);
+    let lookup_table = DataLookupTable::from_transaction(&tx, &v1_resolved);
+    let single_overwritten = eval_redeemer_with_costs(
+        &raw[0],
+        &tx,
+        &v1_resolved,
+        &lookup_table,
+        &SlotConfig::default(),
+        &params,
+    )
+    .expect("legacy single-redeemer evaluation must preserve overwritten entry context");
+    assert_eq!(single_overwritten.tag, RedeemerTag::Mint);
+    assert_eq!(single_overwritten.index, 0);
+}
+
+#[test]
+// Mainnet ef1d532dbd73dfb58f370e5f370179152f11d78057845a92790ae32c64c129b3 (epoch 524, PV 9):
+// duplicate (Mint, 0) list entries where entry 0 declares a smaller budget than surviving entry 1.
+fn mainnet_conway_dup_redeemer_ep524() {
+    let tx_hex = include_str!("../../test_data/mainnet_conway_dup_redeemer_ep524.tx");
+    let utxos_text = include_str!("../../test_data/mainnet_conway_dup_redeemer_ep524.utxos");
+    assert_duplicate_mint_redeemer_last_wins(tx_hex, utxos_text, 2);
+
+    let cbor = hex_fixture(tx_hex);
+    let tx = MultiEraTx::decode(&cbor).unwrap();
+    let raw = tx.redeemers();
+    let params = pparams(
+        (9, 0),
+        include_str!("../../test_data/mainnet_epoch_507.cost_models"),
+    );
+    let report = eval_tx_last_wins(
+        &tx,
+        &params,
+        &load_utxos(utxos_text),
+        &SlotConfig::default(),
+    )
+    .unwrap();
+    assert!(
+        !fits_budget(report[0].units, raw[0].ex_units()),
+        "eval {:?} should exceed overwritten entry 0 {:?}",
+        report[0].units,
+        raw[0].ex_units()
+    );
+}
+
+#[test]
+// Mainnet 90ccdff35f48205905b3e7ec556d009fd44503f39664c938361e155764d80834 (epoch 509, PV 9):
+// 16 duplicate (Mint, 0) list entries where earlier entries declare larger budgets than the last.
+fn mainnet_conway_dup_redeemer_ep509() {
+    let tx_hex = include_str!("../../test_data/mainnet_conway_dup_redeemer_ep509.tx");
+    let utxos_text = include_str!("../../test_data/mainnet_conway_dup_redeemer_ep509.utxos");
+    assert_duplicate_mint_redeemer_last_wins(tx_hex, utxos_text, 16);
+
+    let cbor = hex_fixture(tx_hex);
+    let tx = MultiEraTx::decode(&cbor).unwrap();
+    let raw = tx.redeemers();
+    let last_units = raw.last().unwrap().ex_units();
+    assert!(
+        raw[..raw.len() - 1]
+            .iter()
+            .any(|r| r.ex_units().mem > last_units.mem && r.ex_units().steps > last_units.steps),
+        "fixture must contain an earlier entry with a larger budget than the last entry"
+    );
+
+    let params = pparams(
+        (9, 0),
+        include_str!("../../test_data/mainnet_epoch_507.cost_models"),
+    );
+    let legacy_report = eval_tx(
+        &tx,
+        &params,
+        &load_utxos(utxos_text),
+        &SlotConfig::default(),
+    )
+    .unwrap();
+    assert_eq!(legacy_report.len(), raw.len());
+}
+
+#[test]
+fn conway_map_redeemer_duplicate_keys_last_wins() {
+    use pallas_plutus::ledger::script_context::{SlotConfig as LedgerSlotConfig, TxInfo, TxInfoV2};
+    use pallas_primitives::conway::{BigInt, PlutusData, RedeemerTag, Tx};
+
+    let cbor = hex_fixture(include_str!(
+        "../../test_data/mainnet_conway_dup_redeemer_ep523.tx"
+    ));
+    let utxos_text = include_str!("../../test_data/mainnet_conway_dup_redeemer_ep523.utxos");
+    let utxos = load_utxos(utxos_text);
+    let orig_tx: Tx<'_> = minicbor::decode(&cbor).unwrap();
+    let orig_multi = MultiEraTx::decode(&cbor).unwrap();
+    let orig_redeemers = orig_multi.redeemers();
+    let last = orig_redeemers.last().unwrap();
+
+    // Rebuild the witness set map with field 5 encoded as a CBOR map containing duplicate [1, 0] keys.
+    let mut redeemer_map = Vec::new();
+    let mut r_enc = minicbor::Encoder::new(&mut redeemer_map);
+    r_enc.map(2).unwrap();
+    // Entry 0: overwritten bogus data and tiny budget.
+    r_enc.array(2).unwrap();
+    r_enc.encode(RedeemerTag::Mint).unwrap();
+    r_enc.u32(0).unwrap();
+    r_enc.array(2).unwrap();
+    r_enc
+        .encode(PlutusData::BigInt(BigInt::Int(999_999_i64.into())))
+        .unwrap();
+    r_enc.encode(ExUnits { mem: 1, steps: 1 }).unwrap();
+    // Entry 1: surviving real redeemer from the ep523 transaction.
+    r_enc.array(2).unwrap();
+    r_enc.encode(RedeemerTag::Mint).unwrap();
+    r_enc.u32(0).unwrap();
+    r_enc.array(2).unwrap();
+    r_enc.encode(last.data()).unwrap();
+    r_enc.encode(last.ex_units()).unwrap();
+
+    let ws_orig = orig_tx.transaction_witness_set.raw_cbor();
+    let mut ws_dec = minicbor::Decoder::new(ws_orig);
+    let ws_len = ws_dec.map().unwrap();
+    let mut ws_new = Vec::new();
+    let mut ws_enc = minicbor::Encoder::new(&mut ws_new);
+    match ws_len {
+        Some(n) => {
+            ws_enc.map(n).unwrap();
+        }
+        None => {
+            ws_enc.begin_map().unwrap();
+        }
+    }
+    let mut i = 0u64;
+    loop {
+        if let Some(n) = ws_len {
+            if i >= n {
+                break;
+            }
+        } else if ws_dec.datatype().unwrap() == minicbor::data::Type::Break {
+            ws_dec.skip().unwrap();
+            ws_enc.end().unwrap();
+            break;
+        }
+        let k_start = ws_dec.position();
+        let key: u64 = ws_dec.u64().unwrap();
+        let k_end = ws_dec.position();
+        let v_start = ws_dec.position();
+        ws_dec.skip().unwrap();
+        let v_end = ws_dec.position();
+        ws_enc
+            .writer_mut()
+            .extend_from_slice(&ws_orig[k_start..k_end]);
+        if key == 5 {
+            ws_enc.writer_mut().extend_from_slice(&redeemer_map);
+        } else {
+            ws_enc
+                .writer_mut()
+                .extend_from_slice(&ws_orig[v_start..v_end]);
+        }
+        i += 1;
+    }
+
+    // Reassemble [body, ws_new, is_valid, aux_data].
+    let mut tx_new = vec![0x84];
+    tx_new.extend_from_slice(orig_tx.transaction_body.raw_cbor());
+    tx_new.extend_from_slice(&ws_new);
+    tx_new.push(if orig_tx.success { 0xf5 } else { 0xf4 });
+    let mut aux_enc = minicbor::Encoder::new(&mut tx_new);
+    aux_enc.encode(&orig_tx.auxiliary_data).unwrap();
+
+    let decoded = MultiEraTx::decode(&tx_new).unwrap();
+    let params = pparams(
+        (9, 0),
+        include_str!("../../test_data/mainnet_epoch_507.cost_models"),
+    );
+    let report = eval_tx_last_wins(&decoded, &params, &utxos, &SlotConfig::default()).unwrap();
+
+    assert_eq!(report.len(), 1);
+    assert!(
+        report[0].success,
+        "expected surviving entry to succeed: {:?}",
+        report[0].failure_message
+    );
+    assert_eq!(report[0].tag, RedeemerTag::Mint);
+    assert_eq!(report[0].index, 0);
+    assert!(fits_budget(report[0].units, last.ex_units()));
+
+    // Redeemers::Map decodes into a BTreeMap, so legacy eval_tx matches decoded.redeemers().len() (1).
+    let legacy_report = eval_tx(&decoded, &params, &utxos, &SlotConfig::default()).unwrap();
+    assert_eq!(legacy_report.len(), decoded.redeemers().len());
+    assert_eq!(legacy_report.len(), 1);
+    assert!(
+        legacy_report[0].success,
+        "expected legacy surviving entry to succeed: {:?}",
+        legacy_report[0].failure_message
+    );
+    assert!(fits_budget(legacy_report[0].units, last.ex_units()));
+
+    let resolved = resolved_inputs_from_utxos(&utxos);
+    let TxInfo::V2(tx_info) = TxInfoV2::from_transaction(
+        decoded.as_conway().unwrap(),
+        &resolved,
+        &LedgerSlotConfig::default(),
+    )
+    .unwrap() else {
+        panic!("expected TxInfo::V2");
+    };
+    assert_eq!(tx_info.redeemers.len(), 1);
+    assert_eq!(tx_info.redeemers[0].1.ex_units, last.ex_units());
+    assert_eq!(&tx_info.redeemers[0].1.data, last.data());
 }

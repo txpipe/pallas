@@ -194,11 +194,52 @@ fn budget_from_pparams(pparams: &MultiEraProtocolParameters) -> ExBudget {
     )
 }
 
+fn deduplicate_redeemers_last_wins<'a>(
+    redeemers: Vec<MultiEraRedeemer<'a>>,
+) -> Vec<MultiEraRedeemer<'a>> {
+    // Before PV 12, duplicate (tag, index) entries overwrite earlier ones (last-wins).
+    let mut deduped: Vec<MultiEraRedeemer<'a>> = Vec::with_capacity(redeemers.len());
+    for redeemer in redeemers {
+        let key = (redeemer.multi_era_tag(), redeemer.index());
+        if let Some(existing) = deduped
+            .iter_mut()
+            .find(|entry| (entry.multi_era_tag(), entry.index()) == key)
+        {
+            *existing = redeemer;
+        } else {
+            deduped.push(redeemer);
+        }
+    }
+    deduped
+}
+
 pub fn eval_tx(
     tx: &MultiEraTx,
     pparams: &MultiEraProtocolParameters,
     utxos: &UtxoMap,
     slot_config: &SlotConfig,
+) -> Result<Vec<TxEvalResult>, Error> {
+    eval_tx_inner(tx, pparams, utxos, slot_config, false)
+}
+
+/// Evaluates a transaction while deduplicating duplicate `(tag, index)` redeemer
+/// keys with last-wins semantics for both evaluation and `txInfoRedeemers`,
+/// matching Cardano ledger decoding prior to protocol version 12.
+pub fn eval_tx_last_wins(
+    tx: &MultiEraTx,
+    pparams: &MultiEraProtocolParameters,
+    utxos: &UtxoMap,
+    slot_config: &SlotConfig,
+) -> Result<Vec<TxEvalResult>, Error> {
+    eval_tx_inner(tx, pparams, utxos, slot_config, true)
+}
+
+fn eval_tx_inner(
+    tx: &MultiEraTx,
+    pparams: &MultiEraProtocolParameters,
+    utxos: &UtxoMap,
+    slot_config: &SlotConfig,
+    deduplicate_redeemers: bool,
 ) -> Result<Vec<TxEvalResult>, Error> {
     let utxos = utxos
         .iter()
@@ -216,7 +257,11 @@ pub fn eval_tx(
     let lookup_table = DrainLookupTable(LedgerDataLookupTable::from_transaction(tx, &utxos));
     let ledger_slot_config = to_ledger_slot_config(slot_config);
     let mut costs = CostModelSource::from_pparams(pparams);
-    let redeemers = tx.redeemers();
+    let redeemers = if deduplicate_redeemers {
+        deduplicate_redeemers_last_wins(tx.redeemers())
+    } else {
+        tx.redeemers()
+    };
 
     redeemers
         .iter()
@@ -228,6 +273,7 @@ pub fn eval_tx(
                 &lookup_table.0,
                 &ledger_slot_config,
                 &mut costs,
+                deduplicate_redeemers,
             )
         })
         .collect()
@@ -304,6 +350,7 @@ fn eval_redeemer_inner(
     lookup_table: &LedgerDataLookupTable,
     slot_config: &LedgerSlotConfig,
     costs: &mut CostModelSource<'_>,
+    deduplicate_redeemers: bool,
 ) -> Result<TxEvalResult, Error> {
     // TODO: trickle down the use of MultiEraX structs instead of dealing with
     // primitives directly. For now, we'll just downcast to Conway era.
@@ -322,8 +369,12 @@ fn eval_redeemer_inner(
         (ScriptVersion::V1(script), datum) => {
             let mut datum = DrainDatum(datum);
             let cost_model = costs.get(Language::PlutusV1)?;
-            let tx_info =
-                TxInfoV1::from_transaction(tx, utxos, slot_config).map_err(Error::from_ledger)?;
+            let tx_info = if deduplicate_redeemers {
+                TxInfoV1::from_transaction(tx, utxos, slot_config)
+            } else {
+                TxInfoV1::from_transaction_raw_redeemers(tx, utxos, slot_config)
+            }
+            .map_err(Error::from_ledger)?;
             execute_script(
                 Language::PlutusV1,
                 tx_info,
@@ -341,8 +392,12 @@ fn eval_redeemer_inner(
         (ScriptVersion::V2(script), datum) => {
             let mut datum = DrainDatum(datum);
             let cost_model = costs.get(Language::PlutusV2)?;
-            let tx_info =
-                TxInfoV2::from_transaction(tx, utxos, slot_config).map_err(Error::from_ledger)?;
+            let tx_info = if deduplicate_redeemers {
+                TxInfoV2::from_transaction(tx, utxos, slot_config)
+            } else {
+                TxInfoV2::from_transaction_raw_redeemers(tx, utxos, slot_config)
+            }
+            .map_err(Error::from_ledger)?;
             execute_script(
                 Language::PlutusV2,
                 tx_info,
@@ -360,8 +415,12 @@ fn eval_redeemer_inner(
         (ScriptVersion::V3(script), datum) => {
             let mut datum = DrainDatum(datum);
             let cost_model = costs.get(Language::PlutusV3)?;
-            let tx_info =
-                TxInfoV3::from_transaction(tx, utxos, slot_config).map_err(Error::from_ledger)?;
+            let tx_info = if deduplicate_redeemers {
+                TxInfoV3::from_transaction(tx, utxos, slot_config)
+            } else {
+                TxInfoV3::from_transaction_raw_redeemers(tx, utxos, slot_config)
+            }
+            .map_err(Error::from_ledger)?;
             execute_script(
                 Language::PlutusV3,
                 tx_info,
@@ -423,6 +482,7 @@ fn eval_redeemer_v1(
         &ledger_lookup_table.0,
         &ledger_slot_config,
         costs,
+        false,
     )
 }
 
@@ -604,4 +664,164 @@ pub fn eval_redeemer_with_costs(
 ) -> Result<TxEvalResult, Error> {
     let mut costs = CostModelSource::from_pparams(pparams);
     eval_redeemer_v1(redeemer, tx, utxos, lookup_table, slot_config, &mut costs)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::deduplicate_redeemers_last_wins;
+    use pallas_codec::minicbor;
+    use pallas_primitives::{
+        ExUnits, PlutusData,
+        conway::{BigInt, Redeemer, RedeemerTag, Redeemers, Tx},
+    };
+    use pallas_traverse::{MultiEraRedeemerTag, MultiEraTx};
+
+    const EMPTY_CONWAY_TX_CBOR: [u8; 11] = [
+        0x84, // tx
+        0xa3, 0x00, 0x80, 0x01, 0x80, 0x02, 0x00, // body: inputs, outputs, fee
+        0xa0, // empty witness set
+        0xf5, 0xf6, // valid, no aux
+    ];
+
+    fn tx_with_list_redeemers(redeemers: Vec<Redeemer>) -> Vec<u8> {
+        let mut tx: Tx<'_> = minicbor::decode(&EMPTY_CONWAY_TX_CBOR).unwrap();
+        let mut ws = (*tx.transaction_witness_set).clone();
+        ws.redeemer = Some(pallas_codec::utils::KeepRaw::from(Redeemers::List(
+            redeemers,
+        )));
+        let ws_bytes = minicbor::to_vec(&ws).unwrap();
+        tx.transaction_witness_set = minicbor::decode(&ws_bytes).unwrap();
+        minicbor::to_vec(&tx).unwrap()
+    }
+
+    fn tx_with_raw_map_redeemers(entries: &[(RedeemerTag, u32, PlutusData, ExUnits)]) -> Vec<u8> {
+        let mut map_bytes = Vec::new();
+        let mut enc = minicbor::Encoder::new(&mut map_bytes);
+        enc.map(entries.len() as u64).unwrap();
+        for (tag, index, data, ex_units) in entries {
+            enc.array(2).unwrap();
+            enc.encode(tag).unwrap();
+            enc.u32(*index).unwrap();
+            enc.array(2).unwrap();
+            enc.encode(data).unwrap();
+            enc.encode(ex_units).unwrap();
+        }
+        let mut cbor = vec![
+            0x84, // tx
+            0xa3, 0x00, 0x80, 0x01, 0x80, 0x02, 0x00, // body
+            0xa1, 0x05, // witness set { 5: <redeemers> }
+        ];
+        cbor.extend_from_slice(&map_bytes);
+        cbor.extend_from_slice(&[0xf5, 0xf6]);
+        cbor
+    }
+
+    #[test]
+    fn deduplicate_list_redeemers_both_directions_and_order() {
+        let d1 = PlutusData::BigInt(BigInt::Int(1_i64.into()));
+        let d2 = PlutusData::BigInt(BigInt::Int(2_i64.into()));
+        let d3 = PlutusData::BigInt(BigInt::Int(3_i64.into()));
+
+        // Earlier smaller + later larger budget.
+        let grow_cbor = tx_with_list_redeemers(vec![
+            Redeemer {
+                tag: RedeemerTag::Mint,
+                index: 0,
+                data: d1.clone(),
+                ex_units: ExUnits { mem: 10, steps: 20 },
+            },
+            Redeemer {
+                tag: RedeemerTag::Mint,
+                index: 0,
+                data: d2.clone(),
+                ex_units: ExUnits {
+                    mem: 100,
+                    steps: 200,
+                },
+            },
+        ]);
+        let grow_tx = MultiEraTx::decode(&grow_cbor).unwrap();
+        let grow = deduplicate_redeemers_last_wins(grow_tx.redeemers());
+        assert_eq!(grow.len(), 1);
+        assert_eq!(grow[0].multi_era_tag(), MultiEraRedeemerTag::Mint);
+        assert_eq!(grow[0].index(), 0);
+        assert_eq!(grow[0].data(), &d2);
+        assert_eq!(
+            grow[0].ex_units(),
+            ExUnits {
+                mem: 100,
+                steps: 200
+            }
+        );
+
+        // Earlier larger + later smaller budget, with interleaved distinct key preserving order.
+        let shrink_cbor = tx_with_list_redeemers(vec![
+            Redeemer {
+                tag: RedeemerTag::Mint,
+                index: 0,
+                data: d1,
+                ex_units: ExUnits {
+                    mem: 500,
+                    steps: 900,
+                },
+            },
+            Redeemer {
+                tag: RedeemerTag::Cert,
+                index: 0,
+                data: d3.clone(),
+                ex_units: ExUnits { mem: 30, steps: 40 },
+            },
+            Redeemer {
+                tag: RedeemerTag::Mint,
+                index: 0,
+                data: d2.clone(),
+                ex_units: ExUnits { mem: 50, steps: 90 },
+            },
+        ]);
+        let shrink_tx = MultiEraTx::decode(&shrink_cbor).unwrap();
+        let shrink = deduplicate_redeemers_last_wins(shrink_tx.redeemers());
+        assert_eq!(shrink.len(), 2);
+        assert_eq!(shrink[0].multi_era_tag(), MultiEraRedeemerTag::Mint);
+        assert_eq!(shrink[0].index(), 0);
+        assert_eq!(shrink[0].data(), &d2);
+        assert_eq!(shrink[0].ex_units(), ExUnits { mem: 50, steps: 90 });
+        assert_eq!(shrink[1].multi_era_tag(), MultiEraRedeemerTag::Cert);
+        assert_eq!(shrink[1].index(), 0);
+        assert_eq!(shrink[1].data(), &d3);
+    }
+
+    #[test]
+    fn deduplicate_map_redeemers_last_wins() {
+        let d1 = PlutusData::BigInt(BigInt::Int(1_i64.into()));
+        let d2 = PlutusData::BigInt(BigInt::Int(2_i64.into()));
+
+        for (first_units, second_units) in [
+            (
+                ExUnits { mem: 10, steps: 20 },
+                ExUnits {
+                    mem: 100,
+                    steps: 200,
+                },
+            ),
+            (
+                ExUnits {
+                    mem: 500,
+                    steps: 900,
+                },
+                ExUnits { mem: 50, steps: 90 },
+            ),
+        ] {
+            let cbor = tx_with_raw_map_redeemers(&[
+                (RedeemerTag::Mint, 0, d1.clone(), first_units),
+                (RedeemerTag::Mint, 0, d2.clone(), second_units),
+            ]);
+            let tx = MultiEraTx::decode(&cbor).unwrap();
+            let deduped = deduplicate_redeemers_last_wins(tx.redeemers());
+            assert_eq!(deduped.len(), 1);
+            assert_eq!(deduped[0].multi_era_tag(), MultiEraRedeemerTag::Mint);
+            assert_eq!(deduped[0].index(), 0);
+            assert_eq!(deduped[0].data(), &d2);
+            assert_eq!(deduped[0].ex_units(), second_units);
+        }
+    }
 }
