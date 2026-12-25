@@ -10,7 +10,11 @@ use pallas_primitives::{
 };
 use pallas_traverse::{Era, MultiEraTx};
 use pallas_validate::{
-    phase2::{script_context::SlotConfig, tx::eval_tx},
+    phase2::{
+        evaluate_tx, evaluate_tx_last_wins,
+        script_context::{DataLookupTable, ResolvedInput, SlotConfig},
+        tx::{eval_redeemer_with_costs, eval_tx, eval_tx_last_wins},
+    },
     utils::{ConwayProtParams, EraCbor, MultiEraProtocolParameters, TxoRef, UtxoMap},
 };
 
@@ -339,6 +343,19 @@ fn resolved_inputs_from_utxos<'a>(
         .collect()
 }
 
+fn v1_resolved_inputs_from_utxos<'a>(utxos: &'a UtxoMap) -> Vec<ResolvedInput<'a>> {
+    utxos
+        .iter()
+        .map(|(txoref, eracbor)| ResolvedInput {
+            input: pallas_primitives::TransactionInput {
+                transaction_id: txoref.0,
+                index: txoref.1.into(),
+            },
+            output: minicbor::decode(&eracbor.1).unwrap(),
+        })
+        .collect()
+}
+
 fn fits_budget(eval: ExUnits, declared: ExUnits) -> bool {
     eval.mem <= declared.mem && eval.steps <= declared.steps
 }
@@ -362,9 +379,17 @@ fn assert_duplicate_mint_redeemer_last_wins(
         (9, 0),
         include_str!("../../test_data/mainnet_epoch_507.cost_models"),
     );
-    let report = eval_tx(&tx, &params, &utxos, &SlotConfig::default()).unwrap();
+    let report = eval_tx_last_wins(&tx, &params, &utxos, &SlotConfig::default()).unwrap();
+    let facade_report =
+        evaluate_tx_last_wins(&tx, &params, &utxos, &SlotConfig::default()).unwrap();
 
     assert_eq!(report.len(), 1);
+    assert_eq!(facade_report.len(), 1);
+    assert_eq!(facade_report[0].tag, report[0].tag);
+    assert_eq!(facade_report[0].index, report[0].index);
+    assert_eq!(facade_report[0].units, report[0].units);
+    assert_eq!(facade_report[0].success, report[0].success);
+
     let result = &report[0];
     assert!(
         result.success,
@@ -396,6 +421,8 @@ fn assert_duplicate_mint_redeemer_last_wins(
 // Mainnet e4945931b9c51a03f39eeb5bdb5c41d61612ea5c45b0143efacab71f226b2fca (epoch 523, PV 9):
 // duplicate (Mint, 0) list entries where entry 0 declares a smaller budget than surviving entry 1.
 fn mainnet_conway_dup_redeemer_ep523() {
+    use pallas_primitives::conway::RedeemerTag;
+
     let tx_hex = include_str!("../../test_data/mainnet_conway_dup_redeemer_ep523.tx");
     let utxos_text = include_str!("../../test_data/mainnet_conway_dup_redeemer_ep523.utxos");
     assert_duplicate_mint_redeemer_last_wins(tx_hex, utxos_text, 2);
@@ -403,23 +430,42 @@ fn mainnet_conway_dup_redeemer_ep523() {
     let cbor = hex_fixture(tx_hex);
     let tx = MultiEraTx::decode(&cbor).unwrap();
     let raw = tx.redeemers();
+    let utxos = load_utxos(utxos_text);
     let params = pparams(
         (9, 0),
         include_str!("../../test_data/mainnet_epoch_507.cost_models"),
     );
-    let report = eval_tx(
-        &tx,
-        &params,
-        &load_utxos(utxos_text),
-        &SlotConfig::default(),
-    )
-    .unwrap();
+    let report = eval_tx_last_wins(&tx, &params, &utxos, &SlotConfig::default()).unwrap();
     assert!(
         !fits_budget(report[0].units, raw[0].ex_units()),
         "eval {:?} should exceed overwritten entry 0 {:?}",
         report[0].units,
         raw[0].ex_units()
     );
+
+    // Legacy v1 entry points keep one report per raw redeemer and build context for overwritten entries.
+    let legacy_report = eval_tx(&tx, &params, &utxos, &SlotConfig::default()).unwrap();
+    let legacy_facade = evaluate_tx(&tx, &params, &utxos, &SlotConfig::default()).unwrap();
+    assert_eq!(legacy_report.len(), raw.len());
+    assert_eq!(legacy_facade.len(), raw.len());
+    for entry in legacy_report.iter().chain(legacy_facade.iter()) {
+        assert_eq!(entry.tag, RedeemerTag::Mint);
+        assert_eq!(entry.index, 0);
+    }
+
+    let v1_resolved = v1_resolved_inputs_from_utxos(&utxos);
+    let lookup_table = DataLookupTable::from_transaction(&tx, &v1_resolved);
+    let single_overwritten = eval_redeemer_with_costs(
+        &raw[0],
+        &tx,
+        &v1_resolved,
+        &lookup_table,
+        &SlotConfig::default(),
+        &params,
+    )
+    .expect("legacy single-redeemer evaluation must preserve overwritten entry context");
+    assert_eq!(single_overwritten.tag, RedeemerTag::Mint);
+    assert_eq!(single_overwritten.index, 0);
 }
 
 #[test]
@@ -437,7 +483,7 @@ fn mainnet_conway_dup_redeemer_ep524() {
         (9, 0),
         include_str!("../../test_data/mainnet_epoch_507.cost_models"),
     );
-    let report = eval_tx(
+    let report = eval_tx_last_wins(
         &tx,
         &params,
         &load_utxos(utxos_text),
@@ -470,6 +516,19 @@ fn mainnet_conway_dup_redeemer_ep509() {
             .any(|r| r.ex_units().mem > last_units.mem && r.ex_units().steps > last_units.steps),
         "fixture must contain an earlier entry with a larger budget than the last entry"
     );
+
+    let params = pparams(
+        (9, 0),
+        include_str!("../../test_data/mainnet_epoch_507.cost_models"),
+    );
+    let legacy_report = eval_tx(
+        &tx,
+        &params,
+        &load_utxos(utxos_text),
+        &SlotConfig::default(),
+    )
+    .unwrap();
+    assert_eq!(legacy_report.len(), raw.len());
 }
 
 #[test]
@@ -564,7 +623,7 @@ fn conway_map_redeemer_duplicate_keys_last_wins() {
         (9, 0),
         include_str!("../../test_data/mainnet_epoch_507.cost_models"),
     );
-    let report = eval_tx(&decoded, &params, &utxos, &SlotConfig::default()).unwrap();
+    let report = eval_tx_last_wins(&decoded, &params, &utxos, &SlotConfig::default()).unwrap();
 
     assert_eq!(report.len(), 1);
     assert!(
@@ -575,6 +634,17 @@ fn conway_map_redeemer_duplicate_keys_last_wins() {
     assert_eq!(report[0].tag, RedeemerTag::Mint);
     assert_eq!(report[0].index, 0);
     assert!(fits_budget(report[0].units, last.ex_units()));
+
+    // Redeemers::Map decodes into a BTreeMap, so legacy eval_tx matches decoded.redeemers().len() (1).
+    let legacy_report = eval_tx(&decoded, &params, &utxos, &SlotConfig::default()).unwrap();
+    assert_eq!(legacy_report.len(), decoded.redeemers().len());
+    assert_eq!(legacy_report.len(), 1);
+    assert!(
+        legacy_report[0].success,
+        "expected legacy surviving entry to succeed: {:?}",
+        legacy_report[0].failure_message
+    );
+    assert!(fits_budget(legacy_report[0].units, last.ex_units()));
 
     let resolved = resolved_inputs_from_utxos(&utxos);
     let TxInfo::V2(tx_info) = TxInfoV2::from_transaction(

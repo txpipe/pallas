@@ -10,7 +10,7 @@ use pallas_plutus::ledger::script_context::{
 use pallas_primitives::ExUnits;
 use pallas_traverse::{MultiEraRedeemer, MultiEraRedeemerTag, MultiEraTx};
 use pallas_validate::{
-    phase2::{script_context::SlotConfig, tx::eval_tx},
+    phase2::{script_context::SlotConfig, tx::eval_tx_last_wins},
     utils::{MultiEraProtocolParameters, TxoRef, UtxoMap},
 };
 use rayon::prelude::*;
@@ -406,7 +406,7 @@ pub fn evaluate_batch(
             let caught = catch_unwind(AssertUnwindSafe(|| {
                 let tx = MultiEraTx::decode(&job.cbor).map_err(|e| format!("decode tx: {e}"))?;
                 let infos = redeemer_infos(&tx, &job.resolved_utxos);
-                let eval_res = eval_tx(&tx, pparams, &job.resolved_utxos, slot_config)
+                let eval_res = eval_tx_last_wins(&tx, pparams, &job.resolved_utxos, slot_config)
                     .map(|results| {
                         results
                             .into_iter()

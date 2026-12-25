@@ -219,6 +219,28 @@ pub fn eval_tx(
     utxos: &UtxoMap,
     slot_config: &SlotConfig,
 ) -> Result<Vec<TxEvalResult>, Error> {
+    eval_tx_inner(tx, pparams, utxos, slot_config, false)
+}
+
+/// Evaluates a transaction while deduplicating duplicate `(tag, index)` redeemer
+/// keys with last-wins semantics for both evaluation and `txInfoRedeemers`,
+/// matching Cardano ledger decoding prior to protocol version 12.
+pub fn eval_tx_last_wins(
+    tx: &MultiEraTx,
+    pparams: &MultiEraProtocolParameters,
+    utxos: &UtxoMap,
+    slot_config: &SlotConfig,
+) -> Result<Vec<TxEvalResult>, Error> {
+    eval_tx_inner(tx, pparams, utxos, slot_config, true)
+}
+
+fn eval_tx_inner(
+    tx: &MultiEraTx,
+    pparams: &MultiEraProtocolParameters,
+    utxos: &UtxoMap,
+    slot_config: &SlotConfig,
+    deduplicate_redeemers: bool,
+) -> Result<Vec<TxEvalResult>, Error> {
     let utxos = utxos
         .iter()
         .map(|(txoref, eracbor)| {
@@ -235,7 +257,11 @@ pub fn eval_tx(
     let lookup_table = DrainLookupTable(LedgerDataLookupTable::from_transaction(tx, &utxos));
     let ledger_slot_config = to_ledger_slot_config(slot_config);
     let mut costs = CostModelSource::from_pparams(pparams);
-    let redeemers = deduplicate_redeemers_last_wins(tx.redeemers());
+    let redeemers = if deduplicate_redeemers {
+        deduplicate_redeemers_last_wins(tx.redeemers())
+    } else {
+        tx.redeemers()
+    };
 
     redeemers
         .iter()
@@ -247,6 +273,7 @@ pub fn eval_tx(
                 &lookup_table.0,
                 &ledger_slot_config,
                 &mut costs,
+                deduplicate_redeemers,
             )
         })
         .collect()
@@ -323,6 +350,7 @@ fn eval_redeemer_inner(
     lookup_table: &LedgerDataLookupTable,
     slot_config: &LedgerSlotConfig,
     costs: &mut CostModelSource<'_>,
+    deduplicate_redeemers: bool,
 ) -> Result<TxEvalResult, Error> {
     // TODO: trickle down the use of MultiEraX structs instead of dealing with
     // primitives directly. For now, we'll just downcast to Conway era.
@@ -341,8 +369,12 @@ fn eval_redeemer_inner(
         (ScriptVersion::V1(script), datum) => {
             let mut datum = DrainDatum(datum);
             let cost_model = costs.get(Language::PlutusV1)?;
-            let tx_info =
-                TxInfoV1::from_transaction(tx, utxos, slot_config).map_err(Error::from_ledger)?;
+            let tx_info = if deduplicate_redeemers {
+                TxInfoV1::from_transaction(tx, utxos, slot_config)
+            } else {
+                TxInfoV1::from_transaction_raw_redeemers(tx, utxos, slot_config)
+            }
+            .map_err(Error::from_ledger)?;
             execute_script(
                 Language::PlutusV1,
                 tx_info,
@@ -360,8 +392,12 @@ fn eval_redeemer_inner(
         (ScriptVersion::V2(script), datum) => {
             let mut datum = DrainDatum(datum);
             let cost_model = costs.get(Language::PlutusV2)?;
-            let tx_info =
-                TxInfoV2::from_transaction(tx, utxos, slot_config).map_err(Error::from_ledger)?;
+            let tx_info = if deduplicate_redeemers {
+                TxInfoV2::from_transaction(tx, utxos, slot_config)
+            } else {
+                TxInfoV2::from_transaction_raw_redeemers(tx, utxos, slot_config)
+            }
+            .map_err(Error::from_ledger)?;
             execute_script(
                 Language::PlutusV2,
                 tx_info,
@@ -379,8 +415,12 @@ fn eval_redeemer_inner(
         (ScriptVersion::V3(script), datum) => {
             let mut datum = DrainDatum(datum);
             let cost_model = costs.get(Language::PlutusV3)?;
-            let tx_info =
-                TxInfoV3::from_transaction(tx, utxos, slot_config).map_err(Error::from_ledger)?;
+            let tx_info = if deduplicate_redeemers {
+                TxInfoV3::from_transaction(tx, utxos, slot_config)
+            } else {
+                TxInfoV3::from_transaction_raw_redeemers(tx, utxos, slot_config)
+            }
+            .map_err(Error::from_ledger)?;
             execute_script(
                 Language::PlutusV3,
                 tx_info,
@@ -442,6 +482,7 @@ fn eval_redeemer_v1(
         &ledger_lookup_table.0,
         &ledger_slot_config,
         costs,
+        false,
     )
 }
 

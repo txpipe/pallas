@@ -21,3 +21,15 @@ pub fn evaluate_tx(
 ) -> Result<EvalReport, Error> {
     tx::eval_tx(tx, pparams, utxos, slot_config)
 }
+
+/// Evaluates a transaction while deduplicating duplicate `(tag, index)` redeemer
+/// keys with last-wins semantics for both evaluation and `txInfoRedeemers`,
+/// matching Cardano ledger decoding prior to protocol version 12.
+pub fn evaluate_tx_last_wins(
+    tx: &MultiEraTx,
+    pparams: &MultiEraProtocolParameters,
+    utxos: &UtxoMap,
+    slot_config: &SlotConfig,
+) -> Result<EvalReport, Error> {
+    tx::eval_tx_last_wins(tx, pparams, utxos, slot_config)
+}
