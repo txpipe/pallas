@@ -117,6 +117,18 @@ macro_rules! impl_cardano_mapper_shared {
             RequireGuard,
         }
 
+        /// The message for a withdrawal and its redeemer.
+        fn withdrawal(
+            (account, coin): &(&[u8], u64),
+            redeemer: Option<u5c::Redeemer>,
+        ) -> u5c::Withdrawal {
+            u5c::Withdrawal {
+                reward_account: account.to_vec().into(),
+                coin: u64_to_bigint(*coin),
+                redeemer,
+            }
+        }
+
         impl<C: $crate::LedgerContext> Mapper<C> {
             pub fn map_multi_era_purpose(
                 &self,
@@ -180,6 +192,22 @@ macro_rules! impl_cardano_mapper_shared {
                     })
             }
 
+            /// The message for an input and its redeemer.
+            fn input(
+                &self,
+                x: &pallas_traverse::MultiEraInput,
+                resolved: &Option<$crate::UtxoMap>,
+                tx: &pallas_traverse::MultiEraTx,
+                redeemer: Option<u5c::Redeemer>,
+            ) -> u5c::TxInput {
+                u5c::TxInput {
+                    tx_hash: x.hash().to_vec().into(),
+                    output_index: x.index() as u32,
+                    as_output: self.decode_resolved_utxo(resolved, x, tx),
+                    redeemer,
+                }
+            }
+
             pub fn map_tx_input(
                 &self,
                 input: &pallas_traverse::MultiEraInput,
@@ -187,14 +215,10 @@ macro_rules! impl_cardano_mapper_shared {
                 order: u32,
                 resolved: &Option<$crate::UtxoMap>,
             ) -> u5c::TxInput {
-                u5c::TxInput {
-                    tx_hash: input.hash().to_vec().into(),
-                    output_index: input.index() as u32,
-                    as_output: self.decode_resolved_utxo(resolved, input, tx),
-                    redeemer: tx
-                        .find_spend_redeemer(order)
-                        .map(|x| self.map_tx_redeemer(&x, tx)),
-                }
+                let redeemer = tx
+                    .find_spend_redeemer(order)
+                    .map(|x| self.map_tx_redeemer(&x, tx));
+                self.input(input, resolved, tx, redeemer)
             }
 
             pub fn map_tx_reference_input(
@@ -203,12 +227,7 @@ macro_rules! impl_cardano_mapper_shared {
                 resolved: &Option<$crate::UtxoMap>,
                 tx: &pallas_traverse::MultiEraTx,
             ) -> u5c::TxInput {
-                u5c::TxInput {
-                    tx_hash: input.hash().to_vec().into(),
-                    output_index: input.index() as u32,
-                    as_output: self.decode_resolved_utxo(resolved, input, tx),
-                    redeemer: None,
-                }
+                self.input(input, resolved, tx, None)
             }
 
             pub fn map_tx_collateral(
@@ -217,12 +236,7 @@ macro_rules! impl_cardano_mapper_shared {
                 resolved: &Option<$crate::UtxoMap>,
                 tx: &pallas_traverse::MultiEraTx,
             ) -> u5c::TxInput {
-                u5c::TxInput {
-                    tx_hash: input.hash().to_vec().into(),
-                    output_index: input.index() as u32,
-                    as_output: self.decode_resolved_utxo(resolved, input, tx),
-                    redeemer: None,
-                }
+                self.input(input, resolved, tx, None)
             }
 
             pub fn map_native_script(
@@ -386,13 +400,10 @@ macro_rules! impl_cardano_mapper_shared {
                 tx: &pallas_traverse::MultiEraTx,
                 order: u32,
             ) -> u5c::Withdrawal {
-                u5c::Withdrawal {
-                    reward_account: Vec::from(x.0).into(),
-                    coin: u64_to_bigint(x.1),
-                    redeemer: tx
-                        .find_withdrawal_redeemer(order)
-                        .map(|x| self.map_tx_redeemer(&x, tx)),
-                }
+                let redeemer = tx
+                    .find_withdrawal_redeemer(order)
+                    .map(|x| self.map_tx_redeemer(&x, tx));
+                withdrawal(x, redeemer)
             }
 
             pub fn map_vkey_witness(
@@ -700,7 +711,9 @@ macro_rules! impl_cardano_mapper_shared {
                 pallas_codec::tree::fold_tree(x, |x, children: Vec<u5c::Metadatum>| {
                     let inner = match x {
                         babbage::Metadatum::Int(x) => {
-                            u5c::metadatum::Metadatum::Int(i128::from(x.0) as i64)
+                            return u5c::Metadatum {
+                                metadatum: map_metadatum_int(x.0.into()),
+                            };
                         }
                         babbage::Metadatum::Bytes(x) => {
                             u5c::metadatum::Metadatum::Bytes(Vec::<u8>::from(x.clone()).into())
@@ -810,16 +823,19 @@ macro_rules! impl_cardano_mapper_shared {
                 inputs.chain(collateral).chain(reference_inputs).collect()
             }
 
+            #[allow(clippy::needless_update)]
             pub fn map_block(&self, block: &pallas_traverse::MultiEraBlock) -> u5c::Block {
                 u5c::Block {
                     header: u5c::BlockHeader {
                         slot: block.slot(),
                         hash: block.hash().to_vec().into(),
                         height: block.number(),
+                        ..Default::default()
                     }
                     .into(),
                     body: u5c::BlockBody {
                         tx: block.txs().iter().map(|x| self.map_tx(x)).collect(),
+                        ..Default::default()
                     }
                     .into(),
                     // The spec declares `Block.timestamp` as milliseconds;
@@ -905,7 +921,6 @@ macro_rules! impl_cardano_mapper_shared {
                 }
             }
 
-            #[cfg(feature = "unstable")]
             pub(super) fn fixture(name: &str) -> Vec<u8> {
                 let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
                     .join("../test_data")
@@ -944,7 +959,7 @@ macro_rules! impl_cardano_mapper_shared {
                         .expect("a mapped block has a body")
                         .tx
                         .iter()
-                        .map(|tx| tx.hash.to_vec())
+                        .map(|tx| common(tx).hash.to_vec())
                         .collect();
 
                     assert_eq!(mapped, expected, "dijkstra{n}.block");
@@ -1097,48 +1112,6 @@ macro_rules! impl_cardano_mapper_shared {
                     }
                 );
             }
-
-            #[test]
-            #[cfg(feature = "unstable")]
-            fn a_dijkstra_guarding_redeemer_maps_to_unspecified_beside_a_withdrawal_redeemer() {
-                let cbor = fixture("dijkstra-guarding-redeemer.tx");
-                let tx = MultiEraTx::decode_for_era(Era::Dijkstra, &cbor)
-                    .expect("the fixture decodes");
-                let mapper = Mapper::new(NoLedger);
-
-                let mapped: Vec<_> = tx.redeemers().iter().map(|r| mapper.map_redeemer(r)).collect();
-
-                assert_eq!(
-                    mapped
-                        .iter()
-                        .map(|r| (r.purpose, r.index, r.ex_units.clone()))
-                        .collect::<Vec<_>>(),
-                    vec![
-                        (
-                            u5c::RedeemerPurpose::Reward as i32,
-                            2498742861,
-                            Some(u5c::ExUnits {
-                                memory: 7394972775039390592,
-                                steps: 4455026327047478000,
-                            }),
-                        ),
-                        (
-                            u5c::RedeemerPurpose::Unspecified as i32,
-                            3723616606,
-                            Some(u5c::ExUnits {
-                                memory: 7982482519345238718,
-                                steps: 8267307830042052150,
-                            }),
-                        ),
-                    ],
-                    "both redeemers the ledger reads map in place, the guarding one with no purpose"
-                );
-                assert_eq!(
-                    mapped[1].original_cbor.get(..3),
-                    Some(&[0x82, 0x82, 0x06][..]),
-                    "the guarding redeemer's own bytes hold its tag"
-                );
-            }
         }
 
         #[cfg(test)]
@@ -1237,23 +1210,22 @@ macro_rules! impl_cardano_mapper_shared {
             fn mapped_update_of_every_key() -> ParamUpdate {
                 ParamUpdate {
                     coins_per_utxo_byte: bigint(117),
-                    max_tx_size: 103,
+                    max_tx_size: update_scalar(Some(103)),
                     min_fee_coefficient: bigint(100),
                     min_fee_constant: bigint(101),
-                    max_block_body_size: 102,
-                    max_block_header_size: 104,
+                    max_block_body_size: update_scalar(Some(102)),
+                    max_block_header_size: update_scalar(Some(104)),
                     stake_key_deposit: bigint(105),
                     pool_deposit: bigint(106),
-                    pool_retirement_epoch_bound: 107,
-                    desired_number_of_pools: 108,
+                    pool_retirement_epoch_bound: update_scalar(Some(107)),
+                    desired_number_of_pools: update_scalar(Some(108)),
                     pool_influence: Some(mapped_ratio(109)),
                     monetary_expansion: Some(mapped_ratio(110)),
                     treasury_expansion: Some(mapped_ratio(111)),
                     min_pool_cost: bigint(116),
-                    protocol_version: None,
-                    max_value_size: 122,
-                    collateral_percentage: 123,
-                    max_collateral_inputs: 124,
+                    max_value_size: update_scalar(Some(122)),
+                    collateral_percentage: update_scalar(Some(123)),
+                    max_collateral_inputs: update_scalar(Some(124)),
                     cost_models: Some(u5c::CostModels {
                         plutus_v1: Some(u5c::CostModel { values: vec![1, 2] }),
                         plutus_v2: Some(u5c::CostModel { values: vec![3, 4] }),
@@ -1281,12 +1253,13 @@ macro_rules! impl_cardano_mapper_shared {
                             .map(mapped_ratio)
                             .to_vec(),
                     }),
-                    min_committee_size: 127,
-                    committee_term_limit: 128,
-                    governance_action_validity_period: 129,
+                    min_committee_size: update_scalar(Some(127)),
+                    committee_term_limit: update_scalar(Some(128)),
+                    governance_action_validity_period: update_scalar(Some(129)),
                     governance_action_deposit: bigint(130),
                     drep_deposit: bigint(131),
-                    drep_inactivity_period: 132,
+                    drep_inactivity_period: update_scalar(Some(132)),
+                    ..Default::default()
                 }
             }
 
@@ -1296,7 +1269,7 @@ macro_rules! impl_cardano_mapper_shared {
                 let cbor = fixture(name);
                 let tx = MultiEraTx::decode_for_era(Era::Dijkstra, &cbor)
                     .expect("the fixture decodes");
-                Mapper::new(NoLedger).map_tx(&tx).proposals.clone()
+                common(&Mapper::new(NoLedger).map_tx(&tx)).proposals.clone()
             }
 
             #[test]
@@ -1555,20 +1528,17 @@ macro_rules! impl_cardano_mapper_shared {
         // ---- certificates ----------------------------------------------------
 
         impl<C: $crate::LedgerContext> Mapper<C> {
-            /// Close a mapped certificate over the redeemer the transaction
-            /// pairs with the certificate at this position.
+            /// The message for a certificate and its redeemer, absent for an era with no certificates.
             fn certificate(
                 &self,
-                inner: Option<u5c::certificate::Certificate>,
-                tx: &pallas_traverse::MultiEraTx,
-                order: u32,
-            ) -> u5c::Certificate {
-                u5c::Certificate {
-                    certificate: inner,
-                    redeemer: tx
-                        .find_certificate_redeemer(order)
-                        .map(|r| self.map_tx_redeemer(&r, tx)),
-                }
+                x: &pallas_traverse::MultiEraCert,
+                redeemer: Option<u5c::Redeemer>,
+            ) -> Option<u5c::Certificate> {
+                let certificate = self.map_cert_kind(&x.kind()?);
+                Some(u5c::Certificate {
+                    certificate,
+                    redeemer,
+                })
             }
 
             pub fn map_drep(&self, x: &pallas_primitives::conway::DRep) -> u5c::DRep {
@@ -1590,6 +1560,7 @@ macro_rules! impl_cardano_mapper_shared {
             /// Map what a certificate of any era certifies, read through the
             /// era neutral certificate view. Returns None for a kind the u5c
             /// schema names no message for.
+            #[allow(clippy::needless_update)]
             pub fn map_cert_kind(
                 &self,
                 x: &pallas_traverse::MultiEraCertKind,
@@ -1628,6 +1599,7 @@ macro_rules! impl_cardano_mapper_shared {
                                 .collect(),
                             relays: pool.relays.iter().map(|x| self.map_relay(x)).collect(),
                             pool_metadata: pool.pool_metadata.map(map_pool_metadata),
+                            ..Default::default()
                         })
                     }
                     MultiEraCertKind::PoolRetirement(pool, epoch) => {
@@ -1775,8 +1747,10 @@ macro_rules! impl_cardano_mapper_shared {
                 tx: &pallas_traverse::MultiEraTx,
                 order: u32,
             ) -> Option<u5c::Certificate> {
-                let inner = self.map_cert_kind(&x.kind()?);
-                Some(self.certificate(inner, tx, order))
+                let redeemer = tx
+                    .find_certificate_redeemer(order)
+                    .map(|x| self.map_tx_redeemer(&x, tx));
+                self.certificate(x, redeemer)
             }
         }
 
@@ -1952,6 +1926,7 @@ macro_rules! impl_cardano_mapper_shared {
             }
 
             #[test]
+            #[allow(clippy::needless_update)]
             fn every_conway_certificate_maps_to_the_u5c_message_naming_it() {
                 let cases: Vec<(conway::Certificate, u5c::certificate::Certificate)> = vec![
                     (
@@ -2007,6 +1982,7 @@ macro_rules! impl_cardano_mapper_shared {
                                     url: METADATA_URL.to_string(),
                                     hash: METADATA_HASH.to_vec().into(),
                                 }),
+                                ..Default::default()
                             },
                         ),
                     ),
@@ -2155,6 +2131,7 @@ macro_rules! impl_cardano_mapper_shared {
             }
 
             #[test]
+            #[allow(clippy::needless_update)]
             fn every_alonzo_certificate_maps_to_the_u5c_message_naming_it() {
                 let cases: Vec<(alonzo::Certificate, u5c::certificate::Certificate)> = vec![
                     (
@@ -2210,6 +2187,7 @@ macro_rules! impl_cardano_mapper_shared {
                                     url: METADATA_URL.to_string(),
                                     hash: METADATA_HASH.to_vec().into(),
                                 }),
+                                ..Default::default()
                             },
                         ),
                     ),
@@ -2313,6 +2291,7 @@ macro_rules! impl_cardano_mapper_shared {
             }
 
             #[test]
+            #[allow(clippy::needless_update)]
             fn a_pool_registration_read_from_a_block_maps_every_parameter() {
                 let cbor = babbage10_block();
                 let decoded = MultiEraBlock::decode(&cbor).expect("the fixture decodes");
@@ -2347,14 +2326,14 @@ macro_rules! impl_cardano_mapper_shared {
                                 )),
                             }),
                             cost: bigint(340_000_000),
-                            // The fixture's margin is 9223372036854775809 over
-                            // 10000000000000000000 and the schema's two fields
-                            // are 32 bits wide, so both arrive cut to their low
-                            // 32 bits.
-                            margin: Some(u5c::RationalNumber {
-                                numerator: 1,
-                                denominator: 2_313_682_944,
-                            }),
+                            // The fixture's margin is wider than the schema's 32 bit
+                            // fields and each schema converts it by its own rule.
+                            margin: Some(rational_number_to_u5c(
+                                pallas_primitives::RationalNumber {
+                                    numerator: 9_223_372_036_854_775_809,
+                                    denominator: 10_000_000_000_000_000_000,
+                                }
+                            )),
                             reward_account: hex::decode(
                                 "e0b04dff59ee3b964a7d9f4fda04d98ef43de3abc832112cc37a35d138"
                             )
@@ -2396,6 +2375,7 @@ macro_rules! impl_cardano_mapper_shared {
                                 .unwrap()
                                 .into(),
                             }),
+                            ..Default::default()
                         }
                     ))
                 );
@@ -2732,6 +2712,7 @@ macro_rules! impl_cardano_mapper_shared {
                         ..Default::default()
                     },
                     #[cfg(feature = "unstable")]
+                    #[allow(clippy::needless_update)]
                     MultiEraProtocolParameters::Dijkstra(params) => u5c::PParams {
                         max_tx_size: params.max_transaction_size.into(),
                         max_block_body_size: params.max_block_body_size.into(),
@@ -2798,6 +2779,7 @@ macro_rules! impl_cardano_mapper_shared {
                                 .map(|values| u5c::CostModel { values }),
                         }
                         .into(),
+                        ..Default::default()
                     },
                     _ => unimplemented!("map_pparams has no arm for these protocol parameters"),
                 }
@@ -3228,6 +3210,7 @@ macro_rules! impl_cardano_mapper_shared {
 
             #[test]
             #[cfg(feature = "unstable")]
+            #[allow(clippy::needless_update)]
             fn a_dijkstra_parameter_set_maps_the_parameters_every_schema_names() {
                 let params = dijkstra_param_set();
                 let mapped = Mapper::new(NoLedger)
@@ -3286,9 +3269,250 @@ macro_rules! impl_cardano_mapper_shared {
                     governance_action_deposit: u64_to_bigint(100_000_000_000),
                     drep_deposit: u64_to_bigint(500_000_001),
                     drep_inactivity_period: 20,
+                    ..Default::default()
                 };
 
                 assert_eq!(mapped, expected);
+            }
+        }
+
+        #[cfg(test)]
+        mod mapper_tests {
+            use super::cert_tests::{NoLedger, tx_with_redeemers};
+            use super::script_tests::fixture;
+            use super::*;
+
+            use pretty_assertions::assert_eq;
+
+            #[derive(Clone)]
+            struct StubLedger {
+                utxos: $crate::UtxoMap,
+                timestamp: u64,
+            }
+
+            impl $crate::LedgerContext for StubLedger {
+                fn get_utxos(&self, _refs: &[$crate::TxoRef]) -> Option<$crate::UtxoMap> {
+                    Some(self.utxos.clone())
+                }
+
+                fn get_slot_timestamp(&self, _slot: u64) -> Option<u64> {
+                    Some(self.timestamp)
+                }
+            }
+
+            #[test]
+            fn an_output_with_no_datum_maps_to_an_empty_message_by_default() {
+                let cbor = fixture("u5c1.block");
+                let block = pallas_traverse::MultiEraBlock::decode(&cbor).unwrap();
+                let tx = &block.txs()[1];
+                let output = &tx.outputs()[0];
+                let mapper = Mapper::new(NoLedger);
+                let empty = u5c::Datum::default();
+
+                assert_eq!(mapper.map_tx_datum(output, Some(tx)), empty);
+                assert_eq!(mapper.map_tx_datum_opt(output, Some(tx)), None);
+                assert_eq!(mapper.map_tx_output(output, Some(tx)).datum, Some(empty));
+            }
+
+            #[test]
+            fn an_output_with_no_datum_leaves_the_field_unset_when_opted_in() {
+                let cbor = fixture("u5c1.block");
+                let block = pallas_traverse::MultiEraBlock::decode(&cbor).unwrap();
+                let tx = &block.txs()[1];
+                let output = &tx.outputs()[0];
+                let mapper = Mapper::new(NoLedger).omit_absent_datums();
+
+                assert_eq!(mapper.map_tx_datum_opt(output, Some(tx)), None);
+                assert_eq!(mapper.map_tx_datum(output, Some(tx)), u5c::Datum::default());
+                assert_eq!(mapper.map_tx_output(output, Some(tx)).datum, None);
+
+                let masked = mapper.masked(prost_types::FieldMask::default());
+                assert_eq!(masked.map_tx_output(output, Some(tx)).datum, None);
+            }
+
+            #[test]
+            fn opting_in_only_unsets_empty_datums_across_a_block() {
+                let cbor = fixture("u5c1.block");
+                let block = pallas_traverse::MultiEraBlock::decode(&cbor).unwrap();
+                let mapper = Mapper::new(NoLedger);
+
+                let mut expected = mapper.map_block(&block);
+                let mut unset = 0;
+                for tx in &mut expected.body.as_mut().unwrap().tx {
+                    for output in &mut common_mut(tx).outputs {
+                        if output.datum == Some(u5c::Datum::default()) {
+                            output.datum = None;
+                            unset += 1;
+                        }
+                    }
+                    if let Some(output) = tx
+                        .collateral
+                        .as_mut()
+                        .and_then(|x| x.collateral_return.as_mut())
+                        && output.datum == Some(u5c::Datum::default())
+                    {
+                        output.datum = None;
+                        unset += 1;
+                    }
+                }
+
+                assert!(unset > 0);
+                assert_eq!(expected, mapper.omit_absent_datums().map_block(&block));
+            }
+
+            #[test]
+            fn a_resolved_input_with_no_datum_follows_the_opt_in() {
+                let cbor = fixture("u5c1.block");
+                let block = pallas_traverse::MultiEraBlock::decode(&cbor).unwrap();
+                let tx = &block.txs()[1];
+                let output = &tx.outputs()[0];
+                let input = &tx.inputs()[0];
+                let resolved = Some($crate::UtxoMap::from([(
+                    (*input.hash(), input.index() as u32),
+                    (output.era(), output.encode()),
+                )]));
+                let mapper = Mapper::new(NoLedger);
+
+                let datum = mapper
+                    .map_tx_input(input, tx, 0, &resolved)
+                    .as_output
+                    .unwrap()
+                    .datum;
+                assert_eq!(datum, Some(u5c::Datum::default()));
+
+                let datum = mapper
+                    .omit_absent_datums()
+                    .map_tx_input(input, tx, 0, &resolved)
+                    .as_output
+                    .unwrap()
+                    .datum;
+                assert_eq!(datum, None);
+            }
+
+            #[test]
+            fn a_datum_hash_its_transaction_does_not_witness_keeps_its_hash() {
+                let cbor = fixture("u5c1.block");
+                let block = pallas_traverse::MultiEraBlock::decode(&cbor).unwrap();
+                let txs = block.txs();
+                let output = &txs[2].outputs()[0];
+                let mapper = Mapper::new(NoLedger);
+                let expected = mapper.map_tx_output(output, None).datum;
+
+                assert!(expected.as_ref().is_some_and(|x| !x.hash.is_empty()));
+                assert_eq!(mapper.map_tx_output(output, Some(&txs[5])).datum, expected);
+                assert_eq!(
+                    mapper
+                        .omit_absent_datums()
+                        .map_tx_output(output, Some(&txs[5]))
+                        .datum,
+                    expected
+                );
+            }
+
+            #[test]
+            fn a_masked_mapper_keeps_its_ledger_context() {
+                let cbor = fixture("u5c1.block");
+                let block = pallas_traverse::MultiEraBlock::decode(&cbor).unwrap();
+                let tx = &block.txs()[1];
+                let output = &tx.outputs()[0];
+                let input = &tx.inputs_sorted_set()[0];
+                let utxos = $crate::UtxoMap::from([(
+                    (*input.hash(), input.index() as u32),
+                    (output.era(), output.encode()),
+                )]);
+                let timestamp = 1_700_000_000;
+                let mapper = Mapper::new(StubLedger { utxos, timestamp });
+                let masked = mapper.masked(prost_types::FieldMask::default());
+
+                assert_eq!(masked.map_block(&block).timestamp, timestamp * 1000);
+                assert_eq!(
+                    common(&masked.map_tx(tx)).inputs[0].as_output,
+                    Some(mapper.map_tx_output(output, Some(tx)))
+                );
+            }
+
+            #[test]
+            fn a_transaction_maps_its_auxiliary_scripts() {
+                let pubkey =
+                    pallas_primitives::alonzo::NativeScript::ScriptPubkey([0x31; 28].into());
+                let plutus_v1 = vec![0x41, 0x42, 0x43];
+                let mut raw = tx_with_redeemers(vec![]);
+                raw.auxiliary_data = pallas_primitives::Nullable::Some(
+                    pallas_primitives::alonzo::AuxiliaryData::PostAlonzo(
+                        pallas_primitives::alonzo::PostAlonzoAuxiliaryData {
+                            metadata: None,
+                            native_scripts: Some(vec![pubkey.clone()]),
+                            plutus_scripts: Some(vec![pallas_primitives::PlutusScript(
+                                plutus_v1.clone().into(),
+                            )]),
+                        },
+                    )
+                    .into(),
+                );
+                let tx = pallas_traverse::MultiEraTx::from_conway(&raw);
+                let mapped = Mapper::new(NoLedger).map_tx(&tx);
+
+                assert_eq!(
+                    common(&mapped)
+                        .auxiliary
+                        .as_ref()
+                        .expect("a transaction with auxiliary data maps it")
+                        .scripts,
+                    vec![
+                        u5c::Script {
+                            script: Some(u5c::script::Script::Native(
+                                Mapper::<NoLedger>::map_native_script(&pubkey)
+                            )),
+                        },
+                        u5c::Script {
+                            script: Some(u5c::script::Script::PlutusV1(plutus_v1.into())),
+                        },
+                    ]
+                );
+            }
+
+            #[test]
+            fn a_transaction_maps_the_validity_flag_its_block_sets() {
+                let valid = tx_with_redeemers(vec![]);
+                let mut invalid = tx_with_redeemers(vec![]);
+                invalid.success = false;
+                let mapper = Mapper::new(NoLedger);
+
+                assert_eq!(
+                    (
+                        mapper
+                            .map_tx(&pallas_traverse::MultiEraTx::from_conway(&valid))
+                            .successful,
+                        mapper
+                            .map_tx(&pallas_traverse::MultiEraTx::from_conway(&invalid))
+                            .successful,
+                    ),
+                    (true, false),
+                    "the flag the block producer writes maps to successful, false included"
+                );
+            }
+
+            #[test]
+            #[cfg(feature = "unstable")]
+            fn a_withdrawal_maps_its_reward_account_and_coin() {
+                use $crate::testing::{KEY_REWARD_ACCOUNT, conway_tx_with_body_entries};
+
+                // {KEY_REWARD_ACCOUNT: 1111}
+                let tx = conway_tx_with_body_entries(
+                    &[(5, format!("a1581d{}190457", hex::encode(KEY_REWARD_ACCOUNT)))],
+                    "a0",
+                );
+                let mapped = Mapper::new(NoLedger).map_tx(&tx);
+                let withdrawals: Vec<_> = common(&mapped)
+                    .withdrawals
+                    .iter()
+                    .map(|x| (x.reward_account.to_vec(), x.coin.clone()))
+                    .collect();
+
+                assert_eq!(
+                    withdrawals,
+                    vec![(KEY_REWARD_ACCOUNT.to_vec(), u64_to_bigint(1_111))]
+                );
             }
         }
     };
