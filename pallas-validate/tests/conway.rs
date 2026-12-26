@@ -33,10 +33,10 @@ mod conway_tests {
     use pallas_codec::utils::NonEmptySet;
     use pallas_crypto::key::ed25519::SecretKey;
     use pallas_primitives::{
-        PositiveCoin,
+        PositiveCoin, TransactionInput,
         conway::{PostAlonzoTransactionOutput, VKeyWitness, WitnessSet},
     };
-    use pallas_traverse::{MultiEraInput, MultiEraOutput, OriginalHash};
+    use pallas_traverse::{Era, MultiEraBlock, MultiEraInput, MultiEraOutput, OriginalHash};
 
     use super::*;
 
@@ -1831,6 +1831,87 @@ mod conway_tests {
                 numerator: 0,
                 denominator: 1,
             },
+        }
+    }
+
+    /// The UTxOs that tx 17 of preprod block 5183974 spends, reads and puts up
+    /// as collateral, one `<tx hash>#<index> <output CBOR>` per line.
+    fn preprod_5183974_tx17_utxos() -> Vec<(TransactionInput, Vec<u8>)> {
+        include_str!("../../test_data/preprod-5183974-tx17.utxos")
+            .lines()
+            .map(|line| {
+                let (out_ref, output) = line.split_once(' ').unwrap();
+                let (hash, index) = out_ref.split_once('#').unwrap();
+                let input = TransactionInput {
+                    transaction_id: hash.parse().unwrap(),
+                    index: index.parse().unwrap(),
+                };
+                (input, hex::decode(output).unwrap())
+            })
+            .collect()
+    }
+
+    #[test]
+    // Transaction hash:
+    // 64e830287a52a0c34737c0015df718c6a74613e6217ecdbea488d83bc831c182
+    //
+    // Its redeemers are a map whose keys are not in the order Pallas encodes
+    // them in, and its script_data_hash is over the redeemers as they appear.
+    fn successful_preprod_tx_with_unsorted_redeemer_map() {
+        let block_bytes =
+            cbor_to_bytes(include_str!("../../test_data/preprod-5183974.block").trim());
+        let block = MultiEraBlock::decode(&block_bytes).unwrap();
+        let metx = block.txs().swap_remove(17);
+        assert_eq!(
+            metx.hash().to_string(),
+            "64e830287a52a0c34737c0015df718c6a74613e6217ecdbea488d83bc831c182"
+        );
+
+        let utxo_bytes = preprod_5183974_tx17_utxos();
+        let utxos: UTxOs = utxo_bytes
+            .iter()
+            .map(|(input, output)| {
+                (
+                    MultiEraInput::AlonzoCompatible(Box::new(Cow::Owned(input.clone()))),
+                    MultiEraOutput::decode(Era::Conway, output).unwrap(),
+                )
+            })
+            .collect();
+
+        let plutus_v3 = include_str!("../../test_data/preprod-epoch-313-cost-model-plutus-v3.txt")
+            .trim()
+            .split(',')
+            .map(|x| x.trim().parse().unwrap())
+            .collect();
+        let mut prot_params = mk_preview_params_epoch_380();
+        prot_params.system_start =
+            chrono::DateTime::parse_from_rfc3339("2022-06-01T00:00:00Z").unwrap();
+        prot_params.protocol_version = (11, 0);
+        prot_params.cost_models_for_script_languages.plutus_v3 = Some(plutus_v3);
+        prot_params.max_tx_ex_units = ExUnits {
+            mem: 17_500_000,
+            steps: 10_000_000_000,
+        };
+        prot_params.max_block_ex_units = ExUnits {
+            mem: 77_500_000,
+            steps: 20_000_000_000,
+        };
+
+        let env = Environment {
+            prot_params: MultiEraProtocolParameters::Conway(prot_params),
+            prot_magic: 1,
+            block_slot: 133883340,
+            network_id: 0,
+            acnt: Some(AccountState {
+                treasury: 0,
+                reserves: 0,
+            }),
+        };
+        let mut cert_state = CertState::default();
+
+        match validate_txs(std::slice::from_ref(&metx), &env, &utxos, &mut cert_state) {
+            Ok(()) => (),
+            Err(err) => panic!("Unexpected error ({err:?})"),
         }
     }
 }
