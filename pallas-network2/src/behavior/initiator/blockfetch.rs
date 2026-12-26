@@ -3,7 +3,7 @@ use std::collections::VecDeque;
 use crate::protocol::blockfetch as blockfetch_proto;
 
 use crate::{
-    BehaviorOutput, InterfaceCommand, OutboundQueue, PeerId,
+    BehaviorOutput, OutboundQueue, PeerId,
     behavior::{AnyMessage, BlockRange, ConnectionState},
 };
 
@@ -46,21 +46,6 @@ impl BlockFetchBehavior {
     /// Returns true if a block range request is queued.
     pub(super) fn has_requests(&self) -> bool {
         !self.requests.is_empty()
-    }
-
-    /// Sends a block range request to the specified peer.
-    pub fn request_block_batch(
-        &self,
-        pid: &PeerId,
-        range: BlockRange,
-        outbound: &mut OutboundQueue<super::InitiatorBehavior>,
-    ) {
-        tracing::info!("requesting block batch");
-
-        outbound.push_ready(BehaviorOutput::InterfaceCommand(InterfaceCommand::Send(
-            pid.clone(),
-            AnyMessage::BlockFetch(blockfetch_proto::Message::RequestRange(range)),
-        )));
     }
 
     /// Sends the first queued range to `pid` when that peer is initialized,
@@ -171,9 +156,9 @@ impl PeerVisitor for BlockFetchBehavior {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::OutboundQueue;
     use crate::behavior::initiator::PromotionTag;
     use crate::protocol::{Point, blockfetch as bf};
+    use crate::{InterfaceCommand, OutboundQueue};
 
     fn drain_outputs(
         outbound: &mut OutboundQueue<InitiatorBehavior>,
