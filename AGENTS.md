@@ -23,7 +23,7 @@ Library crates:
 | `pallas-network2` | experimental P2P-first rewrite of the networking stack, intended to replace `pallas-network` once mature |
 | `pallas-configs` | parse the Haskell node's genesis files |
 | `pallas-hardano` | read artifacts of the Haskell node, such as its immutable chunks |
-| `pallas-utxorpc` | map Pallas ledger types onto the UTxO RPC schema, `v1alpha` and `v1beta` |
+| `pallas-utxorpc` | map Pallas ledger types onto the UTxO RPC schema, `v1alpha`, `v1beta`, and `v1` under `unstable` |
 
 Example crates, in the workspace too. Run one with `cargo run -p <package>`:
 
@@ -179,7 +179,7 @@ Where to start for common jobs:
 | validate a transaction | `pallas-validate` | `phase1::validate_tx`; `phase2` needs the `phase2` feature |
 | parse an address | `pallas-addresses` | `Address` |
 | read a Haskell node's chain files | `pallas-hardano` | the `storage::immutable` module |
-| produce UTxO RPC types | `pallas-utxorpc` | `v1alpha::Mapper`, `v1beta::Mapper` |
+| produce UTxO RPC types | `pallas-utxorpc` | `v1alpha::Mapper`, `v1beta::Mapper`, and `v1::Mapper` under `unstable` |
 
 `unstable` gates the Dijkstra era, whose APIs may change between minor releases:
 
@@ -191,6 +191,7 @@ Where to start for common jobs:
   `ValidationError::UnsupportedEra`. With `phase2`, `phase2::evaluate_tx` returns
   `phase2::error::Error::WrongEra()` for any era after Conway even without
   `pallas-validate/unstable`.
+- `pallas-utxorpc/unstable` adds the `v1` module, which maps onto the v1 schema.
 - `pallas-utxorpc/unstable` maps Dijkstra through the accessors that can hold its types.
 - `pallas-network/unstable` decodes Dijkstra tx rejections: `ShelleyBasedEra::Dijkstra`,
   `TxValidationError::DijkstraTxValidationError` and the `localtxsubmission::dijkstra` module.

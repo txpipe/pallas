@@ -1,4 +1,4 @@
-/// Emits parts of `Mapper<C>` that v1alpha and v1beta share.
+/// Emits the parts of `Mapper<C>` that only the schemas before v1 keep.
 macro_rules! impl_cardano_mapper_before_v1 {
     () => {
         /// The message this schema maps a protocol parameter update to.
@@ -20,6 +20,23 @@ macro_rules! impl_cardano_mapper_before_v1 {
         /// The schema's integer for a Plutus integer, cut to its low 64 bits.
         fn map_plutus_int(n: i128) -> u5c::big_int::BigInt {
             u5c::big_int::BigInt::Int(n as i64)
+        }
+
+        /// The schema's metadatum member for a metadata integer, cut to its low 64 bits.
+        fn map_metadatum_int(n: i128) -> Option<u5c::metadatum::Metadatum> {
+            Some(u5c::metadatum::Metadatum::Int(n as i64))
+        }
+
+        /// The fields a sub transaction shares, which this schema defines on the transaction itself.
+        #[cfg(test)]
+        fn common(tx: &u5c::Tx) -> &u5c::Tx {
+            tx
+        }
+
+        /// The mutable fields a sub transaction shares, which this schema defines on the transaction itself.
+        #[cfg(test)]
+        fn common_mut(tx: &mut u5c::Tx) -> &mut u5c::Tx {
+            tx
         }
 
         /// Returns the redeemer's own encoding, which is the original CBOR this schema maps for it.
@@ -185,6 +202,90 @@ macro_rules! impl_cardano_mapper_before_v1 {
 
                 assert_eq!(map(1 << 63), Int(i64::MIN));
                 assert_eq!(map(-(1 << 63) - 1), Int(i64::MAX));
+            }
+
+            #[test]
+            fn a_metadata_integer_beyond_i64_keeps_its_low_64_bits() {
+                use u5c::metadatum::Metadatum::Int;
+
+                let map = |n: i128| {
+                    let x = alonzo::Metadatum::Int(pallas_primitives::Int::try_from(n).unwrap());
+                    Mapper::<NoLedger>::map_metadatum(&x).metadatum
+                };
+
+                assert_eq!(map(i64::MAX.into()), Some(Int(i64::MAX)));
+                assert_eq!(map(i64::MIN.into()), Some(Int(i64::MIN)));
+                assert_eq!(map(1 << 63), Some(Int(i64::MIN)));
+                assert_eq!(map(-(1 << 63) - 1), Some(Int(i64::MAX)));
+                assert_eq!(map((1 << 64) - 1), Some(Int(-1)));
+                assert_eq!(map(-(1 << 64)), Some(Int(0)));
+            }
+
+            #[test]
+            #[cfg(feature = "unstable")]
+            fn withdrawals_map_in_the_byte_order_of_their_reward_accounts() {
+                use crate::testing::{
+                    conway_tx_with_key_and_script_withdrawals, KEY_REWARD_ACCOUNT,
+                    SCRIPT_REWARD_ACCOUNT,
+                };
+
+                let mapped =
+                    Mapper::new(NoLedger).map_tx(&conway_tx_with_key_and_script_withdrawals());
+                let withdrawals: Vec<_> = mapped
+                    .withdrawals
+                    .iter()
+                    .map(|x| (x.reward_account.to_vec(), x.redeemer.is_some()))
+                    .collect();
+
+                assert_eq!(
+                    withdrawals,
+                    vec![
+                        (KEY_REWARD_ACCOUNT.to_vec(), true),
+                        (SCRIPT_REWARD_ACCOUNT.to_vec(), false),
+                    ]
+                );
+            }
+
+            #[test]
+            #[cfg(feature = "unstable")]
+            fn a_dijkstra_guarding_redeemer_maps_to_unspecified_beside_a_withdrawal_redeemer() {
+                let cbor = super::script_tests::fixture("dijkstra-guarding-redeemer.tx");
+                let tx = MultiEraTx::decode_for_era(pallas_traverse::Era::Dijkstra, &cbor)
+                    .expect("the fixture decodes");
+                let mapper = Mapper::new(NoLedger);
+
+                let mapped: Vec<_> = tx.redeemers().iter().map(|r| mapper.map_redeemer(r)).collect();
+
+                assert_eq!(
+                    mapped
+                        .iter()
+                        .map(|r| (r.purpose, r.index, r.ex_units.clone()))
+                        .collect::<Vec<_>>(),
+                    vec![
+                        (
+                            u5c::RedeemerPurpose::Reward as i32,
+                            2498742861,
+                            Some(u5c::ExUnits {
+                                memory: 7394972775039390592,
+                                steps: 4455026327047478000,
+                            }),
+                        ),
+                        (
+                            u5c::RedeemerPurpose::Unspecified as i32,
+                            3723616606,
+                            Some(u5c::ExUnits {
+                                memory: 7982482519345238718,
+                                steps: 8267307830042052150,
+                            }),
+                        ),
+                    ],
+                    "both redeemers the ledger reads map in place, the guarding one with no purpose"
+                );
+                assert_eq!(
+                    mapped[1].original_cbor.get(..3),
+                    Some(&[0x82, 0x82, 0x06][..]),
+                    "the guarding redeemer's own bytes hold its tag"
+                );
             }
         }
     };
