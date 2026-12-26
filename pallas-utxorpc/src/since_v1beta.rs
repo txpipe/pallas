@@ -1,4 +1,4 @@
-/// Emits parts of the v1beta `Mapper<C>`.
+/// Emits the parts of `Mapper<C>` that v1beta and the schemas after it share.
 macro_rules! impl_cardano_mapper_since_v1beta {
     () => {
         /// The u5c member of an information action, which this schema holds as an empty message.
@@ -303,15 +303,53 @@ macro_rules! impl_cardano_mapper_since_v1beta {
                     tx.transaction_body.voting_procedures =
                         Some(BTreeMap::from([(voter, ballots.clone())]));
 
-                    assert_eq!(
-                        Mapper::new(NoLedger)
-                            .map_votes(&pallas_traverse::MultiEraTx::from_conway(&tx)),
-                        vec![u5c::VoterVotes {
-                            voter: Some(expected),
-                            votes: mapped_ballots.clone(),
-                        }]
-                    );
+                    let tx = pallas_traverse::MultiEraTx::from_conway(&tx);
+                    let mapper = Mapper::new(NoLedger);
+                    let expected = vec![u5c::VoterVotes {
+                        voter: Some(expected),
+                        votes: mapped_ballots.clone(),
+                    }];
+
+                    assert_eq!(mapper.map_votes(&tx), expected);
+                    assert_eq!(common(&mapper.map_tx(&tx)).votes, expected);
                 }
+            }
+
+            #[test]
+            fn a_transaction_maps_its_bootstrap_witnesses() {
+                let public_key = vec![0x11; 32];
+                let signature = vec![0x22; 64];
+                let chain_code = vec![0x33; 32];
+                let attributes = vec![0x44, 0x45, 0x46];
+
+                let mut raw = tx_with_redeemers(vec![]);
+                raw.transaction_witness_set.bootstrap_witness = Some(
+                    pallas_codec::utils::NonEmptySet::try_from(vec![
+                        pallas_primitives::alonzo::BootstrapWitness {
+                            public_key: public_key.clone().into(),
+                            signature: signature.clone().into(),
+                            chain_code: chain_code.clone().into(),
+                            attributes: attributes.clone().into(),
+                        },
+                    ])
+                    .unwrap(),
+                );
+                let tx = pallas_traverse::MultiEraTx::from_conway(&raw);
+                let mapped = Mapper::new(NoLedger).map_tx(&tx);
+
+                assert_eq!(
+                    common(&mapped)
+                        .witnesses
+                        .as_ref()
+                        .expect("a mapped transaction has witnesses")
+                        .bootstrap_witnesses,
+                    vec![u5c::BootstrapWitness {
+                        vkey: public_key.into(),
+                        signature: signature.into(),
+                        chain_code: chain_code.into(),
+                        attributes: attributes.into(),
+                    }]
+                );
             }
         }
     };
