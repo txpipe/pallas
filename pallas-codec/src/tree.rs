@@ -5,22 +5,22 @@
 //! level exhausts the thread stack. Everything here drives a heap-backed
 //! stack instead.
 //!
-//! - [`decode_tree`](crate::tree::decode_tree) builds a value from CBOR. A
-//!   type opts in by implementing [`TreeDecode`](crate::tree::TreeDecode),
+//! - [`decode_tree`] builds a value from CBOR. A
+//!   type opts in by implementing [`TreeDecode`],
 //!   which splits decoding a node into a header, a sequence of children and
 //!   a footer.
-//! - [`map_tree`](crate::tree::map_tree), [`walk_tree`](crate::tree::walk_tree),
-//!   [`fold_tree`](crate::tree::fold_tree), [`eq_tree`](crate::tree::eq_tree),
-//!   [`cmp_tree`](crate::tree::cmp_tree) and
-//!   [`drop_children`](crate::tree::drop_children) operate on an existing
-//!   value. A type opts in by implementing [`TreeNode`](crate::tree::TreeNode),
-//!   which exposes its child list, or [`IndexedNode`](crate::tree::IndexedNode)
+//! - [`map_tree`], [`walk_tree`],
+//!   [`fold_tree`], [`eq_tree`],
+//!   [`cmp_tree`] and
+//!   [`drop_children`] operate on an existing
+//!   value. A type opts in by implementing [`TreeNode`],
+//!   which exposes its child list, or [`IndexedNode`]
 //!   when its children live elsewhere, such as in key-value pairs; they cover
 //!   copying into another tree (clone, protobuf or JSON values), emitting a
 //!   linear encoding, comparison and destruction.
 //!
-//! [`decode_tree`](crate::tree::decode_tree) accepts any depth.
-//! [`decode_tree_with_max_depth`](crate::tree::decode_tree_with_max_depth)
+//! [`decode_tree`] accepts any depth.
+//! [`decode_tree_with_max_depth`]
 //! fails once a node would sit under a given number of enclosing nodes;
 //! Pallas's own recursive types decode through it with [`MAX_DECODE_DEPTH`].
 

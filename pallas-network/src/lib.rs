@@ -62,6 +62,4 @@ pub mod facades;
 /// block-fetch, tx-submission, local-state-query, …) and the shared
 /// network-magic constants.
 pub mod miniprotocols;
-/// Segment-level transport that multiplexes mini-protocol traffic over a
-/// single bearer.
 pub mod multiplexer;
