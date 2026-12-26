@@ -524,4 +524,22 @@ mod tests {
             other => panic!("expected a connect timeout error, got {other:?}"),
         }
     }
+
+    #[tokio::test]
+    async fn cancellable_prefers_cancellation_over_ready_message() {
+        let (cancel, cancelled) = oneshot::channel();
+        drop(cancel);
+
+        let ready_msg = ready(MessagingEvent::Sent(
+            unreachable_peer(),
+            AnyMessage::KeepAlive(crate::protocol::keepalive::Message::Done),
+        ));
+
+        let event = cancellable(ready_msg, cancelled.shared()).await;
+
+        assert!(matches!(
+            event,
+            InternalEvent::Messaging(MessagingEvent::Cancelled)
+        ));
+    }
 }

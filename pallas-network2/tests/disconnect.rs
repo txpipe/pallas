@@ -1,11 +1,16 @@
-//! Reproduces txpipe/pallas#868. These tests fail on purpose until it is fixed.
+//! Regression tests for `InterfaceCommand::Disconnect` on `TcpInterface`:
+//! disconnecting closes the underlying socket even when a send is blocked,
+//! completes promptly, and suppresses further receive events for that peer.
 
 use std::time::Duration;
 
 use futures::StreamExt;
 use pallas_network2::{
-    Interface, InterfaceCommand, InterfaceEvent, PeerId, behavior::AnyMessage,
-    interface::TcpInterface, protocol::blockfetch,
+    Interface, InterfaceCommand, InterfaceEvent, Message, PeerId,
+    bearer::Header,
+    behavior::AnyMessage,
+    interface::TcpInterface,
+    protocol::{PROTOCOL_SERVER, blockfetch, keepalive},
 };
 use tokio::{
     io::AsyncWriteExt,
@@ -60,6 +65,20 @@ impl RemoteEndOfTheConnection {
         }
 
         panic!("our read half is still open");
+    }
+
+    async fn sends_a_valid_message(&mut self) {
+        let msg = AnyMessage::KeepAlive(keepalive::Message::ResponseKeepAlive(42));
+        let (channel, payload) = msg.into_payload();
+        let header: [u8; 8] = Header {
+            protocol: channel | PROTOCOL_SERVER,
+            timestamp: 0,
+            payload_len: payload.len() as u16,
+        }
+        .into();
+
+        self.0.write_all(&header).await.unwrap();
+        self.0.write_all(&payload).await.unwrap();
     }
 }
 
@@ -132,9 +151,28 @@ async fn disconnect_completes_while_a_send_is_blocked() {
     let mut us = TcpInterface::<AnyMessage>::new();
 
     we_connect_to(&mut us, &peer).await;
-    let _remote_end = peer.accepts_our_connection_but_never_reads_it().await;
+    let mut remote_end = peer.accepts_our_connection_but_never_reads_it().await;
 
     we_send_more_than_the_socket_buffers_can_hold(&mut us, &peer).await;
 
     we_can_disconnect_from(&mut us, &peer).await;
+
+    remote_end.must_no_longer_be_able_to_write_to_us().await;
+    drop(us);
+}
+
+#[tokio::test]
+async fn no_recv_arrives_after_disconnect() {
+    let peer = RemotePeer::start().await;
+    let mut us = TcpInterface::<AnyMessage>::new();
+
+    we_connect_to(&mut us, &peer).await;
+    let mut remote_end = peer.accepts_our_connection().await;
+
+    remote_end.sends_a_valid_message().await;
+    sleep(Duration::from_millis(50)).await;
+
+    we_disconnect_from(&mut us, &peer).await;
+    we_must_stay_silent(&mut us, "received an event after Disconnected").await;
+    drop(remote_end);
 }
