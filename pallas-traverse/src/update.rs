@@ -1,5 +1,5 @@
 use pallas_codec::minicbor;
-use paste::paste;
+use pastey::paste;
 use std::{borrow::Cow, ops::Deref};
 
 use pallas_primitives::{alonzo, babbage, byron, conway};
