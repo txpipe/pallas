@@ -3,7 +3,7 @@ use std::{
     io::{BufReader, Read},
 };
 
-// See https://input-output-hk.github.io/ouroboros-consensus/pdfs/report.pdf, section 8.2.2
+// See https://ouroboros-consensus.cardano.intersectmbo.org/pdfs/report.pdf, section 8.2.2
 binary_layout::binary_layout!(layout, BigEndian, {
     secondary_offset: u32,
 });
