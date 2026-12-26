@@ -269,10 +269,7 @@ fn with_dijkstra_update(
         .peras_quorum_threshold_safety_margin()
         .proposed()
         .map(rational_number_to_u5c);
-    update.ref_inputs_cost_per_multi_asset_policy = x
-        .ref_inputs_cost_per_multi_asset_byte()
-        .proposed()
-        .and_then(u64_to_bigint);
+    // Key 55 charges per multi-asset byte; leave the schema's per-policy field unset until the spec fixes it.
     update.ref_inputs_cost_per_datum_byte = x
         .ref_inputs_cost_per_datum_byte()
         .proposed()
@@ -311,9 +308,8 @@ fn dijkstra_pparams(params: &pallas_validate::utils::DijkstraProtParams) -> u5c:
         peras_target_committee_size: Some(params.peras_target_committee_size.into()),
         peras_bootstrap_round: params.peras_bootstrap_round.map(u64::from),
         peras_quorum_threshold_safety_margin: r(&params.peras_quorum_threshold_safety_margin),
-        ref_inputs_cost_per_multi_asset_policy: u64_to_bigint(
-            params.ref_inputs_cost_per_multi_asset_byte,
-        ),
+        // Dijkstra charges per multi-asset byte; leave the schema's per-policy field unset until the spec fixes it.
+        ref_inputs_cost_per_multi_asset_policy: None,
         ref_inputs_cost_per_datum_byte: u64_to_bigint(params.ref_inputs_cost_per_datum_byte),
         ..Default::default()
     }
@@ -1045,7 +1041,7 @@ mod tests {
                     numerator: 1,
                     denominator: 9,
                 }),
-                ref_inputs_cost_per_multi_asset_policy: u64_to_bigint(117),
+                ref_inputs_cost_per_multi_asset_policy: None,
                 ref_inputs_cost_per_datum_byte: u64_to_bigint(118),
                 ..Default::default()
             }
@@ -1126,7 +1122,7 @@ mod tests {
                 peras_target_committee_size: Some(400),
                 peras_bootstrap_round: Some(9),
                 peras_quorum_threshold_safety_margin: r(1, 10),
-                ref_inputs_cost_per_multi_asset_policy: u64_to_bigint(1_001),
+                ref_inputs_cost_per_multi_asset_policy: None,
                 ref_inputs_cost_per_datum_byte: u64_to_bigint(15),
                 ..mapped.clone()
             },
