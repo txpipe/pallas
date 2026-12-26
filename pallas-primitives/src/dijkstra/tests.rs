@@ -1,10 +1,10 @@
 use super::{
     AccountBalanceInterval, AccountBalanceIntervals, AuxiliaryData, Block, BlockTransaction,
-    Certificate, CostModels, DRep, DatumOption, EbReferencesAnnouncement, EndorserBlock, GovAction,
-    Guards, Header, HeaderBody, HeaderVersionInfo, MempoolTransaction, NativeScript, NonEmptySet,
-    OperationalCert, PlutusData, ProposalProcedure, ProtocolParamUpdate, RationalNumber, Relay,
-    ScriptRef, Set, SetArm, StakeCredential, SubTransactionBody, TransactionBody,
-    TransactionOutput, Tx, Value, Voter, VrfCert, WitnessSet,
+    BlsKey, Certificate, CostModels, DRep, DatumOption, EbReferencesAnnouncement, EndorserBlock,
+    GovAction, Guards, Header, HeaderBody, HeaderVersionInfo, MempoolTransaction, NativeScript,
+    NonEmptySet, OperationalCert, PlutusData, ProposalProcedure, ProtocolParamUpdate,
+    RationalNumber, Relay, ScriptRef, Set, SetArm, StakeCredential, SubTransactionBody,
+    TransactionBody, TransactionOutput, Tx, Value, Voter, VrfCert, WitnessSet,
 };
 use crate::flat_enum::{assert_reads_either_length_form, decode_all};
 use crate::{BigInt, Nonce, NonceVariant};
@@ -2819,6 +2819,174 @@ fn a_gov_action_reads_either_length_form() {
         format!("8305{id}828260{HASH32}{HASH}"),
         "8106".to_string(),
     ]);
+}
+
+/// Asserts that each definite certificate array decodes to its expected value,
+/// re-encodes to its own bytes, and decodes to that value in an indefinite outer array.
+fn assert_certificate_reads_either_length_form(cases: &[(String, Certificate)]) {
+    for (encoding, expected) in cases {
+        let definite = hex::decode(encoding).unwrap();
+        let [header, elements @ ..] = definite.as_slice() else {
+            panic!("{encoding} is empty");
+        };
+        assert!(
+            (0x81..=0x97).contains(header),
+            "{encoding} must start with a definite array header of one byte"
+        );
+        let indefinite = [&[0x9f], elements, &[0xff]].concat();
+
+        let from_definite: Certificate = decode_all(&definite);
+        assert_eq!(
+            &from_definite, expected,
+            "{encoding} must decode to the expected certificate"
+        );
+        assert_eq!(
+            minicbor::to_vec(&from_definite).unwrap(),
+            definite,
+            "{encoding} must re-encode to its own bytes"
+        );
+        let from_indefinite: Certificate = decode_all(&indefinite);
+        assert_eq!(
+            &from_indefinite, expected,
+            "{encoding} must decode to the expected certificate with an indefinite array"
+        );
+    }
+}
+
+#[test]
+fn a_certificate_reads_either_length_form() {
+    let credential = format!("8200{HASH}");
+    let drep = "8102";
+    let pool_head = format!("03{HASH}{HASH32}");
+    let pool_tail = format!("0a0bd81e820102{REWARD}d9010281{HASH}80f6");
+    let bls_key_fields = format!("58c0{}5860{}", "11".repeat(192), "22".repeat(96));
+    let populated_pool_reg = format!("8b{pool_head}82{bls_key_fields}{pool_tail}");
+
+    let hash28 = Hash::new([0x11; 28]);
+    let hash32 = Hash::new([0x11; 32]);
+    let key_credential = StakeCredential::AddrKeyhash(hash28);
+    let script_credential = StakeCredential::ScriptHash(hash28);
+    let mut reward_account = vec![0xe1];
+    reward_account.extend_from_slice(&[0x11; 28]);
+    let pool_registration = |bls_key| Certificate::PoolRegistration {
+        operator: hash28,
+        vrf_keyhash: hash32,
+        bls_key,
+        pledge: 10,
+        cost: 11,
+        margin: RationalNumber {
+            numerator: 1,
+            denominator: 2,
+        },
+        reward_account: Bytes::from(reward_account.clone()),
+        pool_owners: Set::from(vec![hash28]),
+        relays: Vec::new(),
+        pool_metadata: None,
+    };
+    let populated_pool_reg_expected = pool_registration(Some(Nullable::Some(BlsKey {
+        bls_pubkey: Bytes::from(vec![0x11; 192]),
+        bls_possession_proof: Bytes::from(vec![0x22; 96]),
+    })));
+
+    assert_certificate_reads_either_length_form(&[
+        (
+            format!("8302{credential}{HASH}"),
+            Certificate::StakeDelegation(key_credential.clone(), hash28),
+        ),
+        (format!("8a{pool_head}{pool_tail}"), pool_registration(None)),
+        (
+            format!("8b{pool_head}f6{pool_tail}"),
+            pool_registration(Some(Nullable::Null)),
+        ),
+        (populated_pool_reg, populated_pool_reg_expected.clone()),
+        (
+            format!("8304{HASH}05"),
+            Certificate::PoolRetirement(hash28, 5),
+        ),
+        (
+            format!("8307{credential}0a"),
+            Certificate::Reg(key_credential.clone(), 10),
+        ),
+        (
+            format!("8308{credential}0a"),
+            Certificate::UnReg(key_credential.clone(), 10),
+        ),
+        (
+            format!("8309{credential}{drep}"),
+            Certificate::VoteDeleg(key_credential.clone(), DRep::Abstain),
+        ),
+        (
+            format!("840a{credential}{HASH}{drep}"),
+            Certificate::StakeVoteDeleg(key_credential.clone(), hash28, DRep::Abstain),
+        ),
+        (
+            format!("840b{credential}{HASH}0a"),
+            Certificate::StakeRegDeleg(key_credential.clone(), hash28, 10),
+        ),
+        (
+            format!("840c{credential}{drep}0a"),
+            Certificate::VoteRegDeleg(key_credential.clone(), DRep::Abstain, 10),
+        ),
+        (
+            format!("850d{credential}{HASH}{drep}0a"),
+            Certificate::StakeVoteRegDeleg(key_credential.clone(), hash28, DRep::Abstain, 10),
+        ),
+        (
+            format!("830e{credential}8201{HASH}"),
+            Certificate::AuthCommitteeHot(key_credential.clone(), script_credential),
+        ),
+        (
+            format!("830f{credential}f6"),
+            Certificate::ResignCommitteeCold(key_credential.clone(), None),
+        ),
+        (
+            format!("8410{credential}0af6"),
+            Certificate::RegDRepCert(key_credential.clone(), 10, None),
+        ),
+        (
+            format!("8311{credential}0a"),
+            Certificate::UnRegDRepCert(key_credential.clone(), 10),
+        ),
+        (
+            format!("8312{credential}f6"),
+            Certificate::UpdateDRepCert(key_credential, None),
+        ),
+    ]);
+
+    for encoding in [
+        format!("8b{pool_head}9f{bls_key_fields}ff{pool_tail}"),
+        format!("9f{pool_head}9f{bls_key_fields}ff{pool_tail}ff"),
+    ] {
+        let bytes = hex::decode(&encoding).unwrap();
+        let decoded: Certificate = decode_all(&bytes);
+        assert_eq!(
+            decoded, populated_pool_reg_expected,
+            "{encoding} must read the same with an indefinite bls_key array"
+        );
+    }
+}
+
+#[test]
+fn the_certificates_dijkstra_removed_are_refused_as_removed() {
+    let credential = format!("8200{HASH}");
+    for (variant, expected) in [
+        (5, "unknown certificate variant 5"),
+        (0, "certificate variant 0 was removed in Dijkstra"),
+        (1, "certificate variant 1 was removed in Dijkstra"),
+    ] {
+        for encoding in [
+            format!("82{variant:02x}{credential}"),
+            format!("9f{variant:02x}{credential}ff"),
+        ] {
+            let bytes = hex::decode(&encoding).unwrap();
+            let err = minicbor::decode::<Certificate>(&bytes)
+                .expect_err("no Dijkstra certificate has this variant");
+            assert!(
+                err.to_string().contains(expected),
+                "variant {variant} ({encoding}): {err}"
+            );
+        }
+    }
 }
 
 #[test]
