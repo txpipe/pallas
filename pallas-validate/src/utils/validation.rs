@@ -409,6 +409,9 @@ pub enum PostAlonzoError {
 
     #[error("invalid script integrity hash")]
     ScriptIntegrityHash,
+
+    #[error("transaction output contains an asset with a zero quantity")]
+    ZeroQuantityAsset,
 }
 
 pub type ValidationResult = Result<(), ValidationError>;
