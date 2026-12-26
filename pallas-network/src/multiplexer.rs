@@ -1,8 +1,8 @@
-//! A multiplexer of several mini-protocols through a single bearer
+//! Segment-level transport that multiplexes mini-protocol traffic over a single bearer.
 //!
 //! # Message reassembly and size limits
 //!
-//! [`ChannelBuffer`](crate::multiplexer::ChannelBuffer) reassembles mini-protocol messages from segments. It finds
+//! [`ChannelBuffer`] reassembles mini-protocol messages from segments. It finds
 //! where a message ends by scanning each inbound byte once, then decodes the
 //! message, so receiving takes time linear in the bytes received. A message is
 //! expected to be exactly one CBOR item; see
@@ -13,7 +13,7 @@
 //! [`recv_full_msg_with_limit`](crate::multiplexer::ChannelBuffer::recv_full_msg_with_limit) stops once the message being
 //! received is larger than a given number of bytes, checking after each
 //! segment, so it buffers at most one segment beyond the limit. It then fails
-//! with [`Error::Decoding`](crate::multiplexer::Error::Decoding) and the message
+//! with [`Error::Decoding`] and the message
 //! `message of at least <seen> bytes exceeds the size limit of <limit> bytes`.
 //! Nothing is sent to the peer; drop the connection, as for any decoding error.
 //!

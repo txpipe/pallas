@@ -60,10 +60,8 @@ pub mod flat;
 /// Shared re-export of `minicbor` across all Pallas crates.
 pub use minicbor;
 
-/// Find where a CBOR item ends without decoding it.
 pub mod scan;
 
-/// Stack-safe decoding of recursive CBOR structures.
 pub mod tree;
 
 pub use tree::MAX_DECODE_DEPTH;
