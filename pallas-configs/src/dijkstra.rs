@@ -626,6 +626,33 @@ mod tests {
     }
 
     #[test]
+    fn accepts_unit_interval_upper_bound() {
+        let raw = raw_json_with(&[
+            ("minPoolMargin", "1"),
+            ("leiosQuorumStakeThreshold", "1.0"),
+            (
+                "perasQuorumThresholdSafetyMargin",
+                r#"{"numerator": 2, "denominator": 2}"#,
+            ),
+        ]);
+        let g: GenesisFile = serde_json::from_str(&raw).unwrap();
+
+        for interval in [
+            g.min_pool_margin,
+            g.leios_quorum_stake_threshold,
+            g.peras_quorum_threshold_safety_margin,
+        ] {
+            assert_eq!(
+                interval,
+                RationalNumber {
+                    numerator: 1,
+                    denominator: 1,
+                }
+            );
+        }
+    }
+
+    #[test]
     fn accepts_negative_zero_and_refuses_other_negatives() {
         let zero = RationalNumber {
             numerator: 0,
