@@ -5,7 +5,7 @@ use pallas_codec::minicbor;
 use pallas_crypto::hash::Hash;
 use pallas_primitives::{alonzo, babbage, byron};
 
-#[cfg(feature = "unstable")]
+#[cfg(feature = "dijkstra")]
 use pallas_primitives::dijkstra;
 
 use crate::{Era, Error, MultiEraHeader, OriginalHash, probe, wellknown::GenesisValues};
@@ -31,19 +31,19 @@ impl<'b> MultiEraHeader<'b> {
                 let header = minicbor::decode(cbor).map_err(Error::invalid_cbor)?;
                 Ok(MultiEraHeader::ShelleyCompatible(Cow::Owned(header)))
             }
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             5 | 6 => {
                 let header = minicbor::decode(cbor).map_err(Error::invalid_cbor)?;
                 Ok(MultiEraHeader::BabbageCompatible(Cow::Owned(header)))
             }
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             7 => {
                 let header = minicbor::decode(cbor).map_err(Error::invalid_cbor)?;
                 Ok(MultiEraHeader::Dijkstra(Cow::Owned(header)))
             }
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             unknown => Err(Error::UnknownEra(unknown.into())),
-            #[cfg(not(feature = "unstable"))]
+            #[cfg(not(feature = "dijkstra"))]
             _ => {
                 let header = minicbor::decode(cbor).map_err(Error::invalid_cbor)?;
                 Ok(MultiEraHeader::BabbageCompatible(Cow::Owned(header)))
@@ -63,7 +63,7 @@ impl<'b> MultiEraHeader<'b> {
                 Era::Babbage | Era::Conway => {
                     MultiEraHeader::BabbageCompatible(block_header(cbor)?)
                 }
-                #[cfg(feature = "unstable")]
+                #[cfg(feature = "dijkstra")]
                 Era::Dijkstra => MultiEraHeader::Dijkstra(block_header(cbor)?),
             },
             probe::Outcome::Inconclusive => return Err(Error::unknown_cbor(cbor)),
@@ -80,7 +80,7 @@ impl<'b> MultiEraHeader<'b> {
             MultiEraHeader::Byron(_) => Era::Byron,
             MultiEraHeader::ShelleyCompatible(_) => Era::Shelley,
             MultiEraHeader::BabbageCompatible(_) => Era::Babbage,
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             MultiEraHeader::Dijkstra(_) => Era::Dijkstra,
         }
     }
@@ -91,7 +91,7 @@ impl<'b> MultiEraHeader<'b> {
             MultiEraHeader::ShelleyCompatible(x) => x.raw_cbor(),
             MultiEraHeader::BabbageCompatible(x) => x.raw_cbor(),
             MultiEraHeader::Byron(x) => x.raw_cbor(),
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             MultiEraHeader::Dijkstra(x) => x.raw_cbor(),
         }
     }
@@ -107,7 +107,7 @@ impl<'b> MultiEraHeader<'b> {
             MultiEraHeader::ShelleyCompatible(x) => x.header_body.block_number,
             MultiEraHeader::BabbageCompatible(x) => x.header_body.block_number,
             MultiEraHeader::Byron(x) => x.consensus_data.2.first().cloned().unwrap_or_default(),
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             MultiEraHeader::Dijkstra(x) => x.header_body.block_number,
         }
     }
@@ -124,7 +124,7 @@ impl<'b> MultiEraHeader<'b> {
                 let genesis = GenesisValues::default();
                 genesis.relative_slot_to_absolute(x.consensus_data.0.epoch, x.consensus_data.0.slot)
             }
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             MultiEraHeader::Dijkstra(x) => x.header_body.slot,
         }
     }
@@ -135,7 +135,7 @@ impl<'b> MultiEraHeader<'b> {
             MultiEraHeader::ShelleyCompatible(x) => x.original_hash(),
             MultiEraHeader::BabbageCompatible(x) => x.original_hash(),
             MultiEraHeader::Byron(x) => x.original_hash(),
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             MultiEraHeader::Dijkstra(x) => x.original_hash(),
         }
     }
@@ -146,7 +146,7 @@ impl<'b> MultiEraHeader<'b> {
             MultiEraHeader::BabbageCompatible(x) => x.header_body.prev_hash,
             MultiEraHeader::EpochBoundary(x) => Some(x.prev_block),
             MultiEraHeader::Byron(x) => Some(x.prev_block),
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             MultiEraHeader::Dijkstra(x) => x.header_body.prev_hash,
         }
     }
@@ -157,7 +157,7 @@ impl<'b> MultiEraHeader<'b> {
             MultiEraHeader::BabbageCompatible(x) => Some(x.header_body.vrf_vkey.as_ref()),
             MultiEraHeader::EpochBoundary(_) => None,
             MultiEraHeader::Byron(_) => None,
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             MultiEraHeader::Dijkstra(x) => Some(x.header_body.vrf_vkey.as_ref()),
         }
     }
@@ -168,7 +168,7 @@ impl<'b> MultiEraHeader<'b> {
             MultiEraHeader::BabbageCompatible(x) => Some(x.header_body.issuer_vkey.as_ref()),
             MultiEraHeader::EpochBoundary(_) => None,
             MultiEraHeader::Byron(_) => None,
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             MultiEraHeader::Dijkstra(x) => Some(x.header_body.issuer_vkey.as_ref()),
         }
     }
@@ -179,7 +179,7 @@ impl<'b> MultiEraHeader<'b> {
             MultiEraHeader::ShelleyCompatible(x) => Ok(x.header_body.leader_vrf.0.to_vec()),
             MultiEraHeader::BabbageCompatible(x) => Ok(x.header_body.leader_vrf_output()),
             MultiEraHeader::Byron(_) => Err(Error::InvalidEra(Era::Byron)),
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             MultiEraHeader::Dijkstra(x) => Ok(x.header_body.leader_vrf_output()),
         }
     }
@@ -190,7 +190,7 @@ impl<'b> MultiEraHeader<'b> {
             MultiEraHeader::ShelleyCompatible(x) => Ok(x.header_body.nonce_vrf.0.to_vec()),
             MultiEraHeader::BabbageCompatible(x) => Ok(x.header_body.nonce_vrf_output()),
             MultiEraHeader::Byron(_) => Err(Error::InvalidEra(Era::Byron)),
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             MultiEraHeader::Dijkstra(x) => Ok(x.header_body.nonce_vrf_output()),
         }
     }
@@ -199,7 +199,7 @@ impl<'b> MultiEraHeader<'b> {
     /// Dijkstra, the only era whose header body has the field.
     pub fn block_body_contains_leios_cert(&self) -> Option<bool> {
         match self {
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             MultiEraHeader::Dijkstra(x) => Some(x.header_body.block_body_contains_leios_cert),
             _ => None,
         }
@@ -208,7 +208,7 @@ impl<'b> MultiEraHeader<'b> {
     /// The hash and size of the endorser block references this header
     /// announces. `None` both for an era with no announcement field and for a
     /// Dijkstra header that left it nil.
-    #[cfg(feature = "unstable")]
+    #[cfg(feature = "dijkstra")]
     pub fn eb_references_announcement(&self) -> Option<&dijkstra::EbReferencesAnnouncement> {
         match self {
             MultiEraHeader::Dijkstra(x) => match &x.header_body.eb_references_announcement {
@@ -221,7 +221,7 @@ impl<'b> MultiEraHeader<'b> {
 
     /// The producer's highest supported major version and software tag, or
     /// None before Dijkstra, the only era whose header body has the field.
-    #[cfg(feature = "unstable")]
+    #[cfg(feature = "dijkstra")]
     pub fn header_version_info(&self) -> Option<&dijkstra::HeaderVersionInfo> {
         match self {
             MultiEraHeader::Dijkstra(x) => Some(&x.header_body.header_version_info),
@@ -257,7 +257,7 @@ impl<'b> MultiEraHeader<'b> {
         }
     }
 
-    #[cfg(feature = "unstable")]
+    #[cfg(feature = "dijkstra")]
     pub fn as_dijkstra(&self) -> Option<&dijkstra::Header<'b>> {
         match self {
             MultiEraHeader::Dijkstra(x) => Some(x.deref()),
@@ -292,7 +292,7 @@ mod tests {
         block.header().cbor().to_vec()
     }
 
-    #[cfg(feature = "unstable")]
+    #[cfg(feature = "dijkstra")]
     fn dijkstra_header_bytes() -> Vec<u8> {
         header_of(include_str!("../../test_data/dijkstra1.block"))
     }
@@ -314,7 +314,7 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "unstable")]
+    #[cfg(feature = "dijkstra")]
     #[test]
     fn dijkstra_header_decodes_as_dijkstra() {
         let raw = dijkstra_header_bytes();
@@ -327,7 +327,7 @@ mod tests {
         assert!(header.eb_references_announcement().is_none());
     }
 
-    #[cfg(feature = "unstable")]
+    #[cfg(feature = "dijkstra")]
     #[test]
     fn a_musashi_header_has_version_info_and_an_announcement() {
         let raw = hex::decode(include_str!("../../test_data/musashi-11726.header")).unwrap();
@@ -343,7 +343,7 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "unstable")]
+    #[cfg(feature = "dijkstra")]
     #[test]
     fn a_header_that_announces_an_endorser_block_says_so() {
         let raw = header_of(include_str!("../../test_data/dijkstra8.block"));
@@ -365,7 +365,7 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "unstable")]
+    #[cfg(feature = "dijkstra")]
     #[test]
     fn the_certificate_flag_and_the_announcement_are_read_separately() {
         let raw = header_of(include_str!("../../test_data/dijkstra9.block"));
@@ -385,7 +385,7 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "unstable")]
+    #[cfg(feature = "dijkstra")]
     #[test]
     fn an_earlier_era_header_has_no_leios_fields_at_all() {
         let raw = header_of(include_str!("../../test_data/conway1.block"));
@@ -410,7 +410,7 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "unstable")]
+    #[cfg(feature = "dijkstra")]
     #[test]
     fn envelope_tag_seven_reads_the_slot_the_fixture_record_names() {
         let raw = header_of(include_str!("../../test_data/dijkstra2.block"));
@@ -421,7 +421,7 @@ mod tests {
         assert_eq!(header.slot(), 86855);
     }
 
-    #[cfg(feature = "unstable")]
+    #[cfg(feature = "dijkstra")]
     #[test]
     fn the_conway_tag_reads_a_dijkstra_header_as_babbage_and_drops_two_fields() {
         let raw = dijkstra_header_bytes();
@@ -447,7 +447,7 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "unstable")]
+    #[cfg(feature = "dijkstra")]
     #[test]
     fn unknown_envelope_tag_is_refused() {
         let raw = header_of(include_str!("../../test_data/conway1.block"));
@@ -462,7 +462,7 @@ mod tests {
         }
     }
 
-    #[cfg(not(feature = "unstable"))]
+    #[cfg(not(feature = "dijkstra"))]
     #[test]
     fn an_unknown_envelope_tag_decodes_as_babbage_without_the_feature() {
         let raw = header_of(include_str!("../../test_data/conway1.block"));
@@ -487,7 +487,7 @@ mod tests {
         let header = MultiEraHeader::decode(6, None, &raw).unwrap();
         assert!(matches!(header, MultiEraHeader::BabbageCompatible(_)));
         assert_eq!(header.era(), Era::Babbage);
-        #[cfg(feature = "unstable")]
+        #[cfg(feature = "dijkstra")]
         assert_eq!(header.block_body_contains_leios_cert(), None);
     }
 
@@ -511,7 +511,7 @@ mod tests {
                 Era::Babbage,
             ),
         ];
-        #[cfg(feature = "unstable")]
+        #[cfg(feature = "dijkstra")]
         cases.push((7, dijkstra_header_bytes(), Era::Dijkstra));
 
         for (tag, raw, era) in cases {
@@ -537,7 +537,7 @@ mod tests {
         .into_iter()
         .map(|text| hex::decode(text.trim()).unwrap())
         .collect();
-        #[cfg(feature = "unstable")]
+        #[cfg(feature = "dijkstra")]
         blocks.push(hex::decode(include_str!("../../test_data/dijkstra8.block").trim()).unwrap());
 
         let mut indefinite_conway =
@@ -613,17 +613,17 @@ mod tests {
         }
     }
 
-    #[cfg(not(feature = "unstable"))]
+    #[cfg(not(feature = "dijkstra"))]
     #[test]
     fn a_dijkstra_block_gives_unknown_cbor_without_the_feature() {
         let cbor = hex::decode(include_str!("../../test_data/dijkstra8.block").trim()).unwrap();
         assert!(
             matches!(MultiEraBlock::decode(&cbor), Err(Error::UnknownCbor(_))),
-            "MultiEraBlock refuses a Dijkstra block without the unstable feature"
+            "MultiEraBlock refuses a Dijkstra block without the dijkstra feature"
         );
 
         let err = MultiEraHeader::decode_from_block(&cbor)
-            .expect_err("a Dijkstra block must not decode without the unstable feature");
+            .expect_err("a Dijkstra block must not decode without the dijkstra feature");
 
         match err {
             Error::UnknownCbor(payload) => assert_eq!(payload, hex::encode(&cbor)),
@@ -648,7 +648,7 @@ mod tests {
             vec![0x82, 0x07, 0x85, 0x01],
             [&[0x82, 0x07, 0x85][..], &header[..header.len() / 2]].concat(),
         ];
-        #[cfg(feature = "unstable")]
+        #[cfg(feature = "dijkstra")]
         cases.push(vec![0x82, 0x08]);
 
         for block in cases {

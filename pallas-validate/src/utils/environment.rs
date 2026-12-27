@@ -18,7 +18,7 @@ pub enum MultiEraProtocolParameters {
     Alonzo(AlonzoProtParams),
     Babbage(BabbageProtParams),
     Conway(ConwayProtParams),
-    #[cfg(feature = "unstable")]
+    #[cfg(feature = "dijkstra")]
     Dijkstra(DijkstraProtParams),
 }
 
@@ -42,7 +42,7 @@ impl MultiEraProtocolParameters {
             MultiEraProtocolParameters::Conway(ConwayProtParams { system_start, .. }) => {
                 *system_start
             }
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             MultiEraProtocolParameters::Dijkstra(pp) => pp.system_start,
         }
     }
@@ -69,7 +69,7 @@ impl MultiEraProtocolParameters {
                 protocol_version: (x, ..),
                 ..
             }) => *x as usize,
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             MultiEraProtocolParameters::Dijkstra(pp) => pp.protocol_version.0 as usize,
         }
     }
@@ -95,7 +95,7 @@ impl MultiEraProtocolParameters {
             MultiEraProtocolParameters::Conway(ConwayProtParams { epoch_length, .. }) => {
                 *epoch_length
             }
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             MultiEraProtocolParameters::Dijkstra(pp) => pp.epoch_length,
         }
     }
@@ -117,7 +117,7 @@ impl MultiEraProtocolParameters {
             MultiEraProtocolParameters::Conway(ConwayProtParams { slot_length, .. }) => {
                 *slot_length
             }
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             MultiEraProtocolParameters::Dijkstra(pp) => pp.slot_length,
         }
     }
@@ -305,7 +305,7 @@ impl Environment {
     }
 }
 
-#[cfg(feature = "unstable")]
+#[cfg(feature = "dijkstra")]
 #[derive(Debug, Clone)]
 pub struct DijkstraProtParams {
     pub system_start: chrono::DateTime<chrono::FixedOffset>,

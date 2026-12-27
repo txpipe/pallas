@@ -78,14 +78,18 @@ jobs:
         run: cargo test --workspace
       - name: Test blueprint feature
         run: cargo test -p pallas-network -p pallas-network2 --features blueprint
-      - name: Test unstable feature
-        run: cargo test -p pallas-primitives -p pallas-traverse -p pallas-utxorpc -p pallas-network -p pallas-hardano -p pallas-network2 --features unstable
-      - name: Test unstable blueprint feature
-        run: cargo test -p pallas-primitives -p pallas-network2 --features unstable,blueprint
-      - name: Test unstable validate feature
-        run: cargo test -p pallas-validate --features unstable
-      - name: Test unstable phase2 validate feature
-        run: cargo test -p pallas-validate --features unstable,phase2
+      - name: Test dijkstra feature
+        run: cargo test -p pallas -p pallas-primitives -p pallas-traverse -p pallas-utxorpc -p pallas-network -p pallas-hardano -p pallas-network2 --features dijkstra
+      - name: Test dijkstra blueprint feature
+        run: cargo test -p pallas-primitives -p pallas-network2 --features dijkstra,blueprint
+      - name: Test dijkstra validate feature
+        run: cargo test -p pallas-validate --features dijkstra
+      - name: Test dijkstra phase2 validate feature
+        run: cargo test -p pallas-validate --features dijkstra,phase2
+      - name: Check unstable alias
+        run: cargo check -p pallas -p pallas-hardano -p pallas-network -p pallas-network2 -p pallas-primitives -p pallas-traverse -p pallas-utxorpc -p pallas-validate --all-targets --features unstable
+      - name: Test unstable alias
+        run: cargo test -p pallas -p pallas-hardano -p pallas-network -p pallas-network2 -p pallas-primitives -p pallas-traverse -p pallas-utxorpc -p pallas-validate --features unstable
       - name: Test secp256k1 feature
         run: cargo test -p pallas-crypto --features secp256k1
       - name: Test bls12-381 feature
@@ -158,12 +162,63 @@ jobs:
         with:
           fetch-depth: 0
           submodules: true
-      - uses: obi1kenobi/cargo-semver-checks-action@v2
+      - uses: dtolnay/rust-toolchain@stable
+      # cargo-semver-checks's default heuristic includes the experimental
+      # dijkstra feature, so crates that declare it select their stable
+      # features explicitly while other crates keep heuristic coverage.
+      - name: Check crates without dijkstra
+        uses: obi1kenobi/cargo-semver-checks-action@v2
         with:
+          rust-toolchain: manual
           baseline-rev: ${{ github.event.pull_request.base.sha }}
           # The version alone won't do: main can sit on a prerelease.
           release-type: minor
-          exclude: pallas-network2,pallas-plutus
+          exclude: pallas-network2,pallas-plutus,pallas,pallas-hardano,pallas-network,pallas-primitives,pallas-traverse,pallas-utxorpc,pallas-validate
+      - name: Check pallas-hardano, pallas-traverse, pallas-utxorpc
+        uses: obi1kenobi/cargo-semver-checks-action@v2
+        with:
+          rust-toolchain: manual
+          baseline-rev: ${{ github.event.pull_request.base.sha }}
+          release-type: minor
+          package: pallas-hardano,pallas-traverse,pallas-utxorpc
+          feature-group: default-features
+      - name: Check pallas
+        uses: obi1kenobi/cargo-semver-checks-action@v2
+        with:
+          rust-toolchain: manual
+          baseline-rev: ${{ github.event.pull_request.base.sha }}
+          release-type: minor
+          package: pallas
+          feature-group: default-features
+          # Omit dijkstra and experimental network2.
+          features: hardano,phase2,relaxed
+      - name: Check pallas-network
+        uses: obi1kenobi/cargo-semver-checks-action@v2
+        with:
+          rust-toolchain: manual
+          baseline-rev: ${{ github.event.pull_request.base.sha }}
+          release-type: minor
+          package: pallas-network
+          feature-group: default-features
+          features: blueprint
+      - name: Check pallas-primitives
+        uses: obi1kenobi/cargo-semver-checks-action@v2
+        with:
+          rust-toolchain: manual
+          baseline-rev: ${{ github.event.pull_request.base.sha }}
+          release-type: minor
+          package: pallas-primitives
+          feature-group: default-features
+          features: relaxed,blueprint
+      - name: Check pallas-validate
+        uses: obi1kenobi/cargo-semver-checks-action@v2
+        with:
+          rust-toolchain: manual
+          baseline-rev: ${{ github.event.pull_request.base.sha }}
+          release-type: minor
+          package: pallas-validate
+          feature-group: default-features
+          features: phase2
 
   public-api:
     name: API compatibility (public-api, ${{ matrix.crate }})

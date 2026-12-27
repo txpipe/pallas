@@ -3,7 +3,7 @@ use std::borrow::Cow;
 use pallas_codec::minicbor;
 use pallas_primitives::{alonzo, conway};
 
-#[cfg(feature = "unstable")]
+#[cfg(feature = "dijkstra")]
 use pallas_primitives::dijkstra;
 
 use crate::{MultiEraRedeemer, MultiEraRedeemerTag};
@@ -13,7 +13,7 @@ impl<'b> MultiEraRedeemer<'b> {
         match &self {
             Self::AlonzoCompatible(x) => x.tag.into(),
             Self::Conway(x, _) => x.tag.into(),
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             Self::Dijkstra(x, _) => x.tag.into(),
         }
     }
@@ -31,7 +31,7 @@ impl<'b> MultiEraRedeemer<'b> {
                 alonzo::RedeemerTag::Reward => conway::RedeemerTag::Reward,
             },
             Self::Conway(x, _) => x.tag,
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             Self::Dijkstra(x, _) => match x.tag {
                 dijkstra::RedeemerTag::Cert => conway::RedeemerTag::Cert,
                 dijkstra::RedeemerTag::Spend => conway::RedeemerTag::Spend,
@@ -50,7 +50,7 @@ impl<'b> MultiEraRedeemer<'b> {
         match &self {
             Self::AlonzoCompatible(x) => &x.data,
             Self::Conway(_, x) => &x.data,
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             Self::Dijkstra(_, x) => &x.data,
         }
     }
@@ -59,7 +59,7 @@ impl<'b> MultiEraRedeemer<'b> {
         match &self {
             Self::AlonzoCompatible(x) => x.ex_units,
             Self::Conway(_, x) => x.ex_units,
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             Self::Dijkstra(_, x) => x.ex_units,
         }
     }
@@ -68,7 +68,7 @@ impl<'b> MultiEraRedeemer<'b> {
         match self {
             Self::AlonzoCompatible(x) => x.index,
             Self::Conway(x, _) => x.index,
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             Self::Dijkstra(x, _) => x.index,
         }
     }
@@ -77,7 +77,7 @@ impl<'b> MultiEraRedeemer<'b> {
         match self {
             Self::AlonzoCompatible(x) => Some(x),
             Self::Conway(..) => None,
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             Self::Dijkstra(..) => None,
         }
     }
@@ -86,12 +86,12 @@ impl<'b> MultiEraRedeemer<'b> {
         match self {
             Self::AlonzoCompatible(_) => None,
             Self::Conway(x, y) => Some((x, y)),
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             Self::Dijkstra(..) => None,
         }
     }
 
-    #[cfg(feature = "unstable")]
+    #[cfg(feature = "dijkstra")]
     pub fn as_dijkstra(&self) -> Option<(&dijkstra::RedeemersKey, &dijkstra::RedeemersValue)> {
         match self {
             Self::AlonzoCompatible(_) => None,
@@ -100,7 +100,7 @@ impl<'b> MultiEraRedeemer<'b> {
         }
     }
 
-    #[cfg(feature = "unstable")]
+    #[cfg(feature = "dijkstra")]
     pub fn from_dijkstra(
         redeemers_key: &'b dijkstra::RedeemersKey,
         redeemers_val: &'b dijkstra::RedeemersValue,
@@ -120,7 +120,7 @@ impl<'b> MultiEraRedeemer<'b> {
                 data: y.data.clone(),
                 ex_units: y.ex_units,
             }),
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             Self::Dijkstra(..) => None,
         }
     }
@@ -156,7 +156,7 @@ impl<'b> MultiEraRedeemer<'b> {
         match self {
             MultiEraRedeemer::AlonzoCompatible(x) => minicbor::to_vec(x).unwrap(),
             MultiEraRedeemer::Conway(k, v) => minicbor::to_vec((k, v)).unwrap(),
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             MultiEraRedeemer::Dijkstra(k, v) => minicbor::to_vec((k, v)).unwrap(),
         }
     }
@@ -199,7 +199,7 @@ mod tests {
     }
 }
 
-#[cfg(all(test, feature = "unstable"))]
+#[cfg(all(test, feature = "dijkstra"))]
 mod dijkstra_tests {
     use super::*;
     use crate::{Era, MultiEraRedeemerTag, MultiEraTx, testing};

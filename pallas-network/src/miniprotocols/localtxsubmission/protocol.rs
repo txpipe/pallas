@@ -65,7 +65,7 @@ pub enum ShelleyBasedEra {
     Babbage,
     #[n(6)]
     Conway,
-    #[cfg(feature = "unstable")]
+    #[cfg(feature = "dijkstra")]
     #[n(7)]
     Dijkstra,
 }
@@ -608,7 +608,7 @@ pub enum TxValidationError {
     },
     /// Rejection carrying the Dijkstra ledger failure tree, which differs from Conway's.
     /// Only `era` Dijkstra (7) so far; later eras may reuse this tree.
-    #[cfg(feature = "unstable")]
+    #[cfg(feature = "dijkstra")]
     DijkstraTxValidationError {
         error: super::dijkstra::ApplyTxError,
         era: ShelleyBasedEra,

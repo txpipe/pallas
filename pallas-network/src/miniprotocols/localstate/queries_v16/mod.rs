@@ -28,7 +28,7 @@ use super::{Client, ClientError};
 
 mod block_query;
 mod codec;
-#[cfg(feature = "unstable")]
+#[cfg(feature = "dijkstra")]
 pub mod dijkstra;
 mod plutus_data;
 

@@ -91,7 +91,7 @@ pub fn validate_tx(
             }
             _ => Err(TxAndProtParamsDiffer),
         },
-        #[cfg(feature = "unstable")]
+        #[cfg(feature = "dijkstra")]
         (MultiEraProtocolParameters::Dijkstra(_), _) => match metx {
             MultiEraTx::Dijkstra(_) | MultiEraTx::DijkstraSub(..) => {
                 Err(crate::utils::ValidationError::UnsupportedEra)

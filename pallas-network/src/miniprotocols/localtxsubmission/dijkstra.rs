@@ -1,4 +1,4 @@
-//! Dijkstra-era transaction rejections (unstable).
+//! Dijkstra-era transaction rejections.
 //!
 //! Mirrors the predicate failures of the Dijkstra ledger rules at
 //! [cardano-ledger `9f6a9fb6`](https://github.com/IntersectMBO/cardano-ledger/tree/9f6a9fb68/eras/dijkstra/impl/src/Cardano/Ledger/Dijkstra/Rules).

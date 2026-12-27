@@ -60,11 +60,11 @@ relay ──leios-fetch───▶  BlockTxs { txs }      the actual transactio
 From the repository root:
 
 ```sh
-RUST_LOG=info cargo run -p leios-testnet --features pallas-network2/unstable
+RUST_LOG=info cargo run -p leios-testnet --features pallas-network2/dijkstra
 ```
 
 The Leios mini-protocols run only on node-to-node v16 or later, and
-`pallas-network2` proposes v16 only with its `unstable` feature. Without it the
+`pallas-network2` proposes v16 only with its `dijkstra` feature. Without it the
 peer negotiates at most v15 and no EBs are diffused.
 
 There are no command-line arguments — everything is configured by the constants
@@ -73,7 +73,7 @@ detail, including per-transaction fetch logging and otherwise-unhandled events,
 bump the log level:
 
 ```sh
-RUST_LOG=debug cargo run -p leios-testnet --features pallas-network2/unstable
+RUST_LOG=debug cargo run -p leios-testnet --features pallas-network2/dijkstra
 ```
 
 ## Reading the output
@@ -99,7 +99,7 @@ What to look for:
 - **`peer initialized ... leios=true`** — the handshake negotiated a
   Leios-capable version. If you see `leios=false` (plus a warning), the
   negotiated version is pre-v16 and **no EBs will be diffused**: check that you
-  built with `--features pallas-network2/unstable`.
+  built with `--features pallas-network2/dijkstra`.
 - **`intersection found` / `header received`** — ordinary Praos chain-sync,
   running underneath the overlay.
 - **`EB offered` → `EB body fetched` → `txs offered` → `EB transactions
@@ -118,7 +118,7 @@ proposes only a mainnet v13 handshake, which does **not** carry the overlay. The
 example swaps in a version table that proposes v11–v16 with the testnet's
 network magic, so the peer can negotiate v16 (`LEIOS_MIN_VERSION`) and bring up
 `leios-notify` / `leios-fetch`. The table carries v16 only with the
-`pallas-network2/unstable` feature:
+`pallas-network2/dijkstra` feature:
 
 ```rust
 let behavior = InitiatorBehavior {
@@ -215,7 +215,7 @@ periodically, expect to update these from time to time:
   and update `LEIOS_RELAY`.
 - **`peer negotiated a pre-Leios version`** — you connected, but the peer only
   speaks pre-v16; no EBs will be diffused. Confirm you ran with
-  `--features pallas-network2/unstable` and are hitting a Leios relay.
+  `--features pallas-network2/dijkstra` and are hitting a Leios relay.
 
 ## Going further
 

@@ -80,7 +80,7 @@ enum TxValidationErrorJson {
         era: ShelleyBasedEra,
     },
     /// No Haskell rendering of the Dijkstra failures yet: their `Debug` form.
-    #[cfg(feature = "unstable")]
+    #[cfg(feature = "dijkstra")]
     DijkstraTxValidationError {
         #[serde(serialize_with = "use_debug_display")]
         error: pallas_network::miniprotocols::localtxsubmission::dijkstra::ApplyTxError,
@@ -90,7 +90,7 @@ enum TxValidationErrorJson {
     Plutus(String),
 }
 
-#[cfg(feature = "unstable")]
+#[cfg(feature = "dijkstra")]
 fn use_debug_display<S>(
     error: &pallas_network::miniprotocols::localtxsubmission::dijkstra::ApplyTxError,
     serializer: S,
@@ -125,7 +125,7 @@ enum ShelleyBasedEraJson {
     Babbage,
     #[serde(rename = "ShelleyBasedEraConway")]
     Conway,
-    #[cfg(feature = "unstable")]
+    #[cfg(feature = "dijkstra")]
     #[serde(rename = "ShelleyBasedEraDijkstra")]
     Dijkstra,
 }
@@ -159,7 +159,7 @@ fn decode_error(cbor: &str) -> TxValidationError {
     decoder.decode().unwrap()
 }
 
-#[cfg(feature = "unstable")]
+#[cfg(feature = "dijkstra")]
 #[test]
 fn test_submit_api_serialization_dijkstra() {
     // `AllInputsAreSpent` rejected by the Dijkstra ledger (era 7).

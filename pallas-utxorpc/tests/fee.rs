@@ -43,7 +43,7 @@ fn a_byron_transaction_maps_a_zero_fee_before_v1() {
     );
 }
 
-#[cfg(feature = "unstable")]
+#[cfg(feature = "dijkstra")]
 #[test]
 fn a_byron_transaction_maps_no_fee_in_v1() {
     let cbor = byron_tx();
@@ -73,7 +73,7 @@ fn a_conway_transaction_maps_its_fee() {
         Some(v1beta::spec::cardano::big_int::BigInt::Int(fee))
     );
 
-    #[cfg(feature = "unstable")]
+    #[cfg(feature = "dijkstra")]
     assert_eq!(
         pallas_utxorpc::v1::Mapper::new(NoLedger)
             .map_tx(&tx)

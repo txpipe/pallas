@@ -443,7 +443,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(feature = "unstable")]
+    #[cfg(feature = "dijkstra")]
     fn dijkstra_votes_map_as_the_same_conway_votes_do() {
         use pallas_primitives::{conway, dijkstra};
 

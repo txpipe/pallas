@@ -33,7 +33,7 @@ impl TryFrom<u16> for Era {
             5 => Ok(Era::Alonzo),
             6 => Ok(Era::Babbage),
             7 => Ok(Era::Conway),
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             8 => Ok(Era::Dijkstra),
             x => Err(crate::Error::UnknownEra(x)),
         }
@@ -50,7 +50,7 @@ impl From<Era> for u16 {
             Era::Alonzo => 5,
             Era::Babbage => 6,
             Era::Conway => 7,
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             Era::Dijkstra => 8,
         }
     }
@@ -66,7 +66,7 @@ impl Display for Era {
             Era::Alonzo => write!(f, "Alonzo"),
             Era::Babbage => write!(f, "Babbage"),
             Era::Conway => write!(f, "Conway"),
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             Era::Dijkstra => write!(f, "Dijkstra"),
         }
     }
@@ -88,7 +88,7 @@ mod tests {
             Era::Babbage,
             Era::Conway,
         ];
-        #[cfg(feature = "unstable")]
+        #[cfg(feature = "dijkstra")]
         eras.push(Era::Dijkstra);
 
         for era in eras {
@@ -106,7 +106,7 @@ mod tests {
         }
     }
 
-    #[cfg(not(feature = "unstable"))]
+    #[cfg(not(feature = "dijkstra"))]
     #[test]
     fn tag_eight_is_unknown_without_the_feature() {
         assert!(
@@ -115,7 +115,7 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "unstable")]
+    #[cfg(feature = "dijkstra")]
     #[test]
     fn dijkstra_sorts_after_conway_and_inherits_its_features() {
         assert!(Era::Dijkstra > Era::Conway);

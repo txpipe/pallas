@@ -44,19 +44,19 @@ macro_rules! impl_cardano_mapper_before_v1 {
         }
 
         /// An empty parameter set, as this schema has no field after the DRep inactivity period.
-        #[cfg(feature = "unstable")]
+        #[cfg(feature = "dijkstra")]
         fn dijkstra_pparams(_: &pallas_validate::utils::DijkstraProtParams) -> u5c::PParams {
             u5c::PParams::default()
         }
 
         /// Returns the unspecified purpose for a guarding redeemer, for which this schema has no member.
-        #[cfg(feature = "unstable")]
+        #[cfg(feature = "dijkstra")]
         fn guarding_purpose() -> u5c::RedeemerPurpose {
             u5c::RedeemerPurpose::Unspecified
         }
 
         /// Returns no clause for a guard clause, for which this schema has no member.
-        #[cfg(feature = "unstable")]
+        #[cfg(feature = "dijkstra")]
         fn native_script_guard(
             _: &pallas_primitives::StakeCredential,
         ) -> Option<u5c::native_script::NativeScript> {
@@ -64,7 +64,7 @@ macro_rules! impl_cardano_mapper_before_v1 {
         }
 
         /// Returns the certificate unchanged, as this schema has no field for a pool BLS key.
-        #[cfg(feature = "unstable")]
+        #[cfg(feature = "dijkstra")]
         fn with_pool_bls_key(
             cert: Option<u5c::certificate::Certificate>,
             _: Option<&pallas_primitives::dijkstra::BlsKey>,
@@ -267,7 +267,7 @@ macro_rules! impl_cardano_mapper_before_v1 {
             }
 
             #[test]
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             fn withdrawals_map_in_the_byte_order_of_their_reward_accounts() {
                 use crate::testing::{
                     conway_tx_with_key_and_script_withdrawals, KEY_REWARD_ACCOUNT,
@@ -291,20 +291,20 @@ macro_rules! impl_cardano_mapper_before_v1 {
                 );
             }
 
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             fn native(x: u5c::NativeScript) -> u5c::Script {
                 u5c::Script {
                     script: Some(u5c::script::Script::Native(x)),
                 }
             }
 
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             fn unset() -> u5c::NativeScript {
                 u5c::NativeScript { native_script: None }
             }
 
             #[test]
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             fn a_dijkstra_guard_clause_maps_to_unset_beside_its_aux_plutus_v4_script() {
                 let cbor = super::script_tests::fixture("dijkstra-scripts.tx");
                 let tx = MultiEraTx::decode_for_era(pallas_traverse::Era::Dijkstra, &cbor)
@@ -325,7 +325,7 @@ macro_rules! impl_cardano_mapper_before_v1 {
             }
 
             #[test]
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             fn a_nested_dijkstra_guard_clause_keeps_its_position() {
                 use pallas_primitives::dijkstra;
 
@@ -356,7 +356,7 @@ macro_rules! impl_cardano_mapper_before_v1 {
             }
 
             #[test]
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             fn a_dijkstra_parameter_change_proposal_maps_to_an_empty_update() {
                 let proposals = super::gov_tests::mapped_proposals("dijkstra-param-change.tx");
                 let Some(u5c::governance_action::GovernanceAction::ParameterChangeAction(action)) =
@@ -371,7 +371,7 @@ macro_rules! impl_cardano_mapper_before_v1 {
             }
 
             #[test]
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             fn a_dijkstra_guarding_redeemer_maps_to_unspecified_beside_a_withdrawal_redeemer() {
                 let cbor = super::script_tests::fixture("dijkstra-guarding-redeemer.tx");
                 let tx = MultiEraTx::decode_for_era(pallas_traverse::Era::Dijkstra, &cbor)

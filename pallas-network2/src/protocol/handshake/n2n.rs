@@ -136,7 +136,7 @@ impl VersionTable {
                     Some(query),
                 ),
             ),
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             (
                 PROTOCOL_V16,
                 VersionData::new(
@@ -206,7 +206,7 @@ impl VersionTable {
                     Some(query),
                 ),
             ),
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             (
                 PROTOCOL_V16,
                 VersionData::new(
@@ -240,7 +240,7 @@ impl VersionTable {
                     Some(query),
                 ),
             ),
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             (
                 PROTOCOL_V16,
                 VersionData::new(
@@ -466,7 +466,7 @@ mod tests {
             (0x0e, &FOUR_FIELDS),
             (0x0f, &FOUR_FIELDS),
         ];
-        if cfg!(feature = "unstable") {
+        if cfg!(feature = "dijkstra") {
             entries.push((0x10, &FOUR_FIELDS));
         }
         let expected = table_bytes(&entries);
@@ -476,7 +476,7 @@ mod tests {
         assert_eq!(minicbor::decode::<VersionTable>(&expected).unwrap(), table);
     }
 
-    #[cfg(not(feature = "unstable"))]
+    #[cfg(not(feature = "dijkstra"))]
     #[test]
     fn no_default_table_proposes_v16() {
         for (name, table) in every_table(PREPROD_MAGIC) {
@@ -484,7 +484,7 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "unstable")]
+    #[cfg(feature = "dijkstra")]
     #[test]
     fn v16_entry_has_four_fields() {
         let bytes = table_bytes(&[(0x10, &FOUR_FIELDS)]);
@@ -502,7 +502,7 @@ mod tests {
         assert_eq!(minicbor::to_vec(&table).unwrap(), bytes);
     }
 
-    #[cfg(feature = "unstable")]
+    #[cfg(feature = "dijkstra")]
     #[test]
     fn every_v16_entry_encodes_as_four_items() {
         for (name, table) in every_table(PREPROD_MAGIC) {

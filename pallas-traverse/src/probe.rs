@@ -2,7 +2,7 @@
 
 use pallas_codec::minicbor::{data::Token, decode::Tokenizer};
 
-#[cfg(feature = "unstable")]
+#[cfg(feature = "dijkstra")]
 use pallas_codec::{
     minicbor::{self, data::Type},
     scan::Scanner,
@@ -21,7 +21,7 @@ pub enum Outcome {
 ///
 /// Alonzo through Conway put the validity flag third; Dijkstra puts it last in
 /// blocks and omits it in three-element mempool transactions.
-#[cfg(feature = "unstable")]
+#[cfg(feature = "dijkstra")]
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum TxShape {
     /// `[body, witness_set, auxiliary_data/ nil, bool, ...]`, Dijkstra's
@@ -41,7 +41,7 @@ pub(crate) enum TxShape {
 
 /// Skip one complete CBOR data item iteratively so deeply nested payloads never
 /// recurse on the call stack.
-#[cfg(feature = "unstable")]
+#[cfg(feature = "dijkstra")]
 fn skip_item(d: &mut minicbor::Decoder<'_>) -> Result<(), minicbor::decode::Error> {
     let start = d.position();
     let mut scanner = Scanner::default();
@@ -57,7 +57,7 @@ fn skip_item(d: &mut minicbor::Decoder<'_>) -> Result<(), minicbor::decode::Erro
 
 /// Read a transaction's top-level layout without decoding its body, witness
 /// set or auxiliary data.
-#[cfg(feature = "unstable")]
+#[cfg(feature = "dijkstra")]
 pub(crate) fn tx_shape(cbor: &[u8]) -> TxShape {
     fn read(cbor: &[u8]) -> Result<TxShape, minicbor::decode::Error> {
         let mut d = minicbor::Decoder::new(cbor);
@@ -141,7 +141,7 @@ pub fn block_era(cbor: &[u8]) -> Outcome {
             5 => Outcome::Matched(Era::Alonzo),
             6 => Outcome::Matched(Era::Babbage),
             7 => Outcome::Matched(Era::Conway),
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             8 => Outcome::Matched(Era::Dijkstra),
             _ => Outcome::Inconclusive,
         },
@@ -233,7 +233,7 @@ mod tests {
         assert!(matches!(inference, Outcome::Matched(Era::Conway)));
     }
 
-    #[cfg(feature = "unstable")]
+    #[cfg(feature = "dijkstra")]
     #[test]
     fn dijkstra_block_detected() {
         let block_str = include_str!("../../test_data/dijkstra1.block");
@@ -244,7 +244,7 @@ mod tests {
         assert!(matches!(inference, Outcome::Matched(Era::Dijkstra)));
     }
 
-    #[cfg(not(feature = "unstable"))]
+    #[cfg(not(feature = "dijkstra"))]
     #[test]
     fn dijkstra_block_is_inconclusive_without_the_feature() {
         let block_str = include_str!("../../test_data/dijkstra1.block");
@@ -255,14 +255,14 @@ mod tests {
         assert!(matches!(inference, Outcome::Inconclusive));
     }
 
-    #[cfg(feature = "unstable")]
+    #[cfg(feature = "dijkstra")]
     fn first_tx_bytes(block_str: &str) -> Vec<u8> {
         let cbor = hex::decode(block_str).unwrap();
         let block = crate::MultiEraBlock::decode(&cbor).unwrap();
         block.txs().first().unwrap().encode()
     }
 
-    #[cfg(feature = "unstable")]
+    #[cfg(feature = "dijkstra")]
     #[test]
     fn the_validity_flag_position_tells_the_two_four_element_shapes_apart() {
         let dijkstra = first_tx_bytes(include_str!("../../test_data/dijkstra3.block"));
@@ -278,7 +278,7 @@ mod tests {
         assert_eq!(tx_shape(&byron), TxShape::Other);
     }
 
-    #[cfg(feature = "unstable")]
+    #[cfg(feature = "dijkstra")]
     #[test]
     fn a_three_element_transaction_is_the_mempool_shape() {
         let dijkstra = first_tx_bytes(include_str!("../../test_data/dijkstra3.block"));
@@ -294,7 +294,7 @@ mod tests {
         assert_eq!(tx_shape(&flagged), TxShape::ValidityThird);
     }
 
-    #[cfg(feature = "unstable")]
+    #[cfg(feature = "dijkstra")]
     #[test]
     fn an_indefinite_array_is_read_by_the_same_rules_as_a_definite_one() {
         let dijkstra = first_tx_bytes(include_str!("../../test_data/dijkstra3.block"));
@@ -322,7 +322,7 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "unstable")]
+    #[cfg(feature = "dijkstra")]
     #[test]
     fn a_shape_no_rule_describes_is_reported_as_other() {
         for bytes in [
@@ -356,7 +356,7 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "unstable")]
+    #[cfg(feature = "dijkstra")]
     #[test]
     fn deeply_nested_witness_and_auxiliary_items_are_probed_on_a_2mib_stack() {
         let depth = 8_000;

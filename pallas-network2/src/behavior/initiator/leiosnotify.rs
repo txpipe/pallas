@@ -163,7 +163,7 @@ mod tests {
         assert!(!did_send_leios_notify(&drain_outputs(&mut outbound)));
     }
 
-    #[cfg(feature = "unstable")]
+    #[cfg(feature = "dijkstra")]
     #[test]
     fn housekeeping_sends_leios_notify_request_on_v16_peer() {
         let mut b = LeiosNotifyBehavior;
@@ -177,7 +177,7 @@ mod tests {
         assert!(did_send_leios_notify(&drain_outputs(&mut outbound)));
     }
 
-    #[cfg(feature = "unstable")]
+    #[cfg(feature = "dijkstra")]
     #[test]
     fn housekeeping_sends_no_leios_notify_request_while_busy() {
         let mut b = LeiosNotifyBehavior;

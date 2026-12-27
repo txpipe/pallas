@@ -334,7 +334,7 @@ impl Dashboard {
             // Block bodies / tx-submission requests are not part of this view.
             InitiatorEvent::BlockBodyReceived(..) | InitiatorEvent::TxRequested(..) => {}
 
-            // `InitiatorEvent` is non exhaustive under the pallas-network2 unstable feature.
+            // `InitiatorEvent` is non exhaustive under the pallas-network2 dijkstra feature.
             #[allow(unreachable_patterns)]
             _ => {}
         }

@@ -2,7 +2,7 @@
 
 use pallas_primitives::{alonzo, babbage, byron, conway};
 
-#[cfg(feature = "unstable")]
+#[cfg(feature = "dijkstra")]
 use pallas_primitives::dijkstra;
 
 macro_rules! clone_tx_fn {
@@ -74,7 +74,7 @@ pub fn clone_byron_txs<'b>(block: &'b byron::Block) -> Vec<byron::TxPayload<'b>>
 
 /// Dijkstra transactions are complete inside the block body, so there is
 /// nothing to reassemble and nothing to pair back on from the block.
-#[cfg(feature = "unstable")]
+#[cfg(feature = "dijkstra")]
 pub fn clone_dijkstra_txs<'b>(block: &'b dijkstra::Block) -> Vec<dijkstra::BlockTransaction<'b>> {
     block.block_body.transactions.iter().cloned().collect()
 }

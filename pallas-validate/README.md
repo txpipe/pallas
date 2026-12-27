@@ -34,7 +34,14 @@ and routes to the matching era-specific validator (`validate_byron_tx`,
 ## Feature flags
 
 - `phase2` — pulls in Plutus script execution and exposes the `phase2`
-  module.
+  module. `phase2::evaluate_tx` returns `phase2::error::Error::WrongEra()`
+  for any era after Conway (even without `dijkstra`).
+- `dijkstra` — adds the Dijkstra protocol parameters to
+  `MultiEraProtocolParameters`. Validation of Dijkstra transactions is not
+  included: a Dijkstra transaction under them fails `phase1::validate_tx` with
+  `ValidationError::UnsupportedEra`. Its API may still change in a minor
+  release. Cargo turns a feature on for the whole build.
+- `unstable` — compatibility alias for `dijkstra`.
 
 ## Further reading
 

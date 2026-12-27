@@ -9,10 +9,10 @@ use pallas_primitives::{
     byron, conway,
 };
 
-#[cfg(feature = "unstable")]
+#[cfg(feature = "dijkstra")]
 use std::sync::Arc;
 
-#[cfg(feature = "unstable")]
+#[cfg(feature = "dijkstra")]
 use pallas_primitives::dijkstra;
 
 use crate::{
@@ -21,7 +21,7 @@ use crate::{
     OriginalHash,
 };
 
-#[cfg(feature = "unstable")]
+#[cfg(feature = "dijkstra")]
 use crate::{TopLevelFacts, TopLevelPlutusData, probe};
 
 impl<'b> MultiEraTx<'b> {
@@ -41,12 +41,12 @@ impl<'b> MultiEraTx<'b> {
         Self::Conway(Box::new(Cow::Borrowed(tx)))
     }
 
-    #[cfg(feature = "unstable")]
+    #[cfg(feature = "dijkstra")]
     pub fn from_dijkstra(tx: &'b dijkstra::Tx<'b>) -> Self {
         Self::Dijkstra(Box::new(Cow::Borrowed(tx)))
     }
 
-    #[cfg(feature = "unstable")]
+    #[cfg(feature = "dijkstra")]
     pub fn from_dijkstra_sub(
         tx: &'b dijkstra::SubTransaction<'b>,
         top: &'b dijkstra::Tx<'b>,
@@ -72,9 +72,9 @@ impl<'b> MultiEraTx<'b> {
             MultiEraTx::Babbage(x) => minicbor::to_vec(x).unwrap(),
             MultiEraTx::Byron(x) => minicbor::to_vec(x).unwrap(),
             MultiEraTx::Conway(x) => minicbor::to_vec(x).unwrap(),
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             MultiEraTx::Dijkstra(x) => minicbor::to_vec(x).unwrap(),
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             MultiEraTx::DijkstraSub(x, _) => minicbor::to_vec(x).unwrap(),
         }
     }
@@ -104,7 +104,7 @@ impl<'b> MultiEraTx<'b> {
             // Two rules write a Dijkstra transaction. The block rule puts the
             // flag last. The mempool rule takes three elements, or four with
             // `true` third, the only value it allows.
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             Era::Dijkstra => match probe::tx_shape(cbor) {
                 probe::TxShape::DijkstraMempool | probe::TxShape::ValidityThird => {
                     let tx: dijkstra::MempoolTransaction = minicbor::decode(cbor)?;
@@ -122,7 +122,7 @@ impl<'b> MultiEraTx<'b> {
     /// the most recent and returning on first success, or None if none are
     /// successful
     ///
-    /// With the `unstable` feature, the top-level CBOR layout selects between
+    /// With the `dijkstra` feature, the top-level CBOR layout selects between
     /// Dijkstra and earlier eras before decoding: `[body, witnesses, aux, bool]`
     /// decodes as a Dijkstra block transaction, `[body, witnesses, aux]` as a
     /// Dijkstra mempool transaction (Shelley to Mary wrote that shape too, but
@@ -131,7 +131,7 @@ impl<'b> MultiEraTx<'b> {
     /// mempool form `[body, witnesses, true, aux]` therefore stays with the
     /// earlier eras; use `decode_for_era` to read it as Dijkstra.
     pub fn decode(cbor: &'b [u8]) -> Result<Self, Error> {
-        #[cfg(feature = "unstable")]
+        #[cfg(feature = "dijkstra")]
         match probe::tx_shape(cbor) {
             probe::TxShape::DijkstraBlock => {
                 return match minicbor::decode::<dijkstra::BlockTransaction>(cbor) {
@@ -185,7 +185,7 @@ impl<'b> MultiEraTx<'b> {
             MultiEraTx::Babbage(_) => Era::Babbage,
             MultiEraTx::Byron(_) => Era::Byron,
             MultiEraTx::Conway(_) => Era::Conway,
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             MultiEraTx::Dijkstra(..) | MultiEraTx::DijkstraSub(..) => Era::Dijkstra,
         }
     }
@@ -196,9 +196,9 @@ impl<'b> MultiEraTx<'b> {
             MultiEraTx::Babbage(x) => x.transaction_body.original_hash(),
             MultiEraTx::Byron(x) => x.transaction.original_hash(),
             MultiEraTx::Conway(x) => x.transaction_body.original_hash(),
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             MultiEraTx::Dijkstra(x) => x.transaction_body.original_hash(),
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             MultiEraTx::DijkstraSub(x, _) => x.sub_transaction_body.original_hash(),
         }
     }
@@ -230,14 +230,14 @@ impl<'b> MultiEraTx<'b> {
                 .iter()
                 .map(MultiEraOutput::from_conway)
                 .collect(),
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             MultiEraTx::Dijkstra(x) => x
                 .transaction_body
                 .outputs
                 .iter()
                 .map(MultiEraOutput::from_dijkstra)
                 .collect(),
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             MultiEraTx::DijkstraSub(x, _) => x
                 .sub_transaction_body
                 .outputs
@@ -270,13 +270,13 @@ impl<'b> MultiEraTx<'b> {
                 .outputs
                 .get(index)
                 .map(MultiEraOutput::from_conway),
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             MultiEraTx::Dijkstra(x) => x
                 .transaction_body
                 .outputs
                 .get(index)
                 .map(MultiEraOutput::from_dijkstra),
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             MultiEraTx::DijkstraSub(x, _) => x
                 .sub_transaction_body
                 .outputs
@@ -314,14 +314,14 @@ impl<'b> MultiEraTx<'b> {
                 .iter()
                 .map(MultiEraInput::from_alonzo_compatible)
                 .collect(),
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             MultiEraTx::Dijkstra(x) => x
                 .transaction_body
                 .inputs
                 .iter()
                 .map(MultiEraInput::from_alonzo_compatible)
                 .collect(),
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             MultiEraTx::DijkstraSub(x, _) => x
                 .sub_transaction_body
                 .inputs
@@ -390,7 +390,7 @@ impl<'b> MultiEraTx<'b> {
                 .flatten()
                 .map(MultiEraInput::from_alonzo_compatible)
                 .collect(),
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             MultiEraTx::Dijkstra(x) => x
                 .transaction_body
                 .reference_inputs
@@ -398,7 +398,7 @@ impl<'b> MultiEraTx<'b> {
                 .flatten()
                 .map(MultiEraInput::from_alonzo_compatible)
                 .collect(),
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             MultiEraTx::DijkstraSub(x, _) => x
                 .sub_transaction_body
                 .reference_inputs
@@ -435,7 +435,7 @@ impl<'b> MultiEraTx<'b> {
                 .flat_map(|c| c.iter())
                 .map(|c| MultiEraCert::Conway(Box::new(Cow::Borrowed(c))))
                 .collect(),
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             MultiEraTx::Dijkstra(x) => x
                 .transaction_body
                 .certificates
@@ -443,7 +443,7 @@ impl<'b> MultiEraTx<'b> {
                 .flat_map(|c| c.iter())
                 .map(|c| MultiEraCert::Dijkstra(Box::new(Cow::Borrowed(c))))
                 .collect(),
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             MultiEraTx::DijkstraSub(x, _) => x
                 .sub_transaction_body
                 .certificates
@@ -470,7 +470,7 @@ impl<'b> MultiEraTx<'b> {
             // Conway and later carry parameter changes as governance actions, not as a
             // body field.
             MultiEraTx::Conway(_) => None,
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             MultiEraTx::Dijkstra(..) | MultiEraTx::DijkstraSub(..) => None,
         }
     }
@@ -499,7 +499,7 @@ impl<'b> MultiEraTx<'b> {
                 .flat_map(|x| x.iter())
                 .map(|(k, v)| MultiEraPolicyAssets::ConwayMint(k, v))
                 .collect(),
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             MultiEraTx::Dijkstra(x) => x
                 .transaction_body
                 .mint
@@ -507,7 +507,7 @@ impl<'b> MultiEraTx<'b> {
                 .flat_map(|x| x.iter())
                 .map(|(k, v)| MultiEraPolicyAssets::ConwayMint(k, v))
                 .collect(),
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             MultiEraTx::DijkstraSub(x, _) => x
                 .sub_transaction_body
                 .mint
@@ -546,7 +546,7 @@ impl<'b> MultiEraTx<'b> {
                 .flat_map(|x| x.iter())
                 .map(MultiEraInput::from_alonzo_compatible)
                 .collect(),
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             MultiEraTx::Dijkstra(x) => x
                 .transaction_body
                 .collateral
@@ -556,7 +556,7 @@ impl<'b> MultiEraTx<'b> {
                 .collect(),
             // A sub transaction body has no key 13. The enclosing body puts up
             // the collateral for the whole transaction.
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             MultiEraTx::DijkstraSub(..) => vec![],
         }
     }
@@ -573,7 +573,7 @@ impl<'b> MultiEraTx<'b> {
                 .collateral_return
                 .as_ref()
                 .map(MultiEraOutput::from_conway),
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             MultiEraTx::Dijkstra(x) => x
                 .transaction_body
                 .collateral_return
@@ -581,7 +581,7 @@ impl<'b> MultiEraTx<'b> {
                 .map(MultiEraOutput::from_dijkstra),
             // A sub transaction body has no key 16, since it puts up no
             // collateral to return.
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             MultiEraTx::DijkstraSub(..) => None,
             MultiEraTx::Byron(_) | MultiEraTx::AlonzoCompatible(..) => None,
         }
@@ -591,11 +591,11 @@ impl<'b> MultiEraTx<'b> {
         match self {
             MultiEraTx::Babbage(x) => x.transaction_body.total_collateral,
             MultiEraTx::Conway(x) => x.transaction_body.total_collateral,
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             MultiEraTx::Dijkstra(x) => x.transaction_body.total_collateral,
             // A sub transaction body has no key 17, for the same reason it has
             // no key 13.
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             MultiEraTx::DijkstraSub(..) => None,
             MultiEraTx::Byron(_) | MultiEraTx::AlonzoCompatible(..) => None,
         }
@@ -610,7 +610,7 @@ impl<'b> MultiEraTx<'b> {
                 .flatten()
                 .map(MultiEraProposal::from_conway)
                 .collect(),
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             MultiEraTx::Dijkstra(x) => x
                 .transaction_body
                 .proposal_procedures
@@ -618,7 +618,7 @@ impl<'b> MultiEraTx<'b> {
                 .flatten()
                 .map(MultiEraProposal::from_dijkstra)
                 .collect(),
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             MultiEraTx::DijkstraSub(x, _) => x
                 .sub_transaction_body
                 .proposal_procedures
@@ -717,7 +717,7 @@ impl<'b> MultiEraTx<'b> {
     /// Inputs and reference inputs of each Dijkstra sub transaction.
     fn sub_transaction_requires(&self) -> Vec<MultiEraInput<'_>> {
         match self {
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             MultiEraTx::Dijkstra(x) => x
                 .transaction_body
                 .sub_transactions
@@ -731,7 +731,7 @@ impl<'b> MultiEraTx<'b> {
                 })
                 .map(MultiEraInput::from_alonzo_compatible)
                 .collect(),
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             MultiEraTx::DijkstraSub(..) => vec![],
             MultiEraTx::Byron(_)
             | MultiEraTx::AlonzoCompatible(..)
@@ -756,12 +756,12 @@ impl<'b> MultiEraTx<'b> {
                 None => MultiEraWithdrawals::Empty,
             },
             // `dijkstra::Withdrawals` is a re-export of Conway's.
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             MultiEraTx::Dijkstra(x) => match &x.transaction_body.withdrawals {
                 Some(x) => MultiEraWithdrawals::Conway(x),
                 None => MultiEraWithdrawals::Empty,
             },
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             MultiEraTx::DijkstraSub(x, _) => match &x.sub_transaction_body.withdrawals {
                 Some(x) => MultiEraWithdrawals::Conway(x),
                 None => MultiEraWithdrawals::Empty,
@@ -775,11 +775,11 @@ impl<'b> MultiEraTx<'b> {
             MultiEraTx::Babbage(x) => Some(x.transaction_body.fee),
             MultiEraTx::Byron(_) => None,
             MultiEraTx::Conway(x) => Some(x.transaction_body.fee),
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             MultiEraTx::Dijkstra(x) => Some(x.transaction_body.fee),
             // A sub transaction body has no key 2. The enclosing body carries
             // the one fee the whole transaction pays.
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             MultiEraTx::DijkstraSub(..) => None,
         }
     }
@@ -790,9 +790,9 @@ impl<'b> MultiEraTx<'b> {
             MultiEraTx::Babbage(x) => x.transaction_body.ttl,
             MultiEraTx::Byron(_) => None,
             MultiEraTx::Conway(x) => x.transaction_body.ttl,
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             MultiEraTx::Dijkstra(x) => x.transaction_body.ttl,
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             MultiEraTx::DijkstraSub(x, _) => x.sub_transaction_body.ttl,
         }
     }
@@ -804,16 +804,16 @@ impl<'b> MultiEraTx<'b> {
     /// attempts to compute the value by using the linear fee policy. A Dijkstra
     /// sub transaction pays nothing of its own, so it reports zero and the fee
     /// of the transaction carrying it is the one the ledger charges.
-    #[cfg(feature = "unstable")]
+    #[cfg(feature = "dijkstra")]
     pub fn fee_or_compute(&self) -> u64 {
         match self {
             MultiEraTx::AlonzoCompatible(x, _) => x.transaction_body.fee,
             MultiEraTx::Babbage(x) => x.transaction_body.fee,
             MultiEraTx::Byron(x) => crate::fees::compute_byron_fee(x, None),
             MultiEraTx::Conway(x) => x.transaction_body.fee,
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             MultiEraTx::Dijkstra(x) => x.transaction_body.fee,
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             MultiEraTx::DijkstraSub(..) => 0,
         }
     }
@@ -838,12 +838,12 @@ impl<'b> MultiEraTx<'b> {
             },
             // Both Dijkstra shapes carry this era's auxiliary data type, which
             // `dijkstra_aux_data` reads.
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             MultiEraTx::Dijkstra(..) | MultiEraTx::DijkstraSub(..) => None,
         }
     }
 
-    #[cfg(feature = "unstable")]
+    #[cfg(feature = "dijkstra")]
     pub(crate) fn dijkstra_aux_data(&self) -> Option<&KeepRaw<'_, dijkstra::AuxiliaryData>> {
         let aux = match self {
             MultiEraTx::Dijkstra(x) => &x.auxiliary_data,
@@ -859,7 +859,7 @@ impl<'b> MultiEraTx<'b> {
     }
 
     pub fn metadata(&self) -> MultiEraMeta<'_> {
-        #[cfg(feature = "unstable")]
+        #[cfg(feature = "dijkstra")]
         if matches!(self, MultiEraTx::Dijkstra(..) | MultiEraTx::DijkstraSub(..)) {
             return match self.dijkstra_aux_data() {
                 Some(x) => match x.deref() {
@@ -916,14 +916,14 @@ impl<'b> MultiEraTx<'b> {
                 .unwrap_or_default(),
             // Dijkstra's key 14 is `guards`, either a set of key hashes or a set of
             // credentials, and the `AlonzoCompatible` variant holds key hashes alone.
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             MultiEraTx::Dijkstra(x) => x
                 .transaction_body
                 .guards
                 .as_ref()
                 .map(MultiEraSigners::Dijkstra)
                 .unwrap_or_default(),
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             MultiEraTx::DijkstraSub(x, _) => x
                 .sub_transaction_body
                 .guards
@@ -939,9 +939,9 @@ impl<'b> MultiEraTx<'b> {
             MultiEraTx::Babbage(x) => x.transaction_body.validity_interval_start,
             MultiEraTx::Byron(_) => None,
             MultiEraTx::Conway(x) => x.transaction_body.validity_interval_start,
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             MultiEraTx::Dijkstra(x) => x.transaction_body.validity_interval_start,
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             MultiEraTx::DijkstraSub(x, _) => x.sub_transaction_body.validity_interval_start,
         }
     }
@@ -952,16 +952,16 @@ impl<'b> MultiEraTx<'b> {
             MultiEraTx::Babbage(x) => x.transaction_body.network_id,
             MultiEraTx::Byron(_) => None,
             MultiEraTx::Conway(x) => x.transaction_body.network_id,
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             MultiEraTx::Dijkstra(x) => x.transaction_body.network_id,
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             MultiEraTx::DijkstraSub(x, _) => x.sub_transaction_body.network_id,
         }
     }
 
     /// Returns whether the transaction has auxiliary data.
     pub fn has_aux_data(&self) -> bool {
-        #[cfg(feature = "unstable")]
+        #[cfg(feature = "dijkstra")]
         if matches!(self, MultiEraTx::Dijkstra(..) | MultiEraTx::DijkstraSub(..)) {
             return self.dijkstra_aux_data().is_some();
         }
@@ -988,13 +988,13 @@ impl<'b> MultiEraTx<'b> {
                 .auxiliary_data_hash
                 .as_ref()
                 .map(|x| x.as_slice()),
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             MultiEraTx::Dijkstra(x) => x
                 .transaction_body
                 .auxiliary_data_hash
                 .as_ref()
                 .map(|x| x.as_slice()),
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             MultiEraTx::DijkstraSub(x, _) => x
                 .sub_transaction_body
                 .auxiliary_data_hash
@@ -1010,9 +1010,9 @@ impl<'b> MultiEraTx<'b> {
             MultiEraTx::Babbage(x) => x.transaction_body.script_data_hash.as_ref(),
             MultiEraTx::Byron(_) => None,
             MultiEraTx::Conway(x) => x.transaction_body.script_data_hash.as_ref(),
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             MultiEraTx::Dijkstra(x) => x.transaction_body.script_data_hash.as_ref(),
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             MultiEraTx::DijkstraSub(x, _) => x.sub_transaction_body.script_data_hash.as_ref(),
         }
     }
@@ -1021,9 +1021,9 @@ impl<'b> MultiEraTx<'b> {
     pub fn treasury_value(&self) -> Option<u64> {
         match self {
             MultiEraTx::Conway(x) => x.transaction_body.treasury_value,
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             MultiEraTx::Dijkstra(x) => x.transaction_body.treasury_value,
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             MultiEraTx::DijkstraSub(x, _) => x.sub_transaction_body.treasury_value,
             MultiEraTx::Byron(_) | MultiEraTx::AlonzoCompatible(..) | MultiEraTx::Babbage(_) => {
                 None
@@ -1035,9 +1035,9 @@ impl<'b> MultiEraTx<'b> {
     pub fn donation(&self) -> Option<u64> {
         match self {
             MultiEraTx::Conway(x) => x.transaction_body.donation.as_ref().map(u64::from),
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             MultiEraTx::Dijkstra(x) => x.transaction_body.donation.as_ref().map(u64::from),
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             MultiEraTx::DijkstraSub(x, _) => {
                 x.sub_transaction_body.donation.as_ref().map(u64::from)
             }
@@ -1057,7 +1057,7 @@ impl<'b> MultiEraTx<'b> {
             MultiEraTx::Babbage(x) => x.success,
             MultiEraTx::Byron(_) => true,
             MultiEraTx::Conway(x) => x.success,
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             MultiEraTx::Dijkstra(x) => match x.form {
                 dijkstra::TxForm::Block { success } => success,
                 // TODO: a Dijkstra mempool transaction is reported valid,
@@ -1073,7 +1073,7 @@ impl<'b> MultiEraTx<'b> {
                 // verdict on mempool transactions; nothing plans it yet.
                 dijkstra::TxForm::Mempool => true,
             },
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             MultiEraTx::DijkstraSub(_, top) => top.success,
         }
     }
@@ -1083,9 +1083,9 @@ impl<'b> MultiEraTx<'b> {
     pub fn voting_procedures(&self) -> Option<&conway::VotingProcedures> {
         match self {
             MultiEraTx::Conway(x) => x.transaction_body.voting_procedures.as_ref(),
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             MultiEraTx::Dijkstra(x) => x.transaction_body.voting_procedures.as_ref(),
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             MultiEraTx::DijkstraSub(x, _) => x.sub_transaction_body.voting_procedures.as_ref(),
             MultiEraTx::Byron(_) | MultiEraTx::AlonzoCompatible(..) | MultiEraTx::Babbage(_) => {
                 None
@@ -1094,7 +1094,7 @@ impl<'b> MultiEraTx<'b> {
     }
 
     /// Returns the guards required of the top level transaction at body key 24.
-    #[cfg(feature = "unstable")]
+    #[cfg(feature = "dijkstra")]
     pub fn required_top_level_guards(&self) -> Option<&dijkstra::RequiredTopLevelGuards> {
         match self {
             MultiEraTx::Dijkstra(x) => x.transaction_body.required_top_level_guards.as_ref(),
@@ -1109,7 +1109,7 @@ impl<'b> MultiEraTx<'b> {
     }
 
     /// Returns the deposits into reward accounts at body key 25.
-    #[cfg(feature = "unstable")]
+    #[cfg(feature = "dijkstra")]
     pub fn direct_deposits(&self) -> Option<&dijkstra::DirectDeposits> {
         match self {
             MultiEraTx::Dijkstra(x) => x.transaction_body.direct_deposits.as_ref(),
@@ -1122,7 +1122,7 @@ impl<'b> MultiEraTx<'b> {
     }
 
     /// Returns the reward account balance intervals at body key 26.
-    #[cfg(feature = "unstable")]
+    #[cfg(feature = "dijkstra")]
     pub fn account_balance_intervals(&self) -> Option<&dijkstra::AccountBalanceIntervals> {
         match self {
             MultiEraTx::Dijkstra(x) => x.transaction_body.account_balance_intervals.as_ref(),
@@ -1137,7 +1137,7 @@ impl<'b> MultiEraTx<'b> {
     }
 
     /// Returns the starting reward account balance intervals at body key 27.
-    #[cfg(feature = "unstable")]
+    #[cfg(feature = "dijkstra")]
     pub fn starting_account_balance_intervals(
         &self,
     ) -> Option<&dijkstra::StartingAccountBalanceIntervals> {
@@ -1157,7 +1157,7 @@ impl<'b> MultiEraTx<'b> {
     /// Returns the sub transactions at body key 23, each read as a transaction
     /// of its own. Empty for every era before Dijkstra, none of which has the
     /// field, and empty for a sub transaction, whose own body has no key 23.
-    #[cfg(feature = "unstable")]
+    #[cfg(feature = "dijkstra")]
     pub fn sub_transactions(&self) -> Vec<MultiEraTx<'_>> {
         match self {
             MultiEraTx::Dijkstra(x) => x
@@ -1179,7 +1179,7 @@ impl<'b> MultiEraTx<'b> {
     /// Consumes the transaction and returns the sub transactions at body key
     /// 23, each read as a transaction of its own. Empty for eras before
     /// Dijkstra and for a sub transaction.
-    #[cfg(feature = "unstable")]
+    #[cfg(feature = "dijkstra")]
     pub fn into_sub_transactions(self) -> Vec<MultiEraTx<'b>> {
         let success = self.is_valid();
         match self {
@@ -1249,7 +1249,7 @@ impl<'b> MultiEraTx<'b> {
         }
     }
 
-    #[cfg(feature = "unstable")]
+    #[cfg(feature = "dijkstra")]
     pub fn as_dijkstra(&self) -> Option<&dijkstra::Tx<'_>> {
         match self {
             MultiEraTx::Dijkstra(x) => Some(x),
@@ -1260,7 +1260,7 @@ impl<'b> MultiEraTx<'b> {
     /// A Dijkstra sub transaction reports the Dijkstra era but is not a
     /// `dijkstra::Tx`, so `as_dijkstra` returns nothing for one and this
     /// method is how a caller reaches it.
-    #[cfg(feature = "unstable")]
+    #[cfg(feature = "dijkstra")]
     pub fn as_dijkstra_sub(&self) -> Option<&dijkstra::SubTransaction<'_>> {
         match self {
             MultiEraTx::DijkstraSub(x, _) => Some(x),
@@ -1269,7 +1269,7 @@ impl<'b> MultiEraTx<'b> {
     }
 }
 
-#[cfg(all(test, feature = "unstable"))]
+#[cfg(all(test, feature = "dijkstra"))]
 mod tests {
     use super::*;
     use crate::{MultiEraBlock, testing};

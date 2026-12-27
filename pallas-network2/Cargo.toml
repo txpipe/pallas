@@ -35,8 +35,11 @@ emulation = ["tokio", "rand"]
 default = ["emulation"]
 blueprint = ["dep:cddl"]
 # Add N2N v16 (needed for the Leios mini-protocols) to the v7, v11 and v15
-# and-above version tables. Upstream may still change v16.
-unstable = []
+# and-above version tables, LeiosFetch codec adjustments, and
+# `InitiatorEvent::PeerDisconnected`. This crate is experimental.
+dijkstra = []
+# Compatibility alias for `dijkstra`.
+unstable = ["dijkstra"]
 
 [dev-dependencies]
 tokio = { version = "1.45.1", features = ["full", "test-util"] }

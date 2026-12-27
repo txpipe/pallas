@@ -59,7 +59,53 @@ The umbrella crate exposes the following Cargo features:
 | `phase2`   | Plutus script validation in `pallas::ledger::validate`      |
 | `network2` | Opt in to the new P2P networking stack (`pallas::network2`) |
 | `relaxed`  | Relaxed validation modes across primitives and crypto       |
-| `unstable` | Aggregates feature gates that are not yet stable            |
+| `dijkstra` | Enables the Dijkstra era across the ledger, interop, and network crates |
+| `unstable` | Compatibility alias for `dijkstra`                        |
+
+#### Dijkstra era (`dijkstra` feature)
+
+Enabling `dijkstra` turns the Dijkstra era on across the workspace crates:
+
+- `pallas-primitives/dijkstra` — adds the `dijkstra` module.
+- `pallas-traverse/dijkstra` — adds Dijkstra to the `MultiEra*` types and makes
+  `MultiEraHeader` non-exhaustive.
+- `pallas-validate/dijkstra` — adds Dijkstra protocol parameters to
+  `MultiEraProtocolParameters`.
+- `pallas-utxorpc/dijkstra` — adds the `v1` module and maps Dijkstra through the
+  accessors that can hold its types.
+- `pallas-network/dijkstra` — decodes Dijkstra tx rejections
+  (`ShelleyBasedEra::Dijkstra`, `TxValidationError::DijkstraTxValidationError`,
+  `localtxsubmission::dijkstra`) and adds `queries_v16::dijkstra`.
+- `pallas-hardano/dijkstra` — renders Dijkstra rejections in the submit-api JSON.
+- `pallas-network2/dijkstra` — adds N2N v16 to the `v7_and_above`,
+  `v11_and_above` and `v15_and_above` version tables, adds
+  `InitiatorEvent::PeerDisconnected` / `DisconnectReason` (making
+  `InitiatorEvent` non-exhaustive), and updates LeiosFetch tag 24 and bitmap
+  window encoding/decoding.
+- `pallas/dijkstra` — turns on all seven above and also enables `hardano` (it
+  turns on `pallas-network2/dijkstra` only when `network2` is also enabled).
+
+The `unstable` feature remains in all eight crates as a compatibility alias for
+`dijkstra`.
+
+The `dijkstra` API may still change in a minor release. In addition:
+
+- `pallas-utxorpc`'s `v1` mapper uses types from a dev version of the UTxO RPC
+  spec (`utxorpc-spec =0.20.0-dev.1`);
+- `pallas-network2` is experimental.
+
+Transaction validation for Dijkstra is **not** included: phase-1
+`phase1::validate_tx` returns `ValidationError::UnsupportedEra`, and phase-2
+`phase2::evaluate_tx` returns `phase2::error::Error::WrongEra()` for any era
+after Conway (even without `dijkstra`).
+
+When turning `dijkstra` on, consumers must add a wildcard arm (`_ => ...`) to
+exhaustive matches on `MultiEraHeader` and on `pallas-network2`'s
+`InitiatorEvent`. Cargo turns a feature on for the whole build graph (feature
+unification), so enabling `dijkstra` on one dependency enables it for every
+consumer of that crate in the same build; for example, enabling
+`pallas-network/dijkstra` in a build that also includes `pallas-hardano`
+requires `pallas-hardano/dijkstra`.
 
 ## Unboxing
 

@@ -41,3 +41,11 @@ for tx in block.txs() {
   `output`, `assets`, `value`, `cert`, `redeemers`, `witnesses`,
   `signers`, `hashes`, `fees`, `governance`, `time`, `header`, `meta`,
   `auxiliary`, `probe`, `size`, `withdrawals`, `wellknown`.
+
+## Feature flags
+
+- `dijkstra` — adds Dijkstra to the `MultiEra*` types and makes
+  `MultiEraHeader` non-exhaustive, so a match over it needs a wildcard arm.
+  Its API may still change in a minor release.
+  Cargo turns a feature on for the whole build.
+- `unstable` — compatibility alias for `dijkstra`.

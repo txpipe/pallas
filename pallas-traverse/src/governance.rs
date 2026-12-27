@@ -5,9 +5,9 @@ use pallas_primitives::{
     conway::{self, DRepVotingThresholds, ExUnitPrices, GovActionId, PoolVotingThresholds},
 };
 
-#[cfg(feature = "unstable")]
+#[cfg(feature = "dijkstra")]
 use pallas_codec::utils::Nullable;
-#[cfg(feature = "unstable")]
+#[cfg(feature = "dijkstra")]
 use pallas_primitives::dijkstra;
 
 use crate::{
@@ -20,7 +20,7 @@ impl<'b> MultiEraProposal<'b> {
         Self::Conway(Box::new(Cow::Borrowed(x)))
     }
 
-    #[cfg(feature = "unstable")]
+    #[cfg(feature = "dijkstra")]
     pub fn from_dijkstra(x: &'b dijkstra::ProposalProcedure) -> Self {
         Self::Dijkstra(Box::new(Cow::Borrowed(x)))
     }
@@ -28,12 +28,12 @@ impl<'b> MultiEraProposal<'b> {
     pub fn as_conway(&self) -> Option<&conway::ProposalProcedure> {
         match self {
             MultiEraProposal::Conway(x) => Some(x.deref()),
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             MultiEraProposal::Dijkstra(_) => None,
         }
     }
 
-    #[cfg(feature = "unstable")]
+    #[cfg(feature = "dijkstra")]
     pub fn as_dijkstra(&self) -> Option<&dijkstra::ProposalProcedure> {
         match self {
             MultiEraProposal::Dijkstra(x) => Some(x.deref()),
@@ -44,7 +44,7 @@ impl<'b> MultiEraProposal<'b> {
     pub fn deposit(&self) -> u64 {
         match self {
             MultiEraProposal::Conway(x) => x.deposit,
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             MultiEraProposal::Dijkstra(x) => x.deposit,
         }
     }
@@ -52,7 +52,7 @@ impl<'b> MultiEraProposal<'b> {
     pub fn reward_account(&self) -> &[u8] {
         match self {
             MultiEraProposal::Conway(x) => x.reward_account.as_ref(),
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             MultiEraProposal::Dijkstra(x) => x.reward_account.as_ref(),
         }
     }
@@ -62,7 +62,7 @@ impl<'b> MultiEraProposal<'b> {
             MultiEraProposal::Conway(x) => {
                 MultiEraGovAction::Conway(Box::new(Cow::Borrowed(&x.gov_action)))
             }
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             MultiEraProposal::Dijkstra(x) => {
                 MultiEraGovAction::Dijkstra(Box::new(Cow::Borrowed(&x.gov_action)))
             }
@@ -73,7 +73,7 @@ impl<'b> MultiEraProposal<'b> {
     pub fn anchor(&self) -> &conway::Anchor {
         match self {
             MultiEraProposal::Conway(x) => &x.anchor,
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             MultiEraProposal::Dijkstra(x) => &x.anchor,
         }
     }
@@ -115,7 +115,7 @@ impl<'b> MultiEraGovAction<'b> {
         Self::Conway(Box::new(Cow::Borrowed(x)))
     }
 
-    #[cfg(feature = "unstable")]
+    #[cfg(feature = "dijkstra")]
     pub fn from_dijkstra(x: &'b dijkstra::GovAction) -> Self {
         Self::Dijkstra(Box::new(Cow::Borrowed(x)))
     }
@@ -123,12 +123,12 @@ impl<'b> MultiEraGovAction<'b> {
     pub fn as_conway(&self) -> Option<&conway::GovAction> {
         match self {
             MultiEraGovAction::Conway(x) => Some(x.deref()),
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             MultiEraGovAction::Dijkstra(_) => None,
         }
     }
 
-    #[cfg(feature = "unstable")]
+    #[cfg(feature = "dijkstra")]
     pub fn as_dijkstra(&self) -> Option<&dijkstra::GovAction> {
         match self {
             MultiEraGovAction::Dijkstra(x) => Some(x.deref()),
@@ -158,7 +158,7 @@ impl<'b> MultiEraGovAction<'b> {
             MultiEraGovAction::Conway(x) => {
                 shared_gov_actions!(x.deref().deref(), conway, Conway)
             }
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             MultiEraGovAction::Dijkstra(x) => {
                 shared_gov_actions!(x.deref().deref(), dijkstra, Dijkstra)
             }
@@ -184,7 +184,7 @@ impl<'b> MultiEraGovAction<'b> {
 ///
 /// An era with no such key and an update that leaves the parameter alone
 /// are different results.
-#[cfg(feature = "unstable")]
+#[cfg(feature = "dijkstra")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ParamRead<T> {
@@ -193,7 +193,7 @@ pub enum ParamRead<T> {
     Proposed(T),
 }
 
-#[cfg(feature = "unstable")]
+#[cfg(feature = "dijkstra")]
 impl<T> ParamRead<T> {
     pub fn proposed(self) -> Option<T> {
         match self {
@@ -213,7 +213,7 @@ macro_rules! shared_param {
         pub fn $name(&self) -> Option<$type_> {
             match self {
                 MultiEraParamUpdate::Conway(x) => x.$name.clone(),
-                #[cfg(feature = "unstable")]
+                #[cfg(feature = "dijkstra")]
                 MultiEraParamUpdate::Dijkstra(x) => x.$name.clone(),
             }
         }
@@ -223,7 +223,7 @@ macro_rules! shared_param {
 /// Defines an accessor for a key only the Dijkstra era carries.
 macro_rules! dijkstra_param {
     ($name:ident: $type_:ty) => {
-        #[cfg(feature = "unstable")]
+        #[cfg(feature = "dijkstra")]
         pub fn $name(&self) -> ParamRead<$type_> {
             match self {
                 MultiEraParamUpdate::Conway(_) => ParamRead::NoSuchParameter,
@@ -240,12 +240,12 @@ impl MultiEraParamUpdate<'_> {
     pub fn as_conway(&self) -> Option<&conway::ProtocolParamUpdate> {
         match self {
             MultiEraParamUpdate::Conway(x) => Some(x.deref()),
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             MultiEraParamUpdate::Dijkstra(_) => None,
         }
     }
 
-    #[cfg(feature = "unstable")]
+    #[cfg(feature = "dijkstra")]
     pub fn as_dijkstra(&self) -> Option<&dijkstra::ProtocolParamUpdate> {
         match self {
             MultiEraParamUpdate::Dijkstra(x) => Some(x.deref()),
@@ -256,7 +256,7 @@ impl MultiEraParamUpdate<'_> {
     pub fn era(&self) -> Era {
         match self {
             MultiEraParamUpdate::Conway(_) => Era::Conway,
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             MultiEraParamUpdate::Dijkstra(_) => Era::Dijkstra,
         }
     }
@@ -336,7 +336,7 @@ impl MultiEraParamUpdate<'_> {
                         plutus_v4: None,
                     })
             }
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             MultiEraParamUpdate::Dijkstra(x) => {
                 x.cost_models_for_script_languages
                     .as_ref()
@@ -357,7 +357,7 @@ mod testing_proposals {
 
     use crate::testing;
 
-    #[cfg(feature = "unstable")]
+    #[cfg(feature = "dijkstra")]
     pub fn proposal_key48() -> Vec<u8> {
         hex::decode(include_str!(
             "../../test_data/proposal-param-change-key48.hex"
@@ -395,7 +395,7 @@ mod testing_proposals {
         e.into_writer()
     }
 
-    #[cfg(feature = "unstable")]
+    #[cfg(feature = "dijkstra")]
     pub fn dijkstra_tx(proposal: &[u8]) -> Vec<u8> {
         testing::dijkstra_block_tx(
             &testing::body_with_proposal(proposal),
@@ -776,7 +776,7 @@ mod tests {
     }
 }
 
-#[cfg(all(test, feature = "unstable"))]
+#[cfg(all(test, feature = "dijkstra"))]
 mod dijkstra_tests {
     use pallas_codec::{minicbor, utils::Nullable};
     use pallas_primitives::{

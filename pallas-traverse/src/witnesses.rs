@@ -7,7 +7,7 @@ use pallas_primitives::{
     conway,
 };
 
-#[cfg(feature = "unstable")]
+#[cfg(feature = "dijkstra")]
 use pallas_primitives::dijkstra;
 
 use crate::{
@@ -48,12 +48,12 @@ impl<'b> MultiEraNativeScript<'b> {
         Self::AlonzoCompatible(Cow::Owned(KeepRaw::from(script.clone())))
     }
 
-    #[cfg(feature = "unstable")]
+    #[cfg(feature = "dijkstra")]
     pub fn from_dijkstra(script: &'b KeepRaw<'b, dijkstra::NativeScript>) -> Self {
         Self::Dijkstra(Cow::Borrowed(script))
     }
 
-    #[cfg(feature = "unstable")]
+    #[cfg(feature = "dijkstra")]
     pub fn from_decoded_dijkstra(script: &dijkstra::NativeScript) -> Self {
         Self::Dijkstra(Cow::Owned(KeepRaw::from(script.clone())))
     }
@@ -61,12 +61,12 @@ impl<'b> MultiEraNativeScript<'b> {
     pub fn as_alonzo_compatible(&self) -> Option<&alonzo::NativeScript> {
         match self {
             Self::AlonzoCompatible(x) => Some(x.deref().deref()),
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             Self::Dijkstra(_) => None,
         }
     }
 
-    #[cfg(feature = "unstable")]
+    #[cfg(feature = "dijkstra")]
     pub fn as_dijkstra(&self) -> Option<&dijkstra::NativeScript> {
         match self {
             Self::Dijkstra(x) => Some(x.deref().deref()),
@@ -79,7 +79,7 @@ impl<'b> MultiEraNativeScript<'b> {
     pub fn era(&self) -> Era {
         match self {
             Self::AlonzoCompatible(_) => Era::Alonzo,
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             Self::Dijkstra(_) => Era::Dijkstra,
         }
     }
@@ -94,7 +94,7 @@ impl<'b> MultiEraNativeScript<'b> {
                     x.deref().original_hash()
                 }
             }
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             Self::Dijkstra(x) => {
                 if x.raw_cbor().is_empty() {
                     x.deref().deref().compute_hash()
@@ -110,7 +110,7 @@ impl<'b> MultiEraNativeScript<'b> {
             Self::AlonzoCompatible(x) => {
                 pallas_codec::minicbor::to_vec(x.deref()).expect("to_vec is infallible")
             }
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             Self::Dijkstra(x) => {
                 pallas_codec::minicbor::to_vec(x.deref()).expect("to_vec is infallible")
             }
@@ -124,7 +124,7 @@ impl<'b> MultiEraNativeScript<'b> {
             Self::AlonzoCompatible(x) => {
                 shared_clauses!(x.deref().deref(), alonzo, alonzo_compatible_scripts)
             }
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             Self::Dijkstra(x) => shared_clauses!(
                 x.deref().deref(),
                 dijkstra,
@@ -145,7 +145,7 @@ fn alonzo_compatible_scripts<'a>(
         .collect()
 }
 
-#[cfg(feature = "unstable")]
+#[cfg(feature = "dijkstra")]
 fn dijkstra_scripts<'a>(scripts: &[dijkstra::NativeScript]) -> Vec<MultiEraNativeScript<'a>> {
     scripts
         .iter()
@@ -175,14 +175,14 @@ impl<'b> MultiEraTx<'b> {
                 .as_ref()
                 .map(|x| x.as_ref())
                 .unwrap_or(&[]),
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             Self::Dijkstra(x) => x
                 .transaction_witness_set
                 .vkeywitness
                 .as_ref()
                 .map(|x| x.as_ref())
                 .unwrap_or(&[]),
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             Self::DijkstraSub(x, _) => x
                 .transaction_witness_set
                 .vkeywitness
@@ -216,7 +216,7 @@ impl<'b> MultiEraTx<'b> {
                 .flat_map(|x| x.iter())
                 .map(MultiEraNativeScript::from_alonzo_compatible)
                 .collect(),
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             Self::Dijkstra(x) => x
                 .transaction_witness_set
                 .native_script
@@ -224,7 +224,7 @@ impl<'b> MultiEraTx<'b> {
                 .flat_map(|x| x.iter())
                 .map(MultiEraNativeScript::from_dijkstra)
                 .collect(),
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             Self::DijkstraSub(x, _) => x
                 .transaction_witness_set
                 .native_script
@@ -260,7 +260,7 @@ impl<'b> MultiEraTx<'b> {
                 .as_ref()
                 .map(|x| x.as_ref())
                 .unwrap_or(&[]),
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             Self::Dijkstra(..) | Self::DijkstraSub(..) => &[],
         }
     }
@@ -286,14 +286,14 @@ impl<'b> MultiEraTx<'b> {
                 .as_ref()
                 .map(|x| x.as_ref())
                 .unwrap_or(&[]),
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             Self::Dijkstra(x) => x
                 .transaction_witness_set
                 .bootstrap_witness
                 .as_ref()
                 .map(|x| x.as_ref())
                 .unwrap_or(&[]),
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             Self::DijkstraSub(x, _) => x
                 .transaction_witness_set
                 .bootstrap_witness
@@ -324,14 +324,14 @@ impl<'b> MultiEraTx<'b> {
                 .as_ref()
                 .map(|x| x.as_ref())
                 .unwrap_or(&[]),
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             Self::Dijkstra(x) => x
                 .transaction_witness_set
                 .plutus_v1_script
                 .as_ref()
                 .map(|x| x.as_ref())
                 .unwrap_or(&[]),
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             Self::DijkstraSub(x, _) => x
                 .transaction_witness_set
                 .plutus_v1_script
@@ -362,14 +362,14 @@ impl<'b> MultiEraTx<'b> {
                 .as_ref()
                 .map(|x| x.as_ref())
                 .unwrap_or(&[]),
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             Self::Dijkstra(x) => x
                 .transaction_witness_set
                 .plutus_data
                 .as_ref()
                 .map(|x| x.as_ref())
                 .unwrap_or(&[]),
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             Self::DijkstraSub(x, _) => x
                 .transaction_witness_set
                 .plutus_data
@@ -385,9 +385,9 @@ impl<'b> MultiEraTx<'b> {
     /// can supply the datum of an output the sub transaction pays.
     pub fn find_plutus_data(&self, hash: &Hash<32>) -> Option<&KeepRaw<'b, PlutusData>> {
         let data = self.plutus_data().iter();
-        #[cfg(feature = "unstable")]
+        #[cfg(feature = "dijkstra")]
         let mut data = data.chain(self.top_level_plutus_data());
-        #[cfg(not(feature = "unstable"))]
+        #[cfg(not(feature = "dijkstra"))]
         let mut data = data;
 
         data.find(|x| x.original_hash() == *hash)
@@ -395,7 +395,7 @@ impl<'b> MultiEraTx<'b> {
 
     /// Returns the datums of the top level transaction whose body lists this
     /// sub transaction, and none for any other transaction.
-    #[cfg(feature = "unstable")]
+    #[cfg(feature = "dijkstra")]
     pub fn top_level_plutus_data(&self) -> &[KeepRaw<'b, PlutusData>] {
         match self {
             Self::DijkstraSub(_, top) => top.plutus_data.as_slice(),
@@ -435,7 +435,7 @@ impl<'b> MultiEraTx<'b> {
                     .collect(),
                 _ => vec![],
             },
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             Self::Dijkstra(x) => match x.transaction_witness_set.redeemer.as_deref() {
                 Some(x) => x
                     .iter()
@@ -443,7 +443,7 @@ impl<'b> MultiEraTx<'b> {
                     .collect(),
                 None => vec![],
             },
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             Self::DijkstraSub(x, _) => match x.transaction_witness_set.redeemer.as_deref() {
                 Some(x) => x
                     .iter()
@@ -497,14 +497,14 @@ impl<'b> MultiEraTx<'b> {
                 .as_ref()
                 .map(|x| x.as_ref())
                 .unwrap_or(&[]),
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             Self::Dijkstra(x) => x
                 .transaction_witness_set
                 .plutus_v2_script
                 .as_ref()
                 .map(|x| x.as_ref())
                 .unwrap_or(&[]),
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             Self::DijkstraSub(x, _) => x
                 .transaction_witness_set
                 .plutus_v2_script
@@ -525,14 +525,14 @@ impl<'b> MultiEraTx<'b> {
                 .as_ref()
                 .map(|x| x.as_ref())
                 .unwrap_or(&[]),
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             Self::Dijkstra(x) => x
                 .transaction_witness_set
                 .plutus_v3_script
                 .as_ref()
                 .map(|x| x.as_ref())
                 .unwrap_or(&[]),
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             Self::DijkstraSub(x, _) => x
                 .transaction_witness_set
                 .plutus_v3_script
@@ -548,14 +548,14 @@ impl<'b> MultiEraTx<'b> {
             Self::AlonzoCompatible(_, _) => &[],
             Self::Babbage(_) => &[],
             Self::Conway(_) => &[],
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             Self::Dijkstra(x) => x
                 .transaction_witness_set
                 .plutus_v4_script
                 .as_ref()
                 .map(|x| x.as_ref())
                 .unwrap_or(&[]),
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             Self::DijkstraSub(x, _) => x
                 .transaction_witness_set
                 .plutus_v4_script
@@ -811,7 +811,7 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "unstable")]
+    #[cfg(feature = "dijkstra")]
     #[test]
     fn dijkstra_native_scripts_built_in_code_hash_as_cardano_cli() {
         for (script, cardano_cli_output) in scripts_hashed_by_cardano_cli!(dijkstra) {
@@ -842,7 +842,7 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "unstable")]
+    #[cfg(feature = "dijkstra")]
     #[test]
     fn a_dijkstra_native_script_built_in_code_hashes_its_encoding() {
         use pallas_primitives::dijkstra::NativeScript;
@@ -891,7 +891,7 @@ mod tests {
     }
 
     /// Conway decodes the same bytes through the Alonzo type, which has no key 3 or 4.
-    #[cfg(feature = "unstable")]
+    #[cfg(feature = "dijkstra")]
     #[test]
     fn dijkstra_answers_the_auxiliary_plutus_v2_and_v3_scripts_conway_drops() {
         let cbor = testing::dijkstra_block_tx(
@@ -1156,7 +1156,7 @@ mod tests {
     }
 }
 
-#[cfg(all(test, feature = "unstable"))]
+#[cfg(all(test, feature = "dijkstra"))]
 mod dijkstra_tests {
     use super::*;
     use crate::{MultiEraBlock, testing};

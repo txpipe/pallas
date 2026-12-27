@@ -1,4 +1,4 @@
-#![cfg(feature = "unstable")]
+#![cfg(feature = "dijkstra")]
 
 use std::time::Duration;
 

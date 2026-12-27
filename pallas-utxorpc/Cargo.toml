@@ -50,12 +50,14 @@ default = ["u5c-v1alpha-compat"]
 u5c-v1alpha-compat = []
 # Read the Dijkstra era through the accessors that can hold its types and
 # map onto the v1 schema.
-unstable = [
-    "pallas-traverse/unstable",
-    "pallas-primitives/unstable",
-    "pallas-validate/unstable",
+dijkstra = [
+    "pallas-traverse/dijkstra",
+    "pallas-primitives/dijkstra",
+    "pallas-validate/dijkstra",
     "dep:utxorpc-spec-v1",
 ]
+# Compatibility alias for `dijkstra`.
+unstable = ["dijkstra"]
 
 [dev-dependencies]
 hex.workspace = true

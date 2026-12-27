@@ -1,4 +1,4 @@
-#![cfg(feature = "unstable")]
+#![cfg(feature = "dijkstra")]
 
 use pallas_primitives::{
     alonzo::{ExUnitPrices, ExUnits, RationalNumber},

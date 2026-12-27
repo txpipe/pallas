@@ -755,7 +755,7 @@ crate::flat_enum::decode_flat_enum!(ScriptRef<'b>,
     3 => PlutusV3Script(script),
 );
 
-#[cfg(feature = "unstable")]
+#[cfg(feature = "dijkstra")]
 crate::babbage::decode_joined_script_ref!(
     ScriptRef,
     PlutusV1Script,
@@ -843,7 +843,7 @@ mod tests {
         }
     }
 
-    mod unstable_build {
+    mod decoding_forms {
         use super::super::{
             Certificate, DRep, DatumOption, RationalNumber, Relay, StakeCredential,
             TransactionBody, TransactionOutput, Value, Voter,

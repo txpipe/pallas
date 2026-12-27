@@ -19,11 +19,11 @@
 //! The default [`InitiatorBehavior`] only proposes a mainnet v13 handshake, so
 //! this example swaps in a v16-capable version table.
 //!
-//! v16 is only proposed with the `unstable` feature of `pallas-network2`;
+//! v16 is only proposed with the `dijkstra` feature of `pallas-network2`;
 //! without it the peer negotiates at most v15 and no EB is diffused. Run with:
 //!
 //! ```sh
-//! RUST_LOG=info cargo run -p leios-testnet --features pallas-network2/unstable
+//! RUST_LOG=info cargo run -p leios-testnet --features pallas-network2/dijkstra
 //! ```
 
 use std::collections::{HashMap, HashSet};

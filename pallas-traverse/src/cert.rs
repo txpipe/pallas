@@ -1,6 +1,6 @@
 use pallas_primitives::{alonzo, conway};
 
-#[cfg(feature = "unstable")]
+#[cfg(feature = "dijkstra")]
 use pallas_primitives::{Nullable, dijkstra};
 
 use crate::{Era, MultiEraCert, MultiEraCertKind, MultiEraPoolRegistration};
@@ -141,7 +141,7 @@ fn conway_cert_kind(cert: &conway::Certificate) -> MultiEraCertKind<'_> {
 }
 
 /// Reads every certificate the Dijkstra type names.
-#[cfg(feature = "unstable")]
+#[cfg(feature = "dijkstra")]
 fn dijkstra_cert_kind(cert: &dijkstra::Certificate) -> MultiEraCertKind<'_> {
     shared_certs!(cert, dijkstra)
 }
@@ -161,7 +161,7 @@ impl MultiEraCert<'_> {
         }
     }
 
-    #[cfg(feature = "unstable")]
+    #[cfg(feature = "dijkstra")]
     pub fn as_dijkstra(&self) -> Option<&dijkstra::Certificate> {
         match self {
             MultiEraCert::Dijkstra(x) => Some(x),
@@ -176,14 +176,14 @@ impl MultiEraCert<'_> {
             // first era of that group.
             MultiEraCert::AlonzoCompatible(_) => Some(Era::Alonzo),
             MultiEraCert::Conway(_) => Some(Era::Conway),
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             MultiEraCert::Dijkstra(_) => Some(Era::Dijkstra),
         }
     }
 
     /// Returns the BLS key of a Dijkstra pool registration that has one, or
     /// None otherwise.
-    #[cfg(feature = "unstable")]
+    #[cfg(feature = "dijkstra")]
     pub fn bls_key(&self) -> Option<&dijkstra::BlsKey> {
         match self.as_dijkstra()? {
             dijkstra::Certificate::PoolRegistration {
@@ -201,7 +201,7 @@ impl MultiEraCert<'_> {
             MultiEraCert::NotApplicable => None,
             MultiEraCert::AlonzoCompatible(x) => Some(alonzo_cert_kind(x)),
             MultiEraCert::Conway(x) => Some(conway_cert_kind(x)),
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             MultiEraCert::Dijkstra(x) => Some(dijkstra_cert_kind(x)),
         }
     }
@@ -278,7 +278,7 @@ mod tests {
         hex::decode(hex_str).expect("invalid hex")
     }
 
-    #[cfg(feature = "unstable")]
+    #[cfg(feature = "dijkstra")]
     #[test]
     fn every_dijkstra_fixture_certificate_is_readable() {
         let cases = [
@@ -365,7 +365,7 @@ mod tests {
         assert_eq!(with_key, 6, "pool registrations carrying a BLS key");
     }
 
-    #[cfg(feature = "unstable")]
+    #[cfg(feature = "dijkstra")]
     #[test]
     fn a_vote_delegation_certificate_is_read_through_the_multi_era_cert() {
         let cbor = block(include_str!("../../test_data/dijkstra13.block"));
@@ -416,7 +416,7 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "unstable")]
+    #[cfg(feature = "dijkstra")]
     #[test]
     fn a_pool_registration_reads_its_bls_key_through_the_accessor() {
         let key = dijkstra::BlsKey {
@@ -662,7 +662,7 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "unstable")]
+    #[cfg(feature = "dijkstra")]
     #[test]
     fn an_earlier_era_certificate_is_not_read_as_dijkstra() {
         let cbor = block(include_str!("../../test_data/babbage10.block"));
@@ -883,7 +883,7 @@ mod tests {
         MultiEraCert::AlonzoCompatible(Box::new(Cow::Owned(certificate)))
     }
 
-    #[cfg(feature = "unstable")]
+    #[cfg(feature = "dijkstra")]
     fn dijkstra_cert(certificate: dijkstra::Certificate) -> MultiEraCert<'static> {
         MultiEraCert::Dijkstra(Box::new(Cow::Owned(certificate)))
     }

@@ -146,7 +146,7 @@ fn protocol_version_from_pparams(pparams: &MultiEraProtocolParameters) -> Protoc
         MultiEraProtocolParameters::Alonzo(p) => p.protocol_version,
         MultiEraProtocolParameters::Babbage(p) => p.protocol_version,
         MultiEraProtocolParameters::Conway(p) => p.protocol_version,
-        #[cfg(feature = "unstable")]
+        #[cfg(feature = "dijkstra")]
         MultiEraProtocolParameters::Dijkstra(p) => p.protocol_version,
     };
     ProtocolVersion::new(
@@ -165,7 +165,7 @@ fn cost_model_values<'a>(
             Language::PlutusV2 => p.cost_models_for_script_languages.plutus_v2.as_deref(),
             Language::PlutusV3 => p.cost_models_for_script_languages.plutus_v3.as_deref(),
         },
-        #[cfg(feature = "unstable")]
+        #[cfg(feature = "dijkstra")]
         MultiEraProtocolParameters::Dijkstra(p) => match language {
             Language::PlutusV1 => p.cost_models_for_script_languages.plutus_v1.as_deref(),
             Language::PlutusV2 => p.cost_models_for_script_languages.plutus_v2.as_deref(),
@@ -192,7 +192,7 @@ fn budget_from_pparams(pparams: &MultiEraProtocolParameters) -> ExBudget {
         MultiEraProtocolParameters::Alonzo(p) => p.max_tx_ex_units,
         MultiEraProtocolParameters::Babbage(p) => p.max_tx_ex_units,
         MultiEraProtocolParameters::Conway(p) => p.max_tx_ex_units,
-        #[cfg(feature = "unstable")]
+        #[cfg(feature = "dijkstra")]
         MultiEraProtocolParameters::Dijkstra(p) => p.max_tx_ex_units,
         MultiEraProtocolParameters::Byron(_) | MultiEraProtocolParameters::Shelley(_) => {
             return DEFAULT_EX_BUDGET;
