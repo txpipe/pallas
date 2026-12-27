@@ -35,10 +35,11 @@
 //!
 //! # Feature flags
 //!
-//! - `unstable` — exposes APIs that are not yet considered stable and may
-//!   change between minor releases. The Dijkstra era (its tx rejections in
-//!   [`display`]) is behind this flag. Enable it whenever
-//!   `pallas-network/unstable` is on, or this crate does not compile.
+//! - `dijkstra` — renders Dijkstra tx rejections in [`display`]. Enable it
+//!   whenever `pallas-network/dijkstra` is on, or this crate does not compile
+//!   (Cargo turns a feature on for the whole build). Its API may still change
+//!   in a minor release.
+//! - `unstable` — compatibility alias for `dijkstra`.
 //!
 //! # Usage as part of `pallas`
 //!

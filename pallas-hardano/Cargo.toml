@@ -31,5 +31,7 @@ serde_json.workspace = true
 tracing-subscriber = "0.3.17"
 
 [features]
-# Dijkstra era rejections (see `pallas-network/unstable`).
-unstable = ["pallas-network/unstable"]
+# Dijkstra era rejections (see `pallas-network/dijkstra`).
+dijkstra = ["pallas-network/dijkstra"]
+# Compatibility alias for `dijkstra`.
+unstable = ["dijkstra"]

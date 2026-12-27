@@ -3,7 +3,7 @@
 //! Where [`pallas-primitives`] exposes the raw typed CBOR per era, this crate
 //! hides the era split behind `MultiEra*` enums so a single piece of
 //! indexing or analysis code can run against everything from Byron to
-//! Conway, and to Dijkstra with the `unstable` feature.
+//! Conway, and to Dijkstra with the `dijkstra` feature.
 //!
 //! This is the read side of the ledger. For transaction construction see
 //! [`pallas-txbuilder`]; for ledger-rule validation see [`pallas-validate`].
@@ -55,8 +55,11 @@
 //!
 //! # Feature flags
 //!
-//! - `unstable` — exposes APIs that are not yet considered stable and may
-//!   change between minor releases. The Dijkstra era is behind this flag.
+//! - `dijkstra` — adds Dijkstra to the `MultiEra*` types and makes
+//!   `MultiEraHeader` non-exhaustive, so a match over it needs a wildcard arm.
+//!   Its API may still change in a minor release.
+//!   Cargo turns a feature on for the whole build.
+//! - `unstable` — compatibility alias for `dijkstra`.
 //!
 //! # Usage as part of `pallas`
 //!
@@ -79,10 +82,10 @@ use pallas_primitives::{
     RewardAccount, StakeCredential, UnitInterval, VrfKeyhash, alonzo, babbage, byron, conway,
 };
 
-#[cfg(feature = "unstable")]
+#[cfg(feature = "dijkstra")]
 use std::sync::Arc;
 
-#[cfg(feature = "unstable")]
+#[cfg(feature = "dijkstra")]
 use pallas_primitives::dijkstra;
 
 mod support;
@@ -163,7 +166,7 @@ pub enum Era {
     /// Adds CIP-1694 on-chain governance.
     Conway,
     /// Adds inline block transactions, sub transactions and the Leios fields.
-    #[cfg(feature = "unstable")]
+    #[cfg(feature = "dijkstra")]
     Dijkstra,
 }
 
@@ -191,7 +194,7 @@ pub enum Feature {
 
 /// A block header normalized across eras, keeping access to its raw CBOR.
 #[derive(Debug)]
-#[cfg_attr(feature = "unstable", non_exhaustive)]
+#[cfg_attr(feature = "dijkstra", non_exhaustive)]
 pub enum MultiEraHeader<'b> {
     /// Byron epoch-boundary block header.
     EpochBoundary(Cow<'b, KeepRaw<'b, byron::EbbHead>>),
@@ -202,7 +205,7 @@ pub enum MultiEraHeader<'b> {
     /// Byron main block header.
     Byron(Cow<'b, KeepRaw<'b, byron::BlockHead>>),
     /// Dijkstra header.
-    #[cfg(feature = "unstable")]
+    #[cfg(feature = "dijkstra")]
     Dijkstra(Cow<'b, KeepRaw<'b, dijkstra::Header<'b>>>),
 }
 
@@ -221,7 +224,7 @@ pub enum MultiEraBlock<'b> {
     /// Conway block.
     Conway(Box<conway::Block<'b>>),
     /// Dijkstra block.
-    #[cfg(feature = "unstable")]
+    #[cfg(feature = "dijkstra")]
     Dijkstra(Box<dijkstra::Block<'b>>),
 }
 
@@ -238,24 +241,24 @@ pub enum MultiEraTx<'b> {
     /// Conway transaction.
     Conway(Box<Cow<'b, conway::Tx<'b>>>),
     /// Dijkstra transaction, in the block or the mempool form it was read in.
-    #[cfg(feature = "unstable")]
+    #[cfg(feature = "dijkstra")]
     Dijkstra(Box<Cow<'b, dijkstra::Tx<'b>>>),
     /// A Dijkstra sub transaction with the facts it reads from the transaction whose body lists it.
-    #[cfg(feature = "unstable")]
+    #[cfg(feature = "dijkstra")]
     DijkstraSub(
         Box<Cow<'b, dijkstra::SubTransaction<'b>>>,
         Box<TopLevelFacts<'b>>,
     ),
 }
 
-#[cfg(feature = "unstable")]
+#[cfg(feature = "dijkstra")]
 #[derive(Debug, Clone)]
 enum TopLevelPlutusData<'b> {
     Borrowed(&'b [KeepRaw<'b, pallas_primitives::PlutusData>]),
     Shared(Arc<[KeepRaw<'b, pallas_primitives::PlutusData>]>),
 }
 
-#[cfg(feature = "unstable")]
+#[cfg(feature = "dijkstra")]
 impl<'b> TopLevelPlutusData<'b> {
     fn as_slice(&self) -> &[KeepRaw<'b, pallas_primitives::PlutusData>] {
         match self {
@@ -266,7 +269,7 @@ impl<'b> TopLevelPlutusData<'b> {
 }
 
 /// The facts of a Dijkstra top level transaction that each of its sub transactions reads.
-#[cfg(feature = "unstable")]
+#[cfg(feature = "dijkstra")]
 #[derive(Debug, Clone)]
 pub struct TopLevelFacts<'b> {
     success: bool,
@@ -298,7 +301,7 @@ pub enum MultiEraOutput<'b> {
     /// Byron output.
     Byron(Box<Cow<'b, byron::TxOut>>),
     /// Dijkstra output, whose reference script may be PlutusV4.
-    #[cfg(feature = "unstable")]
+    #[cfg(feature = "dijkstra")]
     Dijkstra(Box<Cow<'b, dijkstra::TransactionOutput<'b>>>),
 }
 
@@ -323,7 +326,7 @@ pub enum MultiEraCert<'b> {
     /// Conway-era certificate (adds governance-related variants).
     Conway(Box<Cow<'b, conway::Certificate>>),
     /// Dijkstra certificate, whose pool registration may carry a `bls_key`.
-    #[cfg(feature = "unstable")]
+    #[cfg(feature = "dijkstra")]
     Dijkstra(Box<Cow<'b, dijkstra::Certificate>>),
 }
 
@@ -442,7 +445,7 @@ pub enum MultiEraRedeemer<'b> {
         Box<Cow<'b, conway::RedeemersValue>>,
     ),
     /// Dijkstra redeemer, whose tag space gains `Guarding`.
-    #[cfg(feature = "unstable")]
+    #[cfg(feature = "dijkstra")]
     Dijkstra(
         Box<Cow<'b, dijkstra::RedeemersKey>>,
         Box<Cow<'b, dijkstra::RedeemersValue>>,
@@ -523,7 +526,7 @@ pub enum MultiEraUpdate<'b> {
     /// Conway update.
     Conway(Box<Cow<'b, conway::Update>>),
     /// Dijkstra update, whose parameter update rule adds keys 34 to 48.
-    #[cfg(feature = "unstable")]
+    #[cfg(feature = "dijkstra")]
     Dijkstra(Box<Cow<'b, dijkstra::Update>>),
 }
 
@@ -534,7 +537,7 @@ pub enum MultiEraProposal<'b> {
     /// Conway proposal procedure.
     Conway(Box<Cow<'b, conway::ProposalProcedure>>),
     /// Dijkstra proposal procedure, whose action reaches this era's parameter update.
-    #[cfg(feature = "unstable")]
+    #[cfg(feature = "dijkstra")]
     Dijkstra(Box<Cow<'b, dijkstra::ProposalProcedure>>),
 }
 
@@ -545,7 +548,7 @@ pub enum MultiEraGovAction<'b> {
     /// Conway governance action.
     Conway(Box<Cow<'b, conway::GovAction>>),
     /// Dijkstra governance action, whose parameter change arm carries this era's update.
-    #[cfg(feature = "unstable")]
+    #[cfg(feature = "dijkstra")]
     Dijkstra(Box<Cow<'b, dijkstra::GovAction>>),
 }
 
@@ -603,7 +606,7 @@ pub enum MultiEraParamUpdate<'b> {
     /// Update proposed by a Conway parameter change action.
     Conway(Box<Cow<'b, conway::ProtocolParamUpdate>>),
     /// Update proposed by a Dijkstra parameter change action.
-    #[cfg(feature = "unstable")]
+    #[cfg(feature = "dijkstra")]
     Dijkstra(Box<Cow<'b, dijkstra::ProtocolParamUpdate>>),
 }
 
@@ -640,28 +643,28 @@ pub enum MultiEraSigners<'b> {
     /// Required signers from any Alonzo-compatible or later transaction.
     AlonzoCompatible(&'b alonzo::RequiredSigners),
     /// Dijkstra guards, which admit credentials as well as key hashes.
-    #[cfg(feature = "unstable")]
+    #[cfg(feature = "dijkstra")]
     Dijkstra(&'b dijkstra::Guards),
 }
 
 /// A reference script attached to an output, normalized across eras.
 ///
 /// The Conway variant carries a Babbage or Conway reference script. The
-/// `unstable` build adds a Dijkstra variant, which may be PlutusV4.
+/// `dijkstra` build adds a Dijkstra variant, which may be PlutusV4.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub enum MultiEraScriptRef<'b> {
     /// Reference script from a Babbage or Conway output.
     Conway(Cow<'b, conway::ScriptRef<'b>>),
     /// Reference script from a Dijkstra output, which may be PlutusV4.
-    #[cfg(feature = "unstable")]
+    #[cfg(feature = "dijkstra")]
     Dijkstra(Cow<'b, dijkstra::ScriptRef<'b>>),
 }
 
 /// A native script normalized across eras.
 ///
 /// The `AlonzoCompatible` variant carries the type every era through Conway
-/// shares. The `unstable` build adds a Dijkstra variant with a seventh clause.
+/// shares. The `dijkstra` build adds a Dijkstra variant with a seventh clause.
 ///
 /// Each variant holds a [`KeepRaw`]. A script decoded from a witness set, a
 /// reference script or auxiliary data through
@@ -675,13 +678,13 @@ pub enum MultiEraNativeScript<'b> {
     /// Native script from any era through Conway.
     AlonzoCompatible(Cow<'b, KeepRaw<'b, alonzo::NativeScript>>),
     /// Native script from a Dijkstra transaction, which may require a guard.
-    #[cfg(feature = "unstable")]
+    #[cfg(feature = "dijkstra")]
     Dijkstra(Cow<'b, KeepRaw<'b, dijkstra::NativeScript>>),
 }
 
 /// The clause at the root of a native script, normalized across eras.
 ///
-/// Every era through Conway names at most the first six. The `unstable` build
+/// Every era through Conway names at most the first six. The `dijkstra` build
 /// adds `RequireGuard`, the clause Dijkstra introduces.
 ///
 /// A compound clause reports the scripts it holds in the same era variant as
@@ -704,7 +707,7 @@ pub enum MultiEraNativeClause<'b> {
     /// No slot from this one on satisfies the script.
     InvalidHereafter(u64),
     /// A guard on this credential satisfies the script, a clause new in Dijkstra.
-    #[cfg(feature = "unstable")]
+    #[cfg(feature = "dijkstra")]
     RequireGuard(&'b dijkstra::StakeCredential),
 }
 
@@ -728,7 +731,7 @@ pub enum MultiEraRedeemerTag {
     /// The redeemer authorises a governance proposal.
     Propose,
     /// The redeemer satisfies a guard, a purpose new in Dijkstra.
-    #[cfg(feature = "unstable")]
+    #[cfg(feature = "dijkstra")]
     Guarding,
 }
 
@@ -756,7 +759,7 @@ impl From<conway::RedeemerTag> for MultiEraRedeemerTag {
     }
 }
 
-#[cfg(feature = "unstable")]
+#[cfg(feature = "dijkstra")]
 impl From<dijkstra::RedeemerTag> for MultiEraRedeemerTag {
     fn from(tag: dijkstra::RedeemerTag) -> Self {
         match tag {
@@ -833,24 +836,24 @@ mod attribute_tests {
     const SOURCE_ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/src");
 
     const ALWAYS: &str = "#[non_exhaustive]";
-    const WITH_UNSTABLE: &str = "#[cfg_attr(feature = \"unstable\", non_exhaustive)]";
-    const UNSTABLE_ONLY: &str = "#[cfg(feature = \"unstable\")]";
+    const WITH_DIJKSTRA: &str = "#[cfg_attr(feature = \"dijkstra\", non_exhaustive)]";
+    const DIJKSTRA_ONLY: &str = "#[cfg(feature = \"dijkstra\")]";
 
-    use NonExhaustive::{Always, Never, WithUnstable};
-    use Presence::{EveryBuild, UnstableOnly};
+    use NonExhaustive::{Always, Never, WithDijkstra};
+    use Presence::{DijkstraOnly, EveryBuild};
 
     /// Which builds apply `#[non_exhaustive]` to an enum.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     enum NonExhaustive {
         Never,
-        WithUnstable,
+        WithDijkstra,
         Always,
     }
 
     /// Which builds declare an enum at all.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     enum Presence {
-        UnstableOnly,
+        DijkstraOnly,
         EveryBuild,
     }
 
@@ -860,7 +863,7 @@ mod attribute_tests {
     /// path. A `Never` marking is an enum whose shape v1.4.0 already fixed,
     /// which a caller may match exhaustively until the next major release.
     const PUBLIC_ENUMS: &[(&str, Presence, NonExhaustive)] = &[
-        ("governance::ParamRead", UnstableOnly, Always),
+        ("governance::ParamRead", DijkstraOnly, Always),
         ("lib::Era", EveryBuild, Always),
         ("lib::Error", EveryBuild, Never),
         ("lib::Feature", EveryBuild, Always),
@@ -870,7 +873,7 @@ mod attribute_tests {
         ("lib::MultiEraCertKind", EveryBuild, Always),
         ("lib::MultiEraGovAction", EveryBuild, Always),
         ("lib::MultiEraGovActionKind", EveryBuild, Always),
-        ("lib::MultiEraHeader", EveryBuild, WithUnstable),
+        ("lib::MultiEraHeader", EveryBuild, WithDijkstra),
         ("lib::MultiEraInput", EveryBuild, Always),
         ("lib::MultiEraMeta", EveryBuild, Always),
         ("lib::MultiEraNativeClause", EveryBuild, Always),
@@ -915,13 +918,13 @@ mod attribute_tests {
                     .collect();
                 let marking = if attributes.contains(&ALWAYS) {
                     Always
-                } else if attributes.contains(&WITH_UNSTABLE) {
-                    WithUnstable
+                } else if attributes.contains(&WITH_DIJKSTRA) {
+                    WithDijkstra
                 } else {
                     Never
                 };
-                let presence = if attributes.contains(&UNSTABLE_ONLY) {
-                    UnstableOnly
+                let presence = if attributes.contains(&DIJKSTRA_ONLY) {
+                    DijkstraOnly
                 } else {
                     EveryBuild
                 };
@@ -995,14 +998,14 @@ mod attribute_tests {
                 Always,
             ),
             (
-                "#[cfg_attr(feature = \"unstable\", non_exhaustive)]\npub enum MultiEraThing<'b> {",
+                "#[cfg_attr(feature = \"dijkstra\", non_exhaustive)]\npub enum MultiEraThing<'b> {",
                 EveryBuild,
-                WithUnstable,
+                WithDijkstra,
             ),
             (
-                "/// A thing.\n#[derive(Debug)]\n#[cfg_attr(feature = \"unstable\", non_exhaustive)]\npub enum MultiEraThing<'b> {",
+                "/// A thing.\n#[derive(Debug)]\n#[cfg_attr(feature = \"dijkstra\", non_exhaustive)]\npub enum MultiEraThing<'b> {",
                 EveryBuild,
-                WithUnstable,
+                WithDijkstra,
             ),
             (
                 "#[derive(Debug)]\npub enum MultiEraThing<'b> {",
@@ -1010,13 +1013,13 @@ mod attribute_tests {
                 Never,
             ),
             (
-                "#[cfg(feature = \"unstable\")]\n#[non_exhaustive]\npub enum MultiEraThing<'b> {",
-                UnstableOnly,
+                "#[cfg(feature = \"dijkstra\")]\n#[non_exhaustive]\npub enum MultiEraThing<'b> {",
+                DijkstraOnly,
                 Always,
             ),
             (
-                "#[cfg(feature = \"unstable\")]\npub enum MultiEraThing<'b> {",
-                UnstableOnly,
+                "#[cfg(feature = \"dijkstra\")]\npub enum MultiEraThing<'b> {",
+                DijkstraOnly,
                 Never,
             ),
         ];
@@ -1030,10 +1033,10 @@ mod attribute_tests {
         }
     }
 
-    /// The variants each listed enum has without the `unstable` feature. A
+    /// The variants each listed enum has without the `dijkstra` feature. A
     /// variant added outside the gate makes one of these matches inexhaustive,
     /// so a build without the feature stops compiling.
-    #[cfg(not(feature = "unstable"))]
+    #[cfg(not(feature = "dijkstra"))]
     mod stable_variants {
         macro_rules! variants {
             ($($enum:ident: $path:path => [$($variant:pat),+ $(,)?]),+ $(,)?) => {

@@ -78,14 +78,18 @@ jobs:
         run: cargo test --workspace
       - name: Test blueprint feature
         run: cargo test -p pallas-network -p pallas-network2 --features blueprint
-      - name: Test unstable feature
-        run: cargo test -p pallas-primitives -p pallas-traverse -p pallas-utxorpc -p pallas-network -p pallas-hardano -p pallas-network2 --features unstable
-      - name: Test unstable blueprint feature
-        run: cargo test -p pallas-primitives -p pallas-network2 --features unstable,blueprint
-      - name: Test unstable validate feature
-        run: cargo test -p pallas-validate --features unstable
-      - name: Test unstable phase2 validate feature
-        run: cargo test -p pallas-validate --features unstable,phase2
+      - name: Test dijkstra feature
+        run: cargo test -p pallas -p pallas-primitives -p pallas-traverse -p pallas-utxorpc -p pallas-network -p pallas-hardano -p pallas-network2 --features dijkstra
+      - name: Test dijkstra blueprint feature
+        run: cargo test -p pallas-primitives -p pallas-network2 --features dijkstra,blueprint
+      - name: Test dijkstra validate feature
+        run: cargo test -p pallas-validate --features dijkstra
+      - name: Test dijkstra phase2 validate feature
+        run: cargo test -p pallas-validate --features dijkstra,phase2
+      - name: Check unstable alias
+        run: cargo check -p pallas -p pallas-hardano -p pallas-network -p pallas-network2 -p pallas-primitives -p pallas-traverse -p pallas-utxorpc -p pallas-validate --all-targets --features unstable
+      - name: Test unstable alias
+        run: cargo test -p pallas -p pallas-hardano -p pallas-network -p pallas-network2 -p pallas-primitives -p pallas-traverse -p pallas-utxorpc -p pallas-validate --features unstable
       - name: Test secp256k1 feature
         run: cargo test -p pallas-crypto --features secp256k1
       - name: Test bls12-381 feature

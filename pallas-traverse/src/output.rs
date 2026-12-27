@@ -4,7 +4,7 @@ use pallas_addresses::{Address, ByronAddress, Error as AddressError};
 use pallas_codec::minicbor;
 use pallas_primitives::{alonzo, babbage, byron, conway};
 
-#[cfg(feature = "unstable")]
+#[cfg(feature = "dijkstra")]
 use pallas_primitives::dijkstra;
 
 use crate::{Era, MultiEraOutput, MultiEraPolicyAssets, MultiEraScriptRef, MultiEraValue};
@@ -26,7 +26,7 @@ impl<'b> MultiEraOutput<'b> {
         Self::Conway(Box::new(Cow::Borrowed(output)))
     }
 
-    #[cfg(feature = "unstable")]
+    #[cfg(feature = "dijkstra")]
     pub fn from_dijkstra(output: &'b dijkstra::TransactionOutput<'b>) -> Self {
         Self::Dijkstra(Box::new(Cow::Borrowed(output)))
     }
@@ -51,7 +51,7 @@ impl<'b> MultiEraOutput<'b> {
                     x.datum_option.clone().map(|y| y.unwrap())
                 }
             },
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             MultiEraOutput::Dijkstra(x) => match x.deref().deref() {
                 dijkstra::TransactionOutput::Legacy(x) => {
                     x.datum_hash.map(babbage::DatumOption::Hash)
@@ -81,7 +81,7 @@ impl<'b> MultiEraOutput<'b> {
                     .clone()
                     .map(|x| MultiEraScriptRef::Conway(Cow::Owned(x.unwrap()))),
             },
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             MultiEraOutput::Dijkstra(x) => match x.deref().deref() {
                 dijkstra::TransactionOutput::Legacy(_) => None,
                 dijkstra::TransactionOutput::PostAlonzo(x) => x
@@ -112,7 +112,7 @@ impl<'b> MultiEraOutput<'b> {
                     x.script_ref.clone().map(|x| x.unwrap())
                 }
             },
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             MultiEraOutput::Dijkstra(_) => None,
         }
     }
@@ -131,7 +131,7 @@ impl<'b> MultiEraOutput<'b> {
                 conway::TransactionOutput::Legacy(x) => Address::from_bytes(&x.address),
                 conway::TransactionOutput::PostAlonzo(x) => Address::from_bytes(&x.address),
             },
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             MultiEraOutput::Dijkstra(x) => match x.deref().deref() {
                 dijkstra::TransactionOutput::Legacy(x) => Address::from_bytes(&x.address),
                 dijkstra::TransactionOutput::PostAlonzo(x) => Address::from_bytes(&x.address),
@@ -145,7 +145,7 @@ impl<'b> MultiEraOutput<'b> {
             MultiEraOutput::Babbage(_) => None,
             MultiEraOutput::Byron(_) => None,
             MultiEraOutput::Conway(_) => None,
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             MultiEraOutput::Dijkstra(_) => None,
         }
     }
@@ -156,7 +156,7 @@ impl<'b> MultiEraOutput<'b> {
             MultiEraOutput::Babbage(x) => Some(x),
             MultiEraOutput::Byron(_) => None,
             MultiEraOutput::Conway(_) => None,
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             MultiEraOutput::Dijkstra(_) => None,
         }
     }
@@ -167,7 +167,7 @@ impl<'b> MultiEraOutput<'b> {
             MultiEraOutput::Babbage(_) => None,
             MultiEraOutput::Byron(x) => Some(x),
             MultiEraOutput::Conway(_) => None,
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             MultiEraOutput::Dijkstra(_) => None,
         }
     }
@@ -178,12 +178,12 @@ impl<'b> MultiEraOutput<'b> {
             MultiEraOutput::Babbage(_) => None,
             MultiEraOutput::Byron(_) => None,
             MultiEraOutput::Conway(x) => Some(x),
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             MultiEraOutput::Dijkstra(_) => None,
         }
     }
 
-    #[cfg(feature = "unstable")]
+    #[cfg(feature = "dijkstra")]
     pub fn as_dijkstra(&self) -> Option<&dijkstra::TransactionOutput<'_>> {
         match self {
             MultiEraOutput::AlonzoCompatible(..) => None,
@@ -200,7 +200,7 @@ impl<'b> MultiEraOutput<'b> {
             MultiEraOutput::Babbage(_) => Era::Babbage,
             MultiEraOutput::Conway(_) => Era::Conway,
             MultiEraOutput::Byron(_) => Era::Byron,
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             MultiEraOutput::Dijkstra(_) => Era::Dijkstra,
         }
     }
@@ -212,7 +212,7 @@ impl<'b> MultiEraOutput<'b> {
             Self::Babbage(x) => minicbor::to_vec(x).unwrap(),
             Self::Byron(x) => minicbor::to_vec(x).unwrap(),
             Self::Conway(x) => minicbor::to_vec(x).unwrap(),
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             Self::Dijkstra(x) => minicbor::to_vec(x).unwrap(),
         }
     }
@@ -239,7 +239,7 @@ impl<'b> MultiEraOutput<'b> {
                 let tx = Box::new(Cow::Owned(tx));
                 Ok(Self::Conway(tx))
             }
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             Era::Dijkstra => {
                 let tx = minicbor::decode(cbor)?;
                 let tx = Box::new(Cow::Owned(tx));
@@ -271,7 +271,7 @@ impl<'b> MultiEraOutput<'b> {
                 }
             },
             // `dijkstra::Value` is a re-export of `conway::Value`.
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             MultiEraOutput::Dijkstra(x) => match x.deref().deref() {
                 dijkstra::TransactionOutput::Legacy(x) => {
                     MultiEraValue::AlonzoCompatible(Cow::Borrowed(&x.amount))
@@ -331,7 +331,7 @@ impl<'b> MultiEraOutput<'b> {
                         .collect(),
                 },
             },
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             MultiEraOutput::Dijkstra(x) => match x.deref().deref() {
                 dijkstra::TransactionOutput::Legacy(x) => match &x.amount {
                     babbage::Value::Coin(_) => vec![],

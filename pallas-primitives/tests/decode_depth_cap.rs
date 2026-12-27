@@ -98,7 +98,7 @@ fn native_script_stops_at_the_depth_cap() {
     check_cap::<NativeScript>(SCRIPTS, DROP_STACK);
 }
 
-#[cfg(feature = "unstable")]
+#[cfg(feature = "dijkstra")]
 #[test]
 fn dijkstra_native_script_stops_at_the_depth_cap() {
     check_cap::<pallas_primitives::dijkstra::NativeScript>(SCRIPTS, DROP_STACK);

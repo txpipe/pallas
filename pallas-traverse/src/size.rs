@@ -18,12 +18,12 @@ impl MultiEraTx<'_> {
                 Nullable::Some(x) => x.raw_cbor().len() + 1,
                 _ => 2,
             },
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             MultiEraTx::Dijkstra(x) => match &x.auxiliary_data {
                 Nullable::Some(x) => x.raw_cbor().len() + 1,
                 _ => 2,
             },
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             MultiEraTx::DijkstraSub(x, _) => match &x.auxiliary_data {
                 Nullable::Some(x) => x.raw_cbor().len() + 1,
                 _ => 2,
@@ -37,9 +37,9 @@ impl MultiEraTx<'_> {
             MultiEraTx::Babbage(x) => x.transaction_body.raw_cbor().len(),
             MultiEraTx::Byron(x) => x.transaction.raw_cbor().len(),
             MultiEraTx::Conway(x) => x.transaction_body.raw_cbor().len(),
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             MultiEraTx::Dijkstra(x) => x.transaction_body.raw_cbor().len(),
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             MultiEraTx::DijkstraSub(x, _) => x.sub_transaction_body.raw_cbor().len(),
         }
     }
@@ -50,9 +50,9 @@ impl MultiEraTx<'_> {
             MultiEraTx::Babbage(x) => x.transaction_witness_set.raw_cbor().len(),
             MultiEraTx::Byron(x) => x.witness.raw_cbor().len(),
             MultiEraTx::Conway(x) => x.transaction_witness_set.raw_cbor().len(),
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             MultiEraTx::Dijkstra(x) => x.transaction_witness_set.raw_cbor().len(),
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             MultiEraTx::DijkstraSub(x, _) => x.transaction_witness_set.raw_cbor().len(),
         }
     }
@@ -60,7 +60,7 @@ impl MultiEraTx<'_> {
     pub fn size(&self) -> usize {
         match self {
             MultiEraTx::Byron(_) => self.body_size(),
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             MultiEraTx::Dijkstra(..) | MultiEraTx::DijkstraSub(..) => {
                 self.body_size() + self.witness_set_size() + self.aux_data_size()
             }
@@ -81,7 +81,7 @@ impl MultiEraBlock<'_> {
             MultiEraBlock::EpochBoundary(_) => None,
             MultiEraBlock::Byron(_) => None,
             MultiEraBlock::Conway(x) => Some(x.header.header_body.block_body_size as usize),
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             MultiEraBlock::Dijkstra(x) => Some(x.header.header_body.block_body_size as usize),
         }
     }

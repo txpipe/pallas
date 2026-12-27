@@ -3,7 +3,7 @@ use pallas_codec::minicbor::{Decode, Decoder, Encode, Encoder, decode, encode};
 use pallas_codec::utils::decode_bytes_def_or_indef;
 
 use crate::miniprotocols::localstate::queries_v16::{BigInt, BoundedBytes, Constr, DatumOption};
-#[cfg(feature = "unstable")]
+#[cfg(feature = "dijkstra")]
 use crate::miniprotocols::localtxsubmission::ShelleyBasedEra;
 use crate::miniprotocols::localtxsubmission::primitives::Voter;
 use crate::miniprotocols::localtxsubmission::{
@@ -145,7 +145,7 @@ impl<'b, C> Decode<'b, C> for TxValidationError {
     fn decode(d: &mut Decoder<'b>, ctx: &mut C) -> Result<Self, decode::Error> {
         d.array()?;
         d.array()?;
-        #[cfg(feature = "unstable")]
+        #[cfg(feature = "dijkstra")]
         if d.probe().decode_with::<C, ShelleyBasedEra>(ctx)? == ShelleyBasedEra::Dijkstra {
             let era = d.decode_with(ctx)?;
             let error = d.decode_with(ctx)?;
@@ -169,7 +169,7 @@ impl<C> Encode<C> for TxValidationError {
                 e.encode_with(era, ctx)?;
                 e.encode_with(error, ctx)?;
             }
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             TxValidationError::DijkstraTxValidationError { error, era } => {
                 e.array(2)?;
                 e.encode_with(era, ctx)?;
@@ -993,7 +993,7 @@ mod tests {
             (5, ShelleyBasedEra::Babbage),
             (6, ShelleyBasedEra::Conway),
         ];
-        #[cfg(feature = "unstable")]
+        #[cfg(feature = "dijkstra")]
         eras.push((7, ShelleyBasedEra::Dijkstra));
 
         for (tag, era) in eras {
@@ -1019,7 +1019,7 @@ mod tests {
         }
     }
 
-    #[cfg(not(feature = "unstable"))]
+    #[cfg(not(feature = "dijkstra"))]
     #[test]
     fn dijkstra_rejection_is_refused_without_the_feature() {
         assert!(

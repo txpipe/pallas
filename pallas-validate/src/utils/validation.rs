@@ -16,7 +16,7 @@ pub enum ValidationError {
     #[error("unknown protocol parameters")]
     UnknownProtParams,
 
-    #[cfg(feature = "unstable")]
+    #[cfg(feature = "dijkstra")]
     #[error("unsupported era")]
     UnsupportedEra,
 

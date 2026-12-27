@@ -25,4 +25,6 @@ itertools.workspace = true
 serde.workspace = true
 
 [features]
-unstable = ["pallas-primitives/unstable"]
+dijkstra = ["pallas-primitives/dijkstra"]
+# Compatibility alias for `dijkstra`.
+unstable = ["dijkstra"]

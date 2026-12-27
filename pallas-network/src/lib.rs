@@ -45,9 +45,12 @@
 //!
 //! # Feature flags
 //!
-//! - `unstable` — exposes APIs that are not yet considered stable and may
-//!   change between minor releases. The Dijkstra era (its tx rejections in
-//!   `localtxsubmission`) is behind this flag.
+//! - `dijkstra` — decodes Dijkstra tx rejections (`ShelleyBasedEra::Dijkstra`,
+//!   `TxValidationError::DijkstraTxValidationError`,
+//!   `localtxsubmission::dijkstra`) and adds `queries_v16::dijkstra`. Its API
+//!   may still change in a minor release. Cargo turns a feature on for the
+//!   whole build.
+//! - `unstable` — compatibility alias for `dijkstra`.
 //!
 //! # Usage as part of `pallas`
 //!

@@ -11,6 +11,6 @@ mod server;
 /// CBOR-encoded primitives reported by the local node when a submission is rejected.
 pub mod primitives;
 
-/// Dijkstra-era rejection reasons (unstable).
-#[cfg(feature = "unstable")]
+/// Dijkstra-era rejection reasons.
+#[cfg(feature = "dijkstra")]
 pub mod dijkstra;

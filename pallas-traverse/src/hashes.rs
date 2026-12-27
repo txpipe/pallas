@@ -6,7 +6,7 @@ use pallas_crypto::{
 };
 use pallas_primitives::{alonzo, babbage, byron, conway};
 
-#[cfg(feature = "unstable")]
+#[cfg(feature = "dijkstra")]
 use pallas_primitives::dijkstra;
 
 impl ComputeHash<32> for byron::EbbHead {
@@ -122,7 +122,7 @@ impl OriginalHash<32> for KeepRaw<'_, babbage::Header> {
 }
 
 /// A Dijkstra header hashes the bytes of its body followed by the bytes of its signature.
-#[cfg(feature = "unstable")]
+#[cfg(feature = "dijkstra")]
 impl ComputeHash<32> for dijkstra::Header<'_> {
     fn compute_hash(&self) -> Hash<32> {
         let mut hasher = Hasher::<256>::new();
@@ -133,70 +133,70 @@ impl ComputeHash<32> for dijkstra::Header<'_> {
     }
 }
 
-#[cfg(feature = "unstable")]
+#[cfg(feature = "dijkstra")]
 impl OriginalHash<32> for KeepRaw<'_, dijkstra::Header<'_>> {
     fn original_hash(&self) -> Hash<32> {
         self.compute_hash()
     }
 }
 
-#[cfg(feature = "unstable")]
+#[cfg(feature = "dijkstra")]
 impl ComputeHash<32> for dijkstra::TransactionBody<'_> {
     fn compute_hash(&self) -> Hash<32> {
         Hasher::<256>::hash_cbor(self)
     }
 }
 
-#[cfg(feature = "unstable")]
+#[cfg(feature = "dijkstra")]
 impl OriginalHash<32> for KeepRaw<'_, dijkstra::TransactionBody<'_>> {
     fn original_hash(&self) -> Hash<32> {
         Hasher::<256>::hash(self.raw_cbor())
     }
 }
 
-#[cfg(feature = "unstable")]
+#[cfg(feature = "dijkstra")]
 impl ComputeHash<32> for dijkstra::SubTransactionBody<'_> {
     fn compute_hash(&self) -> Hash<32> {
         Hasher::<256>::hash_cbor(self)
     }
 }
 
-#[cfg(feature = "unstable")]
+#[cfg(feature = "dijkstra")]
 impl OriginalHash<32> for KeepRaw<'_, dijkstra::SubTransactionBody<'_>> {
     fn original_hash(&self) -> Hash<32> {
         Hasher::<256>::hash(self.raw_cbor())
     }
 }
 
-#[cfg(feature = "unstable")]
+#[cfg(feature = "dijkstra")]
 impl ComputeHash<32> for dijkstra::AuxiliaryData {
     fn compute_hash(&self) -> Hash<32> {
         Hasher::<256>::hash_cbor(self)
     }
 }
 
-#[cfg(feature = "unstable")]
+#[cfg(feature = "dijkstra")]
 impl OriginalHash<32> for KeepRaw<'_, dijkstra::AuxiliaryData> {
     fn original_hash(&self) -> Hash<32> {
         Hasher::<256>::hash(self.raw_cbor())
     }
 }
 
-#[cfg(feature = "unstable")]
+#[cfg(feature = "dijkstra")]
 impl ComputeHash<28> for dijkstra::NativeScript {
     fn compute_hash(&self) -> Hash<28> {
         Hasher::<224>::hash_tagged_cbor(self, 0)
     }
 }
 
-#[cfg(feature = "unstable")]
+#[cfg(feature = "dijkstra")]
 impl OriginalHash<28> for KeepRaw<'_, dijkstra::NativeScript> {
     fn original_hash(&self) -> Hash<28> {
         Hasher::<224>::hash_tagged(self.raw_cbor(), 0)
     }
 }
 
-#[cfg(feature = "unstable")]
+#[cfg(feature = "dijkstra")]
 impl OriginalHash<32> for KeepRaw<'_, dijkstra::EndorserBlock> {
     fn original_hash(&self) -> Hash<32> {
         Hasher::<256>::hash(self.raw_cbor())
@@ -362,7 +362,7 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "unstable")]
+    #[cfg(feature = "dijkstra")]
     #[test]
     fn a_dijkstra_native_script_built_in_code_has_no_original_bytes_to_hash() {
         use pallas_primitives::dijkstra;
@@ -377,7 +377,7 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "unstable")]
+    #[cfg(feature = "dijkstra")]
     #[test]
     fn a_read_dijkstra_native_script_hashes_the_bytes_it_arrived_in() {
         let cbor = hex::decode(format!("82019f8200581c{MAINNET_KEY}ff")).unwrap();
@@ -556,7 +556,7 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "unstable")]
+    #[cfg(feature = "dijkstra")]
     #[test]
     fn dijkstra_headers_hash_as_the_node_recorded_them() {
         let headers = [
@@ -585,7 +585,7 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "unstable")]
+    #[cfg(feature = "dijkstra")]
     #[test]
     fn a_leios_header_hash_takes_its_body_bytes_as_read() {
         let raw = hex::decode(include_str!("../../test_data/musashi-9727.header")).unwrap();
@@ -616,7 +616,7 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "unstable")]
+    #[cfg(feature = "dijkstra")]
     #[test]
     fn a_decoded_or_built_dijkstra_header_computes_its_hash() {
         use pallas_codec::utils::KeepRaw;
@@ -646,7 +646,7 @@ mod tests {
     }
 
     /// The header's body size and hash are the producer's, not this crate's encoder.
-    #[cfg(feature = "unstable")]
+    #[cfg(feature = "dijkstra")]
     #[test]
     fn every_dijkstra_block_body_re_encodes_to_what_its_header_names() {
         let fixtures = [
@@ -690,7 +690,7 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "unstable")]
+    #[cfg(feature = "dijkstra")]
     #[test]
     fn the_first_dijkstra_block_names_the_last_conway_one() {
         let conway = hex::decode(include_str!("../../test_data/conway5.block")).unwrap();
@@ -707,7 +707,7 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "unstable")]
+    #[cfg(feature = "dijkstra")]
     #[test]
     fn dijkstra_transaction_ids_match_the_node_utxo_keys() {
         let cases = [
@@ -737,7 +737,7 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "unstable")]
+    #[cfg(feature = "dijkstra")]
     #[test]
     fn dijkstra_auxiliary_data_hashes_as_the_body_declares() {
         let cases = [
@@ -780,7 +780,7 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "unstable")]
+    #[cfg(feature = "dijkstra")]
     #[test]
     fn an_endorser_block_hashes_as_its_announcement_names() {
         let cbor = hex::decode(include_str!("../../test_data/dijkstra-17402.ebbody")).unwrap();

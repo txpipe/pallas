@@ -4,17 +4,17 @@ use std::{borrow::Cow, ops::Deref};
 
 use pallas_primitives::{alonzo, babbage, byron, conway};
 
-#[cfg(feature = "unstable")]
+#[cfg(feature = "dijkstra")]
 use pallas_primitives::dijkstra;
 
-// The second form takes a variant list compiled only with the `unstable`
+// The second form takes a variant list compiled only with the `dijkstra`
 // feature. A variant cannot be gated inside the list itself.
 macro_rules! param_boilerplate {
     ($name:ident: $type_:ty, [$($variant:tt)*]) => {
-        param_boilerplate!($name: $type_, [$($variant)*], unstable []);
+        param_boilerplate!($name: $type_, [$($variant)*], dijkstra []);
     };
 
-    ($name:ident: $type_:ty, [$($variant:tt)*], unstable [$($gated:tt)*]) => {
+    ($name:ident: $type_:ty, [$($variant:tt)*], dijkstra [$($gated:tt)*]) => {
         paste! {
             pub fn [<"first_proposed_" $name>](&self) -> Option<$type_> {
                 #[allow(unreachable_patterns)]
@@ -27,7 +27,7 @@ macro_rules! param_boilerplate {
                             .and_then(|x| x.$name.clone()),
                     )*
                     $(
-                        #[cfg(feature = "unstable")]
+                        #[cfg(feature = "dijkstra")]
                         MultiEraUpdate::$gated(x) => x
                             .proposed_protocol_parameter_updates
                             .values()
@@ -53,7 +53,7 @@ macro_rules! param_boilerplate {
                             .collect::<Vec<_>>(),
                     )*
                     $(
-                        #[cfg(feature = "unstable")]
+                        #[cfg(feature = "dijkstra")]
                         MultiEraUpdate::$gated(x) => x
                             .proposed_protocol_parameter_updates
                             .values()
@@ -77,7 +77,7 @@ pub type ExUnits = alonzo::ExUnits;
 pub type AlonzoCostModels = alonzo::CostModels;
 pub type BabbageCostModels = babbage::CostModels;
 pub type ConwayCostModels = conway::CostModels;
-#[cfg(feature = "unstable")]
+#[cfg(feature = "dijkstra")]
 pub type DijkstraCostModels = dijkstra::CostModels;
 pub type ProtocolVersion = alonzo::ProtocolVersion;
 pub type PoolVotingThresholds = conway::PoolVotingThresholds;
@@ -108,7 +108,7 @@ impl<'b> MultiEraUpdate<'b> {
                 let up = Box::new(Cow::Owned(up));
                 Ok(MultiEraUpdate::Conway(up))
             }
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             Era::Dijkstra => {
                 let up = minicbor::decode(cbor)?;
                 let up = Box::new(Cow::Owned(up));
@@ -124,7 +124,7 @@ impl<'b> MultiEraUpdate<'b> {
             MultiEraUpdate::AlonzoCompatible(x) => minicbor::to_vec(x).unwrap(),
             MultiEraUpdate::Babbage(x) => minicbor::to_vec(x).unwrap(),
             MultiEraUpdate::Byron(a, b) => minicbor::to_vec((a, b)).unwrap(),
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             MultiEraUpdate::Dijkstra(x) => minicbor::to_vec(x).unwrap(),
         }
     }
@@ -145,12 +145,12 @@ impl<'b> MultiEraUpdate<'b> {
         Self::Conway(Box::new(Cow::Borrowed(update)))
     }
 
-    #[cfg(feature = "unstable")]
+    #[cfg(feature = "dijkstra")]
     pub fn from_dijkstra(update: &'b dijkstra::Update) -> Self {
         Self::Dijkstra(Box::new(Cow::Borrowed(update)))
     }
 
-    #[cfg(feature = "unstable")]
+    #[cfg(feature = "dijkstra")]
     pub fn as_dijkstra(&self) -> Option<&dijkstra::Update> {
         match self {
             Self::Dijkstra(x) => Some(x),
@@ -185,7 +185,7 @@ impl<'b> MultiEraUpdate<'b> {
             MultiEraUpdate::AlonzoCompatible(x) => x.epoch,
             MultiEraUpdate::Babbage(x) => x.epoch,
             MultiEraUpdate::Conway(x) => x.epoch,
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             MultiEraUpdate::Dijkstra(x) => x.epoch,
         }
     }
@@ -254,7 +254,7 @@ impl<'b> MultiEraUpdate<'b> {
 
     /// Returns the Dijkstra cost models, which are their own type because the
     /// map gains a named PlutusV4 key at index 3 that Conway folds into unknown.
-    #[cfg(feature = "unstable")]
+    #[cfg(feature = "dijkstra")]
     pub fn dijkstra_first_proposed_cost_models_for_script_languages(
         &self,
     ) -> Option<DijkstraCostModels> {
@@ -316,35 +316,35 @@ impl<'b> MultiEraUpdate<'b> {
 
     param_boilerplate!(max_collateral_inputs: u32, [AlonzoCompatible Babbage]);
 
-    param_boilerplate!(pool_voting_thresholds: PoolVotingThresholds, [Conway], unstable [Dijkstra]);
+    param_boilerplate!(pool_voting_thresholds: PoolVotingThresholds, [Conway], dijkstra [Dijkstra]);
 
-    param_boilerplate!(drep_voting_thresholds: DRepVotingThresholds, [Conway], unstable [Dijkstra]);
+    param_boilerplate!(drep_voting_thresholds: DRepVotingThresholds, [Conway], dijkstra [Dijkstra]);
 
-    param_boilerplate!(min_committee_size: u64, [Conway], unstable [Dijkstra]);
+    param_boilerplate!(min_committee_size: u64, [Conway], dijkstra [Dijkstra]);
 
-    param_boilerplate!(committee_term_limit: u64, [Conway], unstable [Dijkstra]);
+    param_boilerplate!(committee_term_limit: u64, [Conway], dijkstra [Dijkstra]);
 
-    param_boilerplate!(governance_action_validity_period: u64, [Conway], unstable [Dijkstra]);
+    param_boilerplate!(governance_action_validity_period: u64, [Conway], dijkstra [Dijkstra]);
 
-    param_boilerplate!(governance_action_deposit: u64, [Conway], unstable [Dijkstra]);
+    param_boilerplate!(governance_action_deposit: u64, [Conway], dijkstra [Dijkstra]);
 
-    param_boilerplate!(drep_deposit: u64, [Conway], unstable [Dijkstra]);
+    param_boilerplate!(drep_deposit: u64, [Conway], dijkstra [Dijkstra]);
 
-    param_boilerplate!(drep_inactivity_period: u64, [Conway], unstable [Dijkstra]);
+    param_boilerplate!(drep_inactivity_period: u64, [Conway], dijkstra [Dijkstra]);
 
-    param_boilerplate!(minfee_refscript_cost_per_byte: UnitInterval, [Conway], unstable [Dijkstra]);
+    param_boilerplate!(minfee_refscript_cost_per_byte: UnitInterval, [Conway], dijkstra [Dijkstra]);
 
     // -- NEW IN DIJKSTRA
     // the four reference script parameters, keys 34 to 37
-    #[cfg(feature = "unstable")]
-    param_boilerplate!(max_ref_script_size_per_block: u64, [], unstable [Dijkstra]);
+    #[cfg(feature = "dijkstra")]
+    param_boilerplate!(max_ref_script_size_per_block: u64, [], dijkstra [Dijkstra]);
 
-    #[cfg(feature = "unstable")]
-    param_boilerplate!(max_ref_script_size_per_tx: u64, [], unstable [Dijkstra]);
+    #[cfg(feature = "dijkstra")]
+    param_boilerplate!(max_ref_script_size_per_tx: u64, [], dijkstra [Dijkstra]);
 
-    #[cfg(feature = "unstable")]
-    param_boilerplate!(ref_script_cost_stride: u64, [], unstable [Dijkstra]);
+    #[cfg(feature = "dijkstra")]
+    param_boilerplate!(ref_script_cost_stride: u64, [], dijkstra [Dijkstra]);
 
-    #[cfg(feature = "unstable")]
-    param_boilerplate!(ref_script_cost_multiplier: RationalNumber, [], unstable [Dijkstra]);
+    #[cfg(feature = "dijkstra")]
+    param_boilerplate!(ref_script_cost_multiplier: RationalNumber, [], dijkstra [Dijkstra]);
 }

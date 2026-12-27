@@ -377,7 +377,7 @@ pub enum InitiatorCommand {
 }
 
 /// Why a peer's session ended.
-#[cfg(feature = "unstable")]
+#[cfg(feature = "dijkstra")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum DisconnectReason {
@@ -389,7 +389,7 @@ pub enum DisconnectReason {
 
 /// Events emitted by the initiator behavior to external consumers.
 #[derive(Debug)]
-#[cfg_attr(feature = "unstable", non_exhaustive)]
+#[cfg_attr(feature = "dijkstra", non_exhaustive)]
 pub enum InitiatorEvent {
     /// A peer completed the handshake and is ready for mini-protocols.
     PeerInitialized(PeerId, AcceptedVersion),
@@ -414,7 +414,7 @@ pub enum InitiatorEvent {
     /// An EB body or transactions were received via leios-fetch, for the given EB.
     EbFetched(PeerId, proto::EbId, proto::leiosfetch::Response),
     /// A peer's session ended, for the given reason.
-    #[cfg(feature = "unstable")]
+    #[cfg(feature = "dijkstra")]
     PeerDisconnected(PeerId, DisconnectReason),
 }
 
@@ -489,7 +489,7 @@ impl InitiatorBehavior {
         });
     }
 
-    #[cfg(feature = "unstable")]
+    #[cfg(feature = "dijkstra")]
     fn is_live(&self, pid: &PeerId) -> bool {
         self.peers
             .get(pid)
@@ -507,7 +507,7 @@ impl InitiatorBehavior {
     fn on_disconnected(&mut self, pid: &PeerId) {
         tracing::info!("disconnected");
 
-        #[cfg(feature = "unstable")]
+        #[cfg(feature = "dijkstra")]
         let live = self.is_live(pid);
 
         self.peers.entry(pid.clone()).and_modify(|state| {
@@ -518,7 +518,7 @@ impl InitiatorBehavior {
             state.reset();
         });
 
-        #[cfg(feature = "unstable")]
+        #[cfg(feature = "dijkstra")]
         if live {
             self.outbound.push_ready(BehaviorOutput::ExternalEvent(
                 InitiatorEvent::PeerDisconnected(pid.clone(), DisconnectReason::Closed),
@@ -532,7 +532,7 @@ impl InitiatorBehavior {
     fn on_errored(&mut self, pid: &PeerId) {
         tracing::error!("error");
 
-        #[cfg(feature = "unstable")]
+        #[cfg(feature = "dijkstra")]
         let live = self.is_live(pid);
 
         self.peers.entry(pid.clone()).and_modify(|state| {
@@ -542,7 +542,7 @@ impl InitiatorBehavior {
             all_visitors!(self, pid, state, visit_errored);
         });
 
-        #[cfg(feature = "unstable")]
+        #[cfg(feature = "dijkstra")]
         if live {
             self.outbound.push_ready(BehaviorOutput::ExternalEvent(
                 InitiatorEvent::PeerDisconnected(pid.clone(), DisconnectReason::Errored),
@@ -2327,7 +2327,7 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "unstable")]
+    #[cfg(feature = "dijkstra")]
     fn external_events(outputs: &[BehaviorOutput<InitiatorBehavior>]) -> Vec<&InitiatorEvent> {
         outputs
             .iter()
@@ -2338,7 +2338,7 @@ mod tests {
             .collect()
     }
 
-    #[cfg(feature = "unstable")]
+    #[cfg(feature = "dijkstra")]
     fn reasons(
         outputs: &[BehaviorOutput<InitiatorBehavior>],
         pid: &PeerId,
@@ -2352,7 +2352,7 @@ mod tests {
             .collect()
     }
 
-    #[cfg(feature = "unstable")]
+    #[cfg(feature = "dijkstra")]
     #[tokio::test]
     async fn a_close_or_an_error_from_each_live_state_emits_closed_or_errored() {
         tokio::time::pause();
@@ -2408,7 +2408,7 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "unstable")]
+    #[cfg(feature = "dijkstra")]
     #[tokio::test]
     async fn two_sessions_closed_in_turn_emit_closed_twice() {
         tokio::time::pause();
@@ -2431,7 +2431,7 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "unstable")]
+    #[cfg(feature = "dijkstra")]
     #[tokio::test]
     async fn a_demote_then_a_late_error_and_close_emit_only_closed() {
         tokio::time::pause();
@@ -2463,7 +2463,7 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "unstable")]
+    #[cfg(feature = "dijkstra")]
     #[tokio::test]
     async fn an_error_then_a_close_emit_only_errored() {
         tokio::time::pause();
@@ -2488,7 +2488,7 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "unstable")]
+    #[cfg(feature = "dijkstra")]
     #[tokio::test]
     async fn a_close_with_a_range_in_flight_emits_closed_before_the_range_moves() {
         tokio::time::pause();

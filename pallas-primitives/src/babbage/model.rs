@@ -311,7 +311,7 @@ pub struct GenPostAlonzoTransactionOutput<'b, V, S> {
 
     #[n(3)]
     #[cfg_attr(
-        feature = "unstable",
+        feature = "dijkstra",
         cbor(
             decode_with = "decode_script_ref",
             decode_bound = "S: minicbor::Decode<'bytes, Ctx> + DecodeJoined<Ctx>"
@@ -321,13 +321,13 @@ pub struct GenPostAlonzoTransactionOutput<'b, V, S> {
 }
 
 /// A value read from the joined chunks of indefinite length bytes, keeping no borrow of them.
-#[cfg(feature = "unstable")]
+#[cfg(feature = "dijkstra")]
 pub trait DecodeJoined<C>: Sized {
     fn decode_joined(cbor: &[u8], ctx: &mut C) -> Result<Self, minicbor::decode::Error>;
 }
 
 /// Implements `DecodeJoined` for a script reference enum from the names of its Plutus variants.
-#[cfg(feature = "unstable")]
+#[cfg(feature = "dijkstra")]
 macro_rules! decode_joined_script_ref {
     ($name:ident, $($plutus:ident),+) => {
         impl<C> $crate::babbage::DecodeJoined<C> for $name<'_> {
@@ -343,14 +343,14 @@ macro_rules! decode_joined_script_ref {
         }
     };
 }
-#[cfg(feature = "unstable")]
+#[cfg(feature = "dijkstra")]
 pub(crate) use decode_joined_script_ref;
 
-#[cfg(feature = "unstable")]
+#[cfg(feature = "dijkstra")]
 decode_joined_script_ref!(ScriptRef, PlutusV1Script, PlutusV2Script);
 
 /// Decodes an output's script reference, tagged bytes of either length form that hold the script's CBOR.
-#[cfg(feature = "unstable")]
+#[cfg(feature = "dijkstra")]
 fn decode_script_ref<'b, Ctx, S>(
     d: &mut minicbor::Decoder<'b>,
     ctx: &mut Ctx,
@@ -451,20 +451,20 @@ pub enum DatumOption<'b> {
     Data(#[b(0)] CborWrap<KeepRaw<'b, PlutusData>>),
 }
 
-#[cfg(not(feature = "unstable"))]
+#[cfg(not(feature = "dijkstra"))]
 crate::flat_enum::decode_flat_enum!(DatumOption<'b>,
     0 => Hash(hash),
     1 => Data(data),
 );
 
-#[cfg(feature = "unstable")]
+#[cfg(feature = "dijkstra")]
 crate::flat_enum::decode_flat_enum!(DatumOption<'b>,
     0 => Hash(hash),
     1 => Data(data: decode_inline_datum),
 );
 
 /// Decodes inline datum data, tagged bytes of either length form that hold the data's CBOR.
-#[cfg(feature = "unstable")]
+#[cfg(feature = "dijkstra")]
 fn decode_inline_datum<'b, C>(
     d: &mut minicbor::Decoder<'b>,
     ctx: &mut C,
@@ -574,16 +574,16 @@ mod tests {
     }
 
     #[test]
-    fn tag_24_bytes_in_chunks_read_only_in_an_unstable_build() {
+    fn tag_24_bytes_in_chunks_read_only_in_a_dijkstra_build() {
         let address = format!("581d61{}", "11".repeat(28));
         for field in ["03d8185f42820043820180ff", "028201d8185f41184118ff"] {
             let bytes = hex::decode(format!("a300{address}0100{field}")).unwrap();
             let read = minicbor::decode::<super::PostAlonzoTransactionOutput>(&bytes);
-            assert_eq!(read.is_ok(), cfg!(feature = "unstable"), "{field}");
+            assert_eq!(read.is_ok(), cfg!(feature = "dijkstra"), "{field}");
         }
     }
 
-    #[cfg(feature = "unstable")]
+    #[cfg(feature = "dijkstra")]
     #[test]
     fn an_unknown_script_variant_in_a_script_reference_is_an_error() {
         let address = format!("581d61{}", "11".repeat(28));

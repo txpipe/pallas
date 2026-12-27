@@ -5,7 +5,7 @@ use pallas_codec::minicbor::{self, Decode};
 use pallas_codec::utils::KeepRaw;
 use pallas_primitives::{PlutusScript, alonzo};
 
-#[cfg(feature = "unstable")]
+#[cfg(feature = "dijkstra")]
 use pallas_primitives::dijkstra;
 
 use crate::{MultiEraNativeScript, MultiEraTx};
@@ -27,7 +27,7 @@ struct ShelleyMaNativeScripts<S> {
 
 impl MultiEraTx<'_> {
     pub fn aux_plutus_v1_scripts(&self) -> &[alonzo::PlutusScript<1>] {
-        #[cfg(feature = "unstable")]
+        #[cfg(feature = "dijkstra")]
         if let Some(aux_data) = self.dijkstra_aux_data()
             && let dijkstra::AuxiliaryData::PostAlonzo(x) = aux_data.deref()
             && let Some(plutus) = &x.plutus_v1_scripts
@@ -49,7 +49,7 @@ impl MultiEraTx<'_> {
     /// transaction carries, since every earlier era decodes its auxiliary data
     /// through the Alonzo type and that type has no key for them.
     pub fn aux_plutus_v2_scripts(&self) -> &[PlutusScript<2>] {
-        #[cfg(feature = "unstable")]
+        #[cfg(feature = "dijkstra")]
         if let Some(aux_data) = self.dijkstra_aux_data()
             && let dijkstra::AuxiliaryData::PostAlonzo(x) = aux_data.deref()
             && let Some(plutus) = &x.plutus_v2_scripts
@@ -64,7 +64,7 @@ impl MultiEraTx<'_> {
     /// transaction carries, since every earlier era decodes its auxiliary data
     /// through the Alonzo type and that type has no key for them.
     pub fn aux_plutus_v3_scripts(&self) -> &[PlutusScript<3>] {
-        #[cfg(feature = "unstable")]
+        #[cfg(feature = "dijkstra")]
         if let Some(aux_data) = self.dijkstra_aux_data()
             && let dijkstra::AuxiliaryData::PostAlonzo(x) = aux_data.deref()
             && let Some(plutus) = &x.plutus_v3_scripts
@@ -78,7 +78,7 @@ impl MultiEraTx<'_> {
     /// Returns the PlutusV4 scripts in the auxiliary data, or an empty slice for
     /// every era before Dijkstra, whose type is the only one modelling this key.
     pub fn aux_plutus_v4_scripts(&self) -> &[PlutusScript<4>] {
-        #[cfg(feature = "unstable")]
+        #[cfg(feature = "dijkstra")]
         if let Some(aux_data) = self.dijkstra_aux_data()
             && let dijkstra::AuxiliaryData::PostAlonzo(x) = aux_data.deref()
             && let Some(plutus) = &x.plutus_v4_scripts
@@ -91,7 +91,7 @@ impl MultiEraTx<'_> {
 
     /// Returns the decoded native scripts of the auxiliary data, none with bytes of its own.
     fn decoded_aux_native_scripts(&self) -> Vec<MultiEraNativeScript<'_>> {
-        #[cfg(feature = "unstable")]
+        #[cfg(feature = "dijkstra")]
         if let Some(aux_data) = self.dijkstra_aux_data() {
             return match aux_data.deref() {
                 dijkstra::AuxiliaryData::PostAlonzo(x) => x
@@ -143,7 +143,7 @@ impl MultiEraTx<'_> {
     /// was decoded from if the auxiliary data holds its own bytes and with none
     /// otherwise.
     pub fn multi_era_aux_native_scripts_with_bytes(&self) -> Vec<MultiEraNativeScript<'_>> {
-        #[cfg(feature = "unstable")]
+        #[cfg(feature = "dijkstra")]
         if let Some(aux_data) = self.dijkstra_aux_data() {
             let raw = aux_data.raw_cbor();
             let scripts = match aux_data.deref() {

@@ -66,10 +66,19 @@
 //! | `phase2`   | Plutus script validation in [`ledger::validate`]              |
 //! | `network2` | The P2P-first networking stack (`pallas::network2`)           |
 //! | `relaxed`  | Relaxed validation modes across primitives and crypto         |
-//! | `unstable` | Aggregates feature gates that are not yet stable              |
+//! | `dijkstra` | Enables the Dijkstra era across the ledger, interop, and network crates (plus `hardano`; `network2` only when enabled) |
+//! | `unstable` | Compatibility alias for `dijkstra`                            |
 //!
 //! Features are additive: enabling one never removes APIs exposed by another.
-//! [docs.rs](https://docs.rs/pallas) builds with `all-features`.
+//! Cargo turns a feature on for the whole build. The `dijkstra` API may still
+//! change in a minor release; in addition, `pallas-utxorpc`'s `v1` mapper uses
+//! types from a dev version of the UTxO RPC spec, and `pallas-network2` is
+//! experimental. Dijkstra transaction validation is not
+//! included: phase 1 returns `ValidationError::UnsupportedEra` and phase 2
+//! returns `phase2::error::Error::WrongEra()`. Enabling `dijkstra` requires a
+//! wildcard arm when matching `MultiEraHeader` or `pallas-network2`'s
+//! `InitiatorEvent`. [docs.rs](https://docs.rs/pallas) builds with
+//! `all-features`.
 //!
 //! # Minimum Supported Rust Version
 //!

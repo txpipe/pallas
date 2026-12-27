@@ -28,5 +28,7 @@ test-case = "3.3.1"
 json = ["serde_json"]
 default = ["json"]
 relaxed = ["pallas-crypto/relaxed"]
-unstable = []
+dijkstra = []
+# Compatibility alias for `dijkstra`.
+unstable = ["dijkstra"]
 blueprint = []

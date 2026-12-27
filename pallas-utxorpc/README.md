@@ -27,12 +27,22 @@ pallas-utxorpc = { version = "...", default-features = false }
 - `v1beta` — `Mapper` returning `utxorpc_spec::utxorpc::v1beta::cardano::*`,
   including the v1beta-only types (`BootstrapWitness`, `VoterVotes`,
   `VotingProcedure`, `Vote`).
-- `v1`, under the `unstable` feature: `Mapper` returning
+- `v1`, under the `dijkstra` feature: `Mapper` returning
   `pallas_utxorpc::v1::spec::cardano::*`, whose `Tx` has a `TxCommon` with
   the fields it shares with a sub transaction.
 - Crate-root infrastructure (`LedgerContext`, `TxHash`, `TxoIndex`, `TxoRef`,
   `Cbor`, `EraCbor`, `UtxoMap`, `DatumMap`) is shared across versions and
   unaffected by the feature flag.
+
+## Feature flags
+
+- `u5c-v1alpha-compat` *(default)* — re-export `v1alpha::Mapper` and
+  `v1alpha::spec` at the crate root for back-compat with pre-v1beta callers.
+- `dijkstra` — adds the `v1` module and maps Dijkstra through the accessors
+  that can hold its types. Its API may still change in a minor release, and the
+  `v1` mapper's types come from a dev version of the UTxO RPC spec. Cargo turns
+  a feature on for the whole build.
+- `unstable` — compatibility alias for `dijkstra`.
 
 ## Testing
 
@@ -43,7 +53,7 @@ one, `u5c_v1_dijkstra.json`, from a Dijkstra block. To overwrite the
 snapshots with the current mapper output:
 
 ```sh
-REGENERATE_SNAPSHOTS=1 cargo test -p pallas-utxorpc --features unstable
+REGENERATE_SNAPSHOTS=1 cargo test -p pallas-utxorpc --features dijkstra
 ```
 
 When the variable is unset (the normal case), the tests assert against the

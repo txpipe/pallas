@@ -229,7 +229,7 @@ mod tests {
         assert!(!did_send_leios_fetch(&drain_outputs(&mut outbound)));
     }
 
-    #[cfg(feature = "unstable")]
+    #[cfg(feature = "dijkstra")]
     #[test]
     fn housekeeping_sends_leios_fetch_request_on_v16_peer() {
         let mut b = LeiosFetchBehavior::default();

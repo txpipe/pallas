@@ -27,16 +27,18 @@ pallas-network2 = { workspace = true, optional = true }
 
 [features]
 hardano = ["pallas-hardano"]
-unstable = [
+dijkstra = [
   "hardano",
-  "pallas-network/unstable",
-  "pallas-hardano/unstable",
-  "pallas-traverse/unstable",
-  "pallas-primitives/unstable",
-  "pallas-validate/unstable",
-  "pallas-utxorpc/unstable",
-  "pallas-network2?/unstable",
+  "pallas-network/dijkstra",
+  "pallas-hardano/dijkstra",
+  "pallas-traverse/dijkstra",
+  "pallas-primitives/dijkstra",
+  "pallas-validate/dijkstra",
+  "pallas-utxorpc/dijkstra",
+  "pallas-network2?/dijkstra",
 ]
+# Compatibility alias for `dijkstra`.
+unstable = ["dijkstra"]
 
 # pallas-validate feature flags
 phase2 = ["pallas-validate/phase2"]

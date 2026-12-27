@@ -23,3 +23,11 @@ for block in immutable::read_blocks(Path::new("/var/cardano/data/immutable"))? {
   index files. Top-level entry points: `read_blocks`,
   `read_blocks_from_point`, `get_tip`.
 - `display` — pretty-printing helpers for the structures above.
+
+## Feature flags
+
+- `dijkstra` — renders Dijkstra tx rejections in the submit-api JSON. Enable
+  it whenever `pallas-network/dijkstra` is on, or this crate does not compile
+  (Cargo turns a feature on for the whole build). Its API may still change in
+  a minor release.
+- `unstable` — compatibility alias for `dijkstra`.

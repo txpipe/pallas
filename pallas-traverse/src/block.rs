@@ -4,7 +4,7 @@ use pallas_codec::minicbor;
 use pallas_crypto::hash::Hash;
 use pallas_primitives::{alonzo, babbage, byron, conway};
 
-#[cfg(feature = "unstable")]
+#[cfg(feature = "dijkstra")]
 use pallas_primitives::dijkstra;
 
 use crate::{
@@ -70,7 +70,7 @@ impl<'b> MultiEraBlock<'b> {
         Ok(Self::Conway(Box::new(block)))
     }
 
-    #[cfg(feature = "unstable")]
+    #[cfg(feature = "dijkstra")]
     pub fn decode_dijkstra(cbor: &'b [u8]) -> Result<Self, Error> {
         let (_, block): BlockWrapper<dijkstra::Block> =
             minicbor::decode(cbor).map_err(Error::invalid_cbor)?;
@@ -89,7 +89,7 @@ impl<'b> MultiEraBlock<'b> {
                 Era::Alonzo => Self::decode_alonzo(cbor),
                 Era::Babbage => Self::decode_babbage(cbor),
                 Era::Conway => Self::decode_conway(cbor),
-                #[cfg(feature = "unstable")]
+                #[cfg(feature = "dijkstra")]
                 Era::Dijkstra => Self::decode_dijkstra(cbor),
             },
             probe::Outcome::Inconclusive => Err(Error::unknown_cbor(cbor)),
@@ -109,7 +109,7 @@ impl<'b> MultiEraBlock<'b> {
                 MultiEraHeader::BabbageCompatible(Cow::Borrowed(&x.header))
             }
             MultiEraBlock::Conway(x) => MultiEraHeader::BabbageCompatible(Cow::Borrowed(&x.header)),
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             MultiEraBlock::Dijkstra(x) => MultiEraHeader::Dijkstra(Cow::Borrowed(&x.header)),
         }
     }
@@ -126,7 +126,7 @@ impl<'b> MultiEraBlock<'b> {
             MultiEraBlock::Babbage(_) => Era::Babbage,
             MultiEraBlock::Byron(_) => Era::Byron,
             MultiEraBlock::Conway(_) => Era::Conway,
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             MultiEraBlock::Dijkstra(_) => Era::Dijkstra,
         }
     }
@@ -158,7 +158,7 @@ impl<'b> MultiEraBlock<'b> {
                 .into_iter()
                 .map(|x| MultiEraTx::Conway(Box::new(Cow::Owned(x))))
                 .collect(),
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             MultiEraBlock::Dijkstra(x) => support::clone_dijkstra_txs(x)
                 .into_iter()
                 .map(|x| MultiEraTx::Dijkstra(Box::new(Cow::Owned(dijkstra::Tx::from(x)))))
@@ -175,7 +175,7 @@ impl<'b> MultiEraBlock<'b> {
             MultiEraBlock::Babbage(x) => x.transaction_bodies.is_empty(),
             MultiEraBlock::Byron(x) => x.body.tx_payload.is_empty(),
             MultiEraBlock::Conway(x) => x.transaction_bodies.is_empty(),
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             MultiEraBlock::Dijkstra(x) => x.block_body.transactions.is_empty(),
         }
     }
@@ -188,7 +188,7 @@ impl<'b> MultiEraBlock<'b> {
             MultiEraBlock::Babbage(x) => x.transaction_bodies.len(),
             MultiEraBlock::Byron(x) => x.body.tx_payload.len(),
             MultiEraBlock::Conway(x) => x.transaction_bodies.len(),
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             MultiEraBlock::Dijkstra(x) => x.block_body.transactions.len(),
         }
     }
@@ -203,7 +203,7 @@ impl<'b> MultiEraBlock<'b> {
             MultiEraBlock::Conway(x) => !x.auxiliary_data_set.is_empty(),
             // Dijkstra carries auxiliary data inline per transaction, so this asks
             // whether any of them wrote one. A nil slot reads as absent.
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             MultiEraBlock::Dijkstra(x) => x
                 .block_body
                 .transactions
@@ -258,7 +258,7 @@ impl<'b> MultiEraBlock<'b> {
         }
     }
 
-    #[cfg(feature = "unstable")]
+    #[cfg(feature = "dijkstra")]
     pub fn as_dijkstra(&self) -> Option<&dijkstra::Block<'_>> {
         match self {
             MultiEraBlock::Dijkstra(x) => Some(x),
@@ -267,7 +267,7 @@ impl<'b> MultiEraBlock<'b> {
     }
 
     /// The Leios certificate this block body carries. `None` before Dijkstra.
-    #[cfg(feature = "unstable")]
+    #[cfg(feature = "dijkstra")]
     pub fn leios_certificate(&self) -> Option<&dijkstra::LeiosCertificate> {
         match self {
             MultiEraBlock::Dijkstra(x) => match &x.block_body.leios_certificate {
@@ -279,7 +279,7 @@ impl<'b> MultiEraBlock<'b> {
     }
 
     /// The Peras certificate this block body carries. `None` before Dijkstra.
-    #[cfg(feature = "unstable")]
+    #[cfg(feature = "dijkstra")]
     pub fn peras_certificate(&self) -> Option<&dijkstra::PerasCertificate> {
         match self {
             MultiEraBlock::Dijkstra(x) => match &x.block_body.peras_certificate {
@@ -298,7 +298,7 @@ impl<'b> MultiEraBlock<'b> {
             MultiEraBlock::AlonzoCompatible(b, _) => minicbor::to_vec(b).unwrap().len(),
             MultiEraBlock::Babbage(b) => minicbor::to_vec(b).unwrap().len(),
             MultiEraBlock::Conway(b) => minicbor::to_vec(b).unwrap().len(),
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             MultiEraBlock::Dijkstra(b) => minicbor::to_vec(b).unwrap().len(),
         }
     }
@@ -346,13 +346,13 @@ mod tests {
         hex::decode(hex_str).expect("invalid hex")
     }
 
-    #[cfg(not(feature = "unstable"))]
+    #[cfg(not(feature = "dijkstra"))]
     #[test]
     fn a_dijkstra_block_is_refused_without_the_feature() {
         let cbor = dijkstra_block(include_str!("../../test_data/dijkstra1.block"));
 
         let err = MultiEraBlock::decode(&cbor)
-            .expect_err("a Dijkstra block must not decode without the unstable feature");
+            .expect_err("a Dijkstra block must not decode without the dijkstra feature");
 
         assert!(
             matches!(err, Error::UnknownCbor(_)),
@@ -360,7 +360,7 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "unstable")]
+    #[cfg(feature = "dijkstra")]
     #[test]
     fn dijkstra_block_decodes_as_dijkstra() {
         let cbor = dijkstra_block(include_str!("../../test_data/dijkstra1.block"));
@@ -380,7 +380,7 @@ mod tests {
         assert!(block.peras_certificate().is_none());
     }
 
-    #[cfg(feature = "unstable")]
+    #[cfg(feature = "dijkstra")]
     #[test]
     fn the_block_before_the_fork_is_conway() {
         let cbor = dijkstra_block(include_str!("../../test_data/conway5.block"));
@@ -399,7 +399,7 @@ mod tests {
         assert!(block.leios_certificate().is_none());
     }
 
-    #[cfg(feature = "unstable")]
+    #[cfg(feature = "dijkstra")]
     fn hand_built_block(leios: bool, peras: bool, valid: bool) -> Vec<u8> {
         let cbor = dijkstra_block(include_str!("../../test_data/dijkstra3.block"));
         let (_, mut block): (u16, dijkstra::Block) =
@@ -427,7 +427,7 @@ mod tests {
         minicbor::to_vec((8u16, &block)).expect("to_vec is infallible")
     }
 
-    #[cfg(feature = "unstable")]
+    #[cfg(feature = "dijkstra")]
     #[test]
     fn a_block_body_that_carries_certificates_reports_them() {
         let cbor = hand_built_block(true, true, false);
@@ -455,7 +455,7 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "unstable")]
+    #[cfg(feature = "dijkstra")]
     #[test]
     fn a_block_body_that_carries_no_certificates_reports_none() {
         let cbor = hand_built_block(false, false, true);
@@ -468,7 +468,7 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "unstable")]
+    #[cfg(feature = "dijkstra")]
     #[test]
     fn a_block_that_carries_a_leios_certificate_reports_it() {
         let cbor = dijkstra_block(include_str!("../../test_data/dijkstra8.block"));
@@ -506,7 +506,7 @@ mod tests {
         assert!(plain.leios_certificate().is_none());
     }
 
-    #[cfg(feature = "unstable")]
+    #[cfg(feature = "dijkstra")]
     #[test]
     fn a_certifying_block_from_local_chain_sync_carries_the_certified_transactions() {
         let cbor = dijkstra_block(include_str!(
@@ -542,7 +542,7 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "unstable")]
+    #[cfg(feature = "dijkstra")]
     #[test]
     fn auxiliary_data_is_reported_only_where_a_block_carries_it() {
         let with = dijkstra_block(include_str!("../../test_data/dijkstra4.block"));
@@ -561,7 +561,7 @@ mod tests {
         assert!(meta.collect::<Vec<_>>().is_empty());
     }
 
-    #[cfg(feature = "unstable")]
+    #[cfg(feature = "dijkstra")]
     #[test]
     fn dijkstra_outputs_carry_an_address_and_a_value() {
         let cases = [
@@ -608,7 +608,7 @@ mod tests {
         assert_eq!(seen, 46, "the fixtures hold forty six Dijkstra outputs");
     }
 
-    #[cfg(feature = "unstable")]
+    #[cfg(feature = "dijkstra")]
     #[test]
     fn a_map_form_output_is_read_through_the_multi_era_accessors() {
         use pallas_primitives::dijkstra::TransactionOutput;
@@ -651,7 +651,7 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "unstable")]
+    #[cfg(feature = "dijkstra")]
     #[test]
     fn dijkstra_blocks_yield_their_transactions() {
         let cases = [
@@ -680,7 +680,7 @@ mod tests {
         assert_eq!(seen, 8);
     }
 
-    #[cfg(feature = "unstable")]
+    #[cfg(feature = "dijkstra")]
     #[test]
     fn a_plain_dijkstra_block_reports_no_redeemers_or_withdrawals() {
         let cbor = dijkstra_block(include_str!("../../test_data/dijkstra3.block"));
@@ -697,7 +697,7 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "unstable")]
+    #[cfg(feature = "dijkstra")]
     #[test]
     fn the_same_accessors_find_what_is_there() {
         let cbor = dijkstra_block(include_str!("../../test_data/dijkstra2.block"));

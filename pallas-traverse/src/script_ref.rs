@@ -4,7 +4,7 @@ use pallas_codec::minicbor;
 use pallas_crypto::hash::Hash;
 use pallas_primitives::conway;
 
-#[cfg(feature = "unstable")]
+#[cfg(feature = "dijkstra")]
 use pallas_primitives::dijkstra;
 
 use crate::{ComputeHash as _, Era, MultiEraNativeScript, MultiEraScriptRef, OriginalHash as _};
@@ -15,7 +15,7 @@ impl<'b> MultiEraScriptRef<'b> {
         Self::Conway(Cow::Borrowed(script))
     }
 
-    #[cfg(feature = "unstable")]
+    #[cfg(feature = "dijkstra")]
     pub fn from_dijkstra(script: &'b dijkstra::ScriptRef<'b>) -> Self {
         Self::Dijkstra(Cow::Borrowed(script))
     }
@@ -23,12 +23,12 @@ impl<'b> MultiEraScriptRef<'b> {
     pub fn as_conway(&self) -> Option<&conway::ScriptRef<'b>> {
         match self {
             Self::Conway(x) => Some(x),
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             Self::Dijkstra(_) => None,
         }
     }
 
-    #[cfg(feature = "unstable")]
+    #[cfg(feature = "dijkstra")]
     pub fn as_dijkstra(&self) -> Option<&dijkstra::ScriptRef<'b>> {
         match self {
             Self::Dijkstra(x) => Some(x),
@@ -41,7 +41,7 @@ impl<'b> MultiEraScriptRef<'b> {
     pub fn era(&self) -> Era {
         match self {
             Self::Conway(_) => Era::Conway,
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             Self::Dijkstra(_) => Era::Dijkstra,
         }
     }
@@ -54,7 +54,7 @@ impl<'b> MultiEraScriptRef<'b> {
                 conway::ScriptRef::PlutusV2Script(_) => ScriptLanguage::PlutusV2,
                 conway::ScriptRef::PlutusV3Script(_) => ScriptLanguage::PlutusV3,
             },
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             Self::Dijkstra(x) => match x.deref() {
                 dijkstra::ScriptRef::NativeScript(_) => ScriptLanguage::Native,
                 dijkstra::ScriptRef::PlutusV1Script(_) => ScriptLanguage::PlutusV1,
@@ -73,7 +73,7 @@ impl<'b> MultiEraScriptRef<'b> {
                 }
                 _ => None,
             },
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             Self::Dijkstra(x) => match x.deref() {
                 dijkstra::ScriptRef::NativeScript(s) => {
                     Some(MultiEraNativeScript::from_dijkstra(s))
@@ -91,7 +91,7 @@ impl<'b> MultiEraScriptRef<'b> {
                 conway::ScriptRef::PlutusV2Script(s) => Some(s.0.as_ref()),
                 conway::ScriptRef::PlutusV3Script(s) => Some(s.0.as_ref()),
             },
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             Self::Dijkstra(x) => match x.deref() {
                 dijkstra::ScriptRef::NativeScript(_) => None,
                 dijkstra::ScriptRef::PlutusV1Script(s) => Some(s.0.as_ref()),
@@ -113,7 +113,7 @@ impl<'b> MultiEraScriptRef<'b> {
                 conway::ScriptRef::PlutusV2Script(s) => s.compute_hash(),
                 conway::ScriptRef::PlutusV3Script(s) => s.compute_hash(),
             },
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             Self::Dijkstra(x) => match x.deref() {
                 dijkstra::ScriptRef::NativeScript(s) => {
                     MultiEraNativeScript::from_dijkstra(s).hash()
@@ -130,7 +130,7 @@ impl<'b> MultiEraScriptRef<'b> {
     pub fn encode(&self) -> Vec<u8> {
         match self {
             Self::Conway(x) => minicbor::to_vec(x).expect("to_vec is infallible"),
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             Self::Dijkstra(x) => minicbor::to_vec(x).expect("to_vec is infallible"),
         }
     }
@@ -139,7 +139,7 @@ impl<'b> MultiEraScriptRef<'b> {
     /// because variants 0 through 3 are identical and only Dijkstra admits 4.
     pub fn decode(era: Era, cbor: &'b [u8]) -> Result<Self, minicbor::decode::Error> {
         match era {
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             Era::Dijkstra => Ok(Self::Dijkstra(Cow::Owned(minicbor::decode(cbor)?))),
             Era::Babbage | Era::Conway => Ok(Self::Conway(Cow::Owned(minicbor::decode(cbor)?))),
             Era::Byron | Era::Shelley | Era::Allegra | Era::Mary | Era::Alonzo => Err(
@@ -157,7 +157,7 @@ pub enum ScriptLanguage {
     PlutusV2,
     PlutusV3,
     /// Plutus V4, new in Dijkstra.
-    #[cfg(feature = "unstable")]
+    #[cfg(feature = "dijkstra")]
     PlutusV4,
 }
 
@@ -169,7 +169,7 @@ impl ScriptLanguage {
             Self::PlutusV1 => 1,
             Self::PlutusV2 => 2,
             Self::PlutusV3 => 3,
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             Self::PlutusV4 => 4,
         }
     }
@@ -328,7 +328,7 @@ mod tests {
     }
 }
 
-#[cfg(all(test, feature = "unstable"))]
+#[cfg(all(test, feature = "dijkstra"))]
 mod dijkstra_tests {
     use super::*;
     use crate::{MultiEraTx, testing};

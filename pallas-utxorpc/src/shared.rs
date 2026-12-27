@@ -113,7 +113,7 @@ macro_rules! impl_cardano_mapper_shared {
             NOfK(i64),
             InvalidBefore(u64),
             InvalidHereafter(u64),
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             RequireGuard(&'a pallas_primitives::StakeCredential),
         }
 
@@ -143,7 +143,7 @@ macro_rules! impl_cardano_mapper_shared {
                     MultiEraRedeemerTag::Reward => u5c::RedeemerPurpose::Reward,
                     MultiEraRedeemerTag::Vote => u5c::RedeemerPurpose::Vote,
                     MultiEraRedeemerTag::Propose => u5c::RedeemerPurpose::Propose,
-                    #[cfg(feature = "unstable")]
+                    #[cfg(feature = "dijkstra")]
                     MultiEraRedeemerTag::Guarding => guarding_purpose(),
                     _ => unimplemented!("map_redeemer has no arm for this purpose"),
                 }
@@ -259,7 +259,7 @@ macro_rules! impl_cardano_mapper_shared {
                 })
             }
 
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             fn map_dijkstra_native_script(
                 x: &pallas_primitives::dijkstra::NativeScript,
             ) -> u5c::NativeScript {
@@ -310,7 +310,7 @@ macro_rules! impl_cardano_mapper_shared {
                     NativeClause::InvalidHereafter(s) => {
                         u5c::native_script::NativeScript::InvalidHereafter(s)
                     }
-                    #[cfg(feature = "unstable")]
+                    #[cfg(feature = "dijkstra")]
                     NativeClause::RequireGuard(x) => {
                         return u5c::NativeScript {
                             native_script: native_script_guard(x),
@@ -343,7 +343,7 @@ macro_rules! impl_cardano_mapper_shared {
                     (ScriptLanguage::PlutusV3, _, Some(bytes)) => {
                         u5c::script::Script::PlutusV3(bytes.to_vec().into())
                     }
-                    #[cfg(feature = "unstable")]
+                    #[cfg(feature = "dijkstra")]
                     (ScriptLanguage::PlutusV4, _, Some(bytes)) => {
                         u5c::script::Script::PlutusV4(bytes.to_vec().into())
                     }
@@ -422,7 +422,7 @@ macro_rules! impl_cardano_mapper_shared {
 
                 match x {
                     MultiEraNativeScript::AlonzoCompatible(x) => Self::map_native_script(x),
-                    #[cfg(feature = "unstable")]
+                    #[cfg(feature = "dijkstra")]
                     MultiEraNativeScript::Dijkstra(x) => Self::map_dijkstra_native_script(x),
                     _ => unimplemented!("collect_all_scripts has no arm for this native script"),
                 }
@@ -863,9 +863,9 @@ macro_rules! impl_cardano_mapper_shared {
             use pallas_primitives::{alonzo, conway};
             use pretty_assertions::assert_eq;
 
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             use pallas_primitives::dijkstra;
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             use pallas_traverse::{Era, MultiEraBlock, MultiEraNativeScript, MultiEraTx};
 
             #[derive(Clone)]
@@ -931,7 +931,7 @@ macro_rules! impl_cardano_mapper_shared {
             }
 
             #[test]
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             fn every_dijkstra_block_fixture_maps_every_transaction() {
                 let mapper = Mapper::new(NoLedger);
                 let mut mapped_txs = 0;
@@ -959,7 +959,7 @@ macro_rules! impl_cardano_mapper_shared {
             }
 
             #[test]
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             fn a_dijkstra_reference_script_maps_to_the_field_of_its_language() {
                 let cbor = fixture("dijkstra-scripts.tx");
                 let tx = MultiEraTx::decode_for_era(Era::Dijkstra, &cbor).expect("the fixture decodes");
@@ -974,7 +974,7 @@ macro_rules! impl_cardano_mapper_shared {
             }
 
             #[test]
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             fn a_dijkstra_transaction_and_its_sub_transaction_map_their_auxiliary_plutus_scripts() {
                 use $crate::testing::{
                     AUX_PLUTUS_SCRIPTS, SUB_AUX_PLUTUS_SCRIPTS, dijkstra_tx_with_aux_plutus_scripts,
@@ -1002,7 +1002,7 @@ macro_rules! impl_cardano_mapper_shared {
             }
 
             #[test]
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             fn a_dijkstra_transaction_without_auxiliary_data_maps_no_auxiliary_script() {
                 let cbor = fixture("dijkstra-subtx.tx");
                 let tx = MultiEraTx::decode_for_era(Era::Dijkstra, &cbor)
@@ -1019,7 +1019,7 @@ macro_rules! impl_cardano_mapper_shared {
             }
 
             #[test]
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             fn a_dijkstra_native_script_maps_as_the_same_alonzo_script_does() {
                 let alonzo = alonzo::NativeScript::ScriptNOfK(
                     2,
@@ -1058,10 +1058,10 @@ macro_rules! impl_cardano_mapper_shared {
             use super::*;
 
             use super::cert_tests::{bigint, key_credential, script_credential, NoLedger};
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             use super::script_tests::fixture;
             use pallas_primitives::conway;
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             use pallas_traverse::{Era, MultiEraTx};
             use pretty_assertions::assert_eq;
             use std::collections::BTreeMap;
@@ -1203,7 +1203,7 @@ macro_rules! impl_cardano_mapper_shared {
             }
 
             /// The proposals of a Dijkstra transaction fixture, mapped.
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             pub(super) fn mapped_proposals(name: &str) -> Vec<u5c::GovernanceActionProposal> {
                 let cbor = fixture(name);
                 let tx = MultiEraTx::decode_for_era(Era::Dijkstra, &cbor)
@@ -1212,7 +1212,7 @@ macro_rules! impl_cardano_mapper_shared {
             }
 
             #[test]
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             fn a_dijkstra_proposal_maps_its_deposit_account_action_and_anchor() {
                 let proposals = mapped_proposals("dijkstra-param-change.tx");
                 assert_eq!(proposals.len(), 1, "the fixture carries one proposal");
@@ -1442,7 +1442,7 @@ macro_rules! impl_cardano_mapper_shared {
             }
 
             #[test]
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             fn a_dijkstra_update_maps_its_plutus_v4_cost_model() {
                 let cbor = [0xa1, 0x12, 0xa1, 0x03, 0x82, 0x07, 0x08];
                 let update = pallas_codec::minicbor::decode(&cbor).unwrap();
@@ -1474,7 +1474,7 @@ macro_rules! impl_cardano_mapper_shared {
                 redeemer: Option<u5c::Redeemer>,
             ) -> Option<u5c::Certificate> {
                 let certificate = self.map_cert_kind(&x.kind()?);
-                #[cfg(feature = "unstable")]
+                #[cfg(feature = "dijkstra")]
                 let certificate = with_pool_bls_key(certificate, x.bls_key());
                 Some(u5c::Certificate {
                     certificate,
@@ -2411,7 +2411,7 @@ macro_rules! impl_cardano_mapper_shared {
             }
 
             /// The PlutusV4 scripts of a Dijkstra transaction, then of each of its sub transactions.
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             fn plutus_v4_witness_scripts(fixture: &str) -> Vec<Vec<Vec<u8>>> {
                 let cbor = fixture_cbor(fixture);
                 let tx = MultiEraTx::decode_for_era(Era::Dijkstra, &cbor).unwrap();
@@ -2423,7 +2423,7 @@ macro_rules! impl_cardano_mapper_shared {
                     .collect()
             }
 
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             #[test]
             fn a_dijkstra_transaction_maps_its_plutus_v4_witness_script() {
                 assert_eq!(
@@ -2432,7 +2432,7 @@ macro_rules! impl_cardano_mapper_shared {
                 );
             }
 
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             #[test]
             fn a_dijkstra_sub_transaction_maps_its_plutus_v4_witness_script() {
                 assert_eq!(
@@ -2652,7 +2652,7 @@ macro_rules! impl_cardano_mapper_shared {
                         .into(),
                         ..Default::default()
                     },
-                    #[cfg(feature = "unstable")]
+                    #[cfg(feature = "dijkstra")]
                     #[allow(clippy::needless_update)]
                     MultiEraProtocolParameters::Dijkstra(params) => u5c::PParams {
                         max_tx_size: params.max_transaction_size.into(),
@@ -2828,9 +2828,9 @@ macro_rules! impl_cardano_mapper_shared {
             };
             use pretty_assertions::assert_eq;
 
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             use pallas_primitives::dijkstra;
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             use pallas_validate::utils::DijkstraProtParams;
 
             #[derive(Clone)]
@@ -3035,7 +3035,7 @@ macro_rules! impl_cardano_mapper_shared {
                 }
             }
 
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             pub(super) fn dijkstra_param_set() -> DijkstraProtParams {
                 DijkstraProtParams {
                     system_start: "2026-10-18T00:00:00Z".parse().unwrap(),
@@ -3160,7 +3160,7 @@ macro_rules! impl_cardano_mapper_shared {
             }
 
             #[test]
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             #[allow(clippy::needless_update)]
             fn a_dijkstra_parameter_set_maps_the_parameters_every_schema_names() {
                 let params = dijkstra_param_set();
@@ -3444,7 +3444,7 @@ macro_rules! impl_cardano_mapper_shared {
             }
 
             #[test]
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             fn a_withdrawal_maps_its_reward_account_and_coin() {
                 use $crate::testing::{KEY_REWARD_ACCOUNT, conway_tx_with_body_entries};
 

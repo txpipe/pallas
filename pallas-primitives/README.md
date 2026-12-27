@@ -26,7 +26,8 @@ for input in tx.transaction_body.inputs.iter() {
 
 - `byron`, `alonzo`, `babbage`, `conway` — one module per era, each
   exposing the era's `Block`, `Tx`, `TransactionInput`, `TransactionOutput`,
-  `Value`, `Certificate`, `Metadata`, witness sets, and so on.
+  `Value`, `Certificate`, `Metadata`, witness sets, and so on. A fifth
+  module, `dijkstra`, covers the Dijkstra era behind the `dijkstra` feature.
 - `plutus_data` — re-exported `PlutusData`, `BigInt`, and helpers shared
   across eras.
 - `framework` — common type aliases and codec primitives (`AddrKeyhash`,
@@ -34,6 +35,15 @@ for input in tx.transaction_body.inputs.iter() {
   `TransactionInput`, `ExUnits`, `PlutusScript<V>`, …).
 - Re-exports from `pallas-codec` (`Bytes`, `KeepRaw`, `KeyValuePairs`,
   `NonEmptySet`, `Set`, `Nullable`, …) and `pallas-crypto` (`Hash`).
+
+## Feature flags
+
+- `json` *(default)* — enables `serde_json` support.
+- `relaxed` — relaxes some validation invariants applied during decoding;
+  useful for round-tripping non-canonical historical artifacts.
+- `dijkstra` — adds the `dijkstra` module. Its API may still change in a
+  minor release. Cargo turns a feature on for the whole build.
+- `unstable` — compatibility alias for `dijkstra`.
 
 ## Decode depth limit
 

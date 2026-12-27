@@ -272,7 +272,7 @@ macro_rules! impl_native_script {
     };
 }
 
-#[cfg(feature = "unstable")]
+#[cfg(feature = "dijkstra")]
 pub(crate) use impl_native_script;
 
 impl_native_script!(Script);
@@ -332,7 +332,7 @@ mod tests {
         assert_distinct_clones::<super::Script>(&shelley_scripts());
     }
 
-    #[cfg(feature = "unstable")]
+    #[cfg(feature = "dijkstra")]
     #[test]
     fn each_dijkstra_script_equals_its_clone_and_no_other() {
         let guards = [

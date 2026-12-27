@@ -23,7 +23,7 @@ Library crates:
 | `pallas-network2` | experimental P2P-first rewrite of the networking stack, intended to replace `pallas-network` once mature |
 | `pallas-configs` | parse the Haskell node's genesis files |
 | `pallas-hardano` | read artifacts of the Haskell node, such as its immutable chunks |
-| `pallas-utxorpc` | map Pallas ledger types onto the UTxO RPC schema, `v1alpha`, `v1beta`, and `v1` under `unstable` |
+| `pallas-utxorpc` | map Pallas ledger types onto the UTxO RPC schema, `v1alpha`, `v1beta`, and `v1` under `dijkstra` |
 
 Example crates, in the workspace too. Run one with `cargo run -p <package>`:
 
@@ -78,10 +78,12 @@ Feature runs:
 
 ```sh
 cargo test -p pallas-network -p pallas-network2 --features blueprint
-cargo test -p pallas-primitives -p pallas-traverse -p pallas-utxorpc -p pallas-network -p pallas-hardano -p pallas-network2 --features unstable
-cargo test -p pallas-primitives -p pallas-network2 --features unstable,blueprint
-cargo test -p pallas-validate --features unstable
-cargo test -p pallas-validate --features unstable,phase2
+cargo test -p pallas -p pallas-primitives -p pallas-traverse -p pallas-utxorpc -p pallas-network -p pallas-hardano -p pallas-network2 --features dijkstra
+cargo test -p pallas-primitives -p pallas-network2 --features dijkstra,blueprint
+cargo test -p pallas-validate --features dijkstra
+cargo test -p pallas-validate --features dijkstra,phase2
+cargo check -p pallas -p pallas-hardano -p pallas-network -p pallas-network2 -p pallas-primitives -p pallas-traverse -p pallas-utxorpc -p pallas-validate --all-targets --features unstable
+cargo test -p pallas -p pallas-hardano -p pallas-network -p pallas-network2 -p pallas-primitives -p pallas-traverse -p pallas-utxorpc -p pallas-validate --features unstable
 cargo check --workspace --all-targets --no-default-features
 cargo check --workspace --all-targets --all-features
 ```
@@ -123,7 +125,9 @@ same, in every published crate. A `!` in the commit title records a break, it do
 
 What this doesn't cover:
 
-- Anything behind the `unstable` feature, including the Dijkstra era.
+- Anything behind the `dijkstra` feature (and its `unstable` alias): its API may still change in
+  a minor release. The `pallas-utxorpc` `v1` mapper's types come from a dev version of the UTxO
+  RPC spec.
 - `pallas-network2`, which is experimental: its public API may change in any release until it
   replaces `pallas-network`. CI leaves it out of both compatibility checks.
 - `pallas-plutus`, which is experimental: its public API may change in any release. CI leaves it
@@ -163,9 +167,8 @@ cargo +nightly public-api -p <crate> diff --deny=changed --deny=removed origin/m
 Depend on the umbrella crate, `cargo add pallas`, or on individual crates. `README.md` has the module
 tree and the umbrella's feature flags.
 
-This section describes the current `main` (1.5.0-rc.1). Plain `cargo add` picks the latest stable
-release, which differs on `unstable`, so use `cargo add pallas@1.5.0-rc.1` to get what's described
-here until 1.5.0 ships.
+This section describes the current `main`. Plain `cargo add` picks the latest stable release,
+which may differ on `dijkstra`.
 
 Where to start for common jobs:
 
@@ -179,33 +182,42 @@ Where to start for common jobs:
 | validate a transaction | `pallas-validate` | `phase1::validate_tx`; `phase2` needs the `phase2` feature |
 | parse an address | `pallas-addresses` | `Address` |
 | read a Haskell node's chain files | `pallas-hardano` | the `storage::immutable` module |
-| produce UTxO RPC types | `pallas-utxorpc` | `v1alpha::Mapper`, `v1beta::Mapper`, and `v1::Mapper` under `unstable` |
+| produce UTxO RPC types | `pallas-utxorpc` | `v1alpha::Mapper`, `v1beta::Mapper`, and `v1::Mapper` under `dijkstra` |
 
-`unstable` gates the Dijkstra era, whose APIs may change between minor releases:
+`dijkstra` gates the Dijkstra era (`unstable` is kept as a compatibility alias for `dijkstra`). Its
+API may still change in a minor release. In addition, `pallas-utxorpc`'s `v1` mapper uses types
+from a dev version of the UTxO RPC spec, and `pallas-network2` is experimental.
 
-- `pallas-primitives/unstable` adds the `dijkstra` module.
-- `pallas-traverse/unstable` adds Dijkstra to the `MultiEra*` types and makes `MultiEraHeader`
+- `pallas-primitives/dijkstra` adds the `dijkstra` module.
+- `pallas-traverse/dijkstra` adds Dijkstra to the `MultiEra*` types and makes `MultiEraHeader`
   non-exhaustive, so a match over it needs a wildcard arm.
-- `pallas-validate/unstable` adds the Dijkstra protocol parameters to `MultiEraProtocolParameters`.
-  A Dijkstra transaction under them fails `phase1::validate_tx` with
-  `ValidationError::UnsupportedEra`. With `phase2`, `phase2::evaluate_tx` returns
-  `phase2::error::Error::WrongEra()` for any era after Conway even without
-  `pallas-validate/unstable`.
-- `pallas-utxorpc/unstable` adds the `v1` module, which maps onto the v1 schema.
-- `pallas-utxorpc/unstable` maps Dijkstra through the accessors that can hold its types.
-- `pallas-network/unstable` decodes Dijkstra tx rejections: `ShelleyBasedEra::Dijkstra`,
+- `pallas-validate/dijkstra` adds the Dijkstra protocol parameters to `MultiEraProtocolParameters`.
+  Validation of Dijkstra transactions is not included: a Dijkstra transaction under them fails
+  `phase1::validate_tx` with `ValidationError::UnsupportedEra`. With `phase2`,
+  `phase2::evaluate_tx` returns `phase2::error::Error::WrongEra()` for any era after Conway even
+  without `pallas-validate/dijkstra`.
+- `pallas-utxorpc/dijkstra` adds the `v1` module, which maps onto the v1 schema (dev spec), and
+  maps Dijkstra through the accessors that can hold its types.
+- `pallas-network/dijkstra` decodes Dijkstra tx rejections: `ShelleyBasedEra::Dijkstra`,
   `TxValidationError::DijkstraTxValidationError` and the `localtxsubmission::dijkstra` module.
   Without it, a Dijkstra rejection fails to decode. It also adds the `queries_v16::dijkstra`
   module, whose `ProtocolParam` holds all 54 entries of the protocol parameters reply and whose
   `get_current_pparams` reads it. Its `get_utxo_by_address`, `get_utxo_by_txin` and
   `get_utxo_whole` read UTxO replies whose reference scripts may be PlutusV4 or a native script
   with a guard.
-- `pallas-hardano/unstable` renders those rejections in the submit-api JSON.
-- `pallas-network2/unstable` adds `InitiatorEvent::PeerDisconnected` and `DisconnectReason`, and
-  makes `InitiatorEvent` non-exhaustive, so a match over it needs a wildcard arm. It writes a
-  LeiosFetch endorser block in tag 24 and reads one with or without the tag. It writes each
-  LeiosFetch bitmap window as an eight byte string and reads one as bytes or an integer.
-- `pallas/unstable` turns on all seven, and also the umbrella's `hardano` feature. It turns on
-  `pallas-network2/unstable` only with the `network2` feature.
+- `pallas-hardano/dijkstra` renders those rejections in the submit-api JSON.
+- `pallas-network2/dijkstra` adds node-to-node v16 (needed for the Leios mini-protocols) to the
+  `v7_and_above`, `v11_and_above` and `v15_and_above` version tables, adds
+  `InitiatorEvent::PeerDisconnected` and `DisconnectReason`, and makes `InitiatorEvent`
+  non-exhaustive, so a match over it needs a wildcard arm. It writes a LeiosFetch endorser block
+  in tag 24 and reads one with or without the tag. It writes each LeiosFetch bitmap window as an
+  eight byte string and reads one as bytes or an integer.
+- `pallas/dijkstra` turns on all seven, and also the umbrella's `hardano` feature. It turns on
+  `pallas-network2/dijkstra` only with the `network2` feature.
+
+When turning `dijkstra` on, consumers must add a wildcard arm on `MultiEraHeader` and on
+`pallas-network2`'s `InitiatorEvent`. Cargo turns a feature on for the whole build (feature
+unification), so enabling `pallas-network/dijkstra` in a build that also includes `pallas-hardano`
+requires `pallas-hardano/dijkstra`.
 
 [`llms.txt`](llms.txt) is an index of the crate docs and examples.

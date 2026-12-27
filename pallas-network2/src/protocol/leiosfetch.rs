@@ -7,20 +7,20 @@
 //!
 //! Wire format and state machine follow the authoritative `leios-fetch` CDDL of
 //! cardano-blueprint (protocol id 19), which is the network spec of record while
-//! CIP-0164's network chapter stabilises. With the `unstable` feature an
+//! CIP-0164's network chapter stabilises. With the `dijkstra` feature an
 //! endorser block is written in tag 24 and read with or without it, and each
 //! bitmap window is written as an eight byte string and read as one or as an
 //! integer.
 
 use std::collections::BTreeMap;
 
-#[cfg(feature = "unstable")]
+#[cfg(feature = "dijkstra")]
 use pallas_codec::minicbor::bytes::ByteArray;
-#[cfg(feature = "unstable")]
+#[cfg(feature = "dijkstra")]
 use pallas_codec::minicbor::data::{IanaTag, Type};
 use pallas_codec::minicbor::{Decode, Decoder, Encode, Encoder, decode, encode};
 use pallas_codec::utils::CborWrap;
-#[cfg(feature = "unstable")]
+#[cfg(feature = "dijkstra")]
 use pallas_codec::utils::{Bytes, TagWrap};
 
 use super::{AnyCbor, EbId, Error};
@@ -41,20 +41,20 @@ pub type EndorserBlockCbor = AnyCbor;
 /// Raw CBOR of a single transaction.
 pub type TxCbor = AnyCbor;
 
-#[cfg(feature = "unstable")]
+#[cfg(feature = "dijkstra")]
 type Wrapped = TagWrap<Bytes, 24>;
 
-#[cfg(feature = "unstable")]
+#[cfg(feature = "dijkstra")]
 fn wrap(payload: &AnyCbor) -> Wrapped {
     TagWrap(Bytes::from(payload.raw_bytes().to_vec()))
 }
 
-#[cfg(feature = "unstable")]
+#[cfg(feature = "dijkstra")]
 fn unwrap(wrapped: Wrapped) -> AnyCbor {
     AnyCbor::from_raw_bytes(wrapped.0.into())
 }
 
-#[cfg(feature = "unstable")]
+#[cfg(feature = "dijkstra")]
 fn next_is_wrapped(d: &mut Decoder) -> bool {
     matches!(d.probe().tag(), Ok(tag) if tag == IanaTag::Cbor.tag())
 }
@@ -119,9 +119,9 @@ impl Encode<()> for Bitmaps {
         e.begin_map()?;
         for (k, v) in &self.0 {
             e.u16(*k)?;
-            #[cfg(feature = "unstable")]
+            #[cfg(feature = "dijkstra")]
             e.bytes(&v.to_be_bytes())?;
-            #[cfg(not(feature = "unstable"))]
+            #[cfg(not(feature = "dijkstra"))]
             e.u64(*v)?;
         }
         e.end()?;
@@ -131,10 +131,10 @@ impl Encode<()> for Bitmaps {
 }
 
 /// One window's bitmap, read from eight bytes most significant first or from an integer.
-#[cfg(feature = "unstable")]
+#[cfg(feature = "dijkstra")]
 struct Window(u64);
 
-#[cfg(feature = "unstable")]
+#[cfg(feature = "dijkstra")]
 impl<'b> Decode<'b, ()> for Window {
     fn decode(d: &mut Decoder<'b>, ctx: &mut ()) -> Result<Self, decode::Error> {
         if d.datatype()? == Type::Bytes {
@@ -148,13 +148,13 @@ impl<'b> Decode<'b, ()> for Window {
 
 impl<'b> Decode<'b, ()> for Bitmaps {
     fn decode(d: &mut Decoder<'b>, _ctx: &mut ()) -> Result<Self, decode::Error> {
-        #[cfg(feature = "unstable")]
+        #[cfg(feature = "dijkstra")]
         let windows = d
             .decode::<BTreeMap<u16, Window>>()?
             .into_iter()
             .map(|(k, Window(v))| (k, v))
             .collect();
-        #[cfg(not(feature = "unstable"))]
+        #[cfg(not(feature = "dijkstra"))]
         let windows = d.decode()?;
         Ok(Bitmaps(windows))
     }
@@ -268,9 +268,9 @@ impl Encode<()> for Message {
             }
             Message::Block(block) => {
                 e.array(2)?.u16(2)?;
-                #[cfg(feature = "unstable")]
+                #[cfg(feature = "dijkstra")]
                 e.encode(wrap(block))?;
-                #[cfg(not(feature = "unstable"))]
+                #[cfg(not(feature = "dijkstra"))]
                 e.encode(block)?;
             }
             Message::BlockTxsRequest(point, bitmaps) => {
@@ -300,13 +300,13 @@ impl<'b> Decode<'b, ()> for Message {
             0 => Ok(Message::Done),
             1 => Ok(Message::BlockRequest(d.decode()?)),
             2 => {
-                #[cfg(feature = "unstable")]
+                #[cfg(feature = "dijkstra")]
                 let block = if next_is_wrapped(d) {
                     unwrap(d.decode()?)
                 } else {
                     d.decode()?
                 };
-                #[cfg(not(feature = "unstable"))]
+                #[cfg(not(feature = "dijkstra"))]
                 let block = d.decode()?;
                 Ok(Message::Block(block))
             }
@@ -316,9 +316,9 @@ impl<'b> Decode<'b, ()> for Message {
                 Ok(Message::BlockTxsRequest(point, bitmaps))
             }
             4 => {
-                #[cfg(feature = "unstable")]
+                #[cfg(feature = "dijkstra")]
                 let txs = d.decode::<Vec<Wrapped>>()?.into_iter().map(unwrap);
-                #[cfg(not(feature = "unstable"))]
+                #[cfg(not(feature = "dijkstra"))]
                 let txs = d
                     .decode::<Vec<CborWrap<TxCbor>>>()?
                     .into_iter()
@@ -340,7 +340,7 @@ mod tests {
     use crate::protocol::cddl;
     use crate::protocol::cddl::conforms;
     use pallas_codec::minicbor;
-    #[cfg(feature = "unstable")]
+    #[cfg(feature = "dijkstra")]
     use pallas_crypto::hash::Hasher;
     use std::collections::BTreeMap;
 
@@ -405,7 +405,7 @@ mod tests {
         [&[0x82, 0x02, 0xd8, 0x18, 0x59, 0x09, 0xb1][..], body].concat()
     }
 
-    #[cfg(feature = "unstable")]
+    #[cfg(feature = "dijkstra")]
     #[test]
     fn a_block_bare_or_cbor_in_cbor_holds_the_announced_endorser_block() {
         let Point::Specific(_, announced) = captured_point() else {
@@ -422,14 +422,14 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "unstable")]
+    #[cfg(feature = "dijkstra")]
     #[test]
     fn a_block_is_written_cbor_in_cbor() {
         let eb = AnyCbor::from_raw_bytes(CAPTURED_BLOCK[2..].to_vec());
         assert_eq!(reencode(&Message::Block(eb)), wrapped_block());
     }
 
-    #[cfg(not(feature = "unstable"))]
+    #[cfg(not(feature = "dijkstra"))]
     #[test]
     fn a_block_is_written_and_read_as_one_item() {
         match decode_captured(CAPTURED_BLOCK) {
@@ -454,7 +454,7 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "unstable")]
+    #[cfg(feature = "dijkstra")]
     #[test]
     fn a_wrapped_payload_is_held_whole() {
         // Each tag 24 byte string holds two CBOR items, 0x01 and 0x02.
@@ -482,9 +482,9 @@ mod tests {
 
         let request =
             include_bytes!("../../../test_data/leios-rc-2026w42/fetch-block-txs-request.cbor");
-        #[cfg(not(feature = "unstable"))]
+        #[cfg(not(feature = "dijkstra"))]
         let request = decode_captured(request);
-        #[cfg(feature = "unstable")]
+        #[cfg(feature = "dijkstra")]
         let request = minicbor::decode(request).expect("captured message decodes");
         match request {
             Message::BlockTxsRequest(point, bitmaps) => {
@@ -664,38 +664,38 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "unstable")]
+    #[cfg(feature = "dijkstra")]
     const CDDL_EXAMPLE_WINDOWS: &[u8] = &[
         0xbf, 0x00, 0x48, 0xe0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x19, 0x01, 0x0b, 0x48,
         0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xfc, 0x00, 0xff,
     ];
 
-    #[cfg(feature = "unstable")]
+    #[cfg(feature = "dijkstra")]
     #[test]
     fn each_window_is_written_as_eight_bytes_most_significant_first() {
         let bitmaps = Bitmaps::from_indices((0..3).chain(17088..17142));
         assert_eq!(minicbor::to_vec(&bitmaps).unwrap(), CDDL_EXAMPLE_WINDOWS);
     }
 
-    #[cfg(feature = "unstable")]
+    #[cfg(feature = "dijkstra")]
     #[test]
     fn windows_written_as_eight_bytes_are_read() {
         let bitmaps: Bitmaps = minicbor::decode(CDDL_EXAMPLE_WINDOWS).unwrap();
         assert_eq!(bitmaps, Bitmaps::from_indices((0..3).chain(17088..17142)));
     }
 
-    #[cfg(feature = "unstable")]
+    #[cfg(feature = "dijkstra")]
     const W49_BLOCK: &[u8] = include_bytes!("../../../test_data/leios-rc-2026w49/fetch-block.cbor");
 
-    #[cfg(feature = "unstable")]
+    #[cfg(feature = "dijkstra")]
     const W49_TXS_REQUEST: &[u8] =
         include_bytes!("../../../test_data/leios-rc-2026w49/fetch-block-txs-request.cbor");
 
-    #[cfg(feature = "unstable")]
+    #[cfg(feature = "dijkstra")]
     const W49_TXS: &[u8] =
         include_bytes!("../../../test_data/leios-rc-2026w49/fetch-block-txs.cbor");
 
-    #[cfg(feature = "unstable")]
+    #[cfg(feature = "dijkstra")]
     fn w49_delivered() -> (EbId, Vec<usize>) {
         use pallas_codec::utils::KeyValuePairs;
         use pallas_crypto::hash::Hash;
@@ -727,7 +727,7 @@ mod tests {
         (point, positions)
     }
 
-    #[cfg(feature = "unstable")]
+    #[cfg(feature = "dijkstra")]
     #[test]
     fn the_request_for_the_delivered_transactions_is_the_captured_request() {
         let (point, positions) = w49_delivered();
@@ -739,7 +739,7 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "unstable")]
+    #[cfg(feature = "dijkstra")]
     #[test]
     fn the_captured_request_reads_as_the_delivered_transactions() {
         let (point, positions) = w49_delivered();
@@ -785,7 +785,7 @@ mod tests {
     // Each `conforms!` below emits one `#[test]` that encodes a sample message
     // with our `Encode` impl and validates the bytes against the vendored
     // leios-fetch CDDL (via the shared `cddl` helper): cardano-blueprint's, or
-    // with `unstable` the w49 node's, so a spec change (tag, arity, the bitmaps
+    // with `dijkstra` the w49 node's, so a spec change (tag, arity, the bitmaps
     // shape) fails the matching test.
     // The EB body / txs are opaque raw CBOR here, so they are validated as `any`.
 
@@ -793,7 +793,7 @@ mod tests {
     /// of the shared preprocessing this relaxes the opaque sub-structures (the EB
     /// body and the included Dijkstra `block_transaction`) to `any`, since the
     /// codec holds them as raw CBOR.
-    #[cfg(all(feature = "blueprint", not(feature = "unstable")))]
+    #[cfg(all(feature = "blueprint", not(feature = "dijkstra")))]
     fn self_contained() -> String {
         let body = cddl::preprocess(include_str!(
             "../../../cardano-blueprint/src/network/node-to-node/leios-fetch/messages.cddl"
@@ -807,7 +807,7 @@ mod tests {
     }
 
     /// Turns the leios-fetch CDDL of the w49 node into a schema cddl-rs can parse.
-    #[cfg(all(feature = "blueprint", feature = "unstable"))]
+    #[cfg(all(feature = "blueprint", feature = "dijkstra"))]
     fn self_contained() -> String {
         let body = cddl::preprocess(include_str!(
             "../../../test_data/leios-rc-2026w49/leios-fetch.cddl"
@@ -830,14 +830,14 @@ mod tests {
         "msgLeiosBlockRequest",
         Message::BlockRequest(point())
     );
-    #[cfg(not(feature = "unstable"))]
+    #[cfg(not(feature = "dijkstra"))]
     conforms!(
         block_conforms,
         self_contained,
         "msgLeiosBlock",
         Message::Block(raw([1, 2, 3]))
     );
-    #[cfg(feature = "unstable")]
+    #[cfg(feature = "dijkstra")]
     conforms!(
         block_conforms,
         self_contained,

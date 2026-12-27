@@ -38,3 +38,13 @@ let _blockfetch = peer.blockfetch();  // &mut blockfetch::Client
   `localmsgsubmission`. Network-magic constants (`MAINNET_MAGIC`,
   `TESTNET_MAGIC`, `PREVIEW_MAGIC`, `PREPROD_MAGIC`, `SANCHONET_MAGIC`) are
   re-exported from this module.
+
+## Feature flags
+
+- `dijkstra` — decodes Dijkstra tx rejections (`ShelleyBasedEra::Dijkstra`,
+  `TxValidationError::DijkstraTxValidationError`, `localtxsubmission::dijkstra`)
+  and adds `queries_v16::dijkstra` (54-entry `ProtocolParam`,
+  `get_current_pparams`, and UTxO replies with PlutusV4 or guarded native
+  reference scripts). Its API may still change in a minor release. Cargo turns
+  a feature on for the whole build.
+- `unstable` — compatibility alias for `dijkstra`.
