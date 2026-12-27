@@ -16,7 +16,7 @@ pallas-addresses.workspace = true
 pallas-crypto.workspace = true
 pallas-primitives.workspace = true
 serde = { workspace = true, optional = true }
-serde_json = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true, features = ["raw_value"] }
 base64 = "0.22.0"
 serde_with.workspace = true
 num-rational = "0.4.2"
