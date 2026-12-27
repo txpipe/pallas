@@ -356,3 +356,35 @@ and reads two redeemers from witness key 5.
 The purposes, indexes and units are the ledger's own print of the decoded
 witness set, and the tags were read from the bytes with a standalone CBOR
 walker rather than with pallas.
+
+## cardano-node 12.0.1 blocks
+
+Three blocks captured from a local single-pool `cardano-node 12.0.1` network
+over node-to-node ChainSync and BlockFetch, stored as lowercase hex of the
+block exactly as the node sent it (wrapper and all), with no trailing newline.
+
+| | |
+| --- | --- |
+| network | local single-pool testnet, network magic 42, `PraosMode`, every hard fork at epoch 0 |
+| node release | `cardano-node 12.0.1` (`linux-aarch64`, git rev `3d11801b2dbec354dfcd66943981f553a6b0093b`, software tag `0x000c0110` / `786704`) |
+| cli release | `cardano-cli 12.0.0.0` |
+| container image | `ghcr.io/intersectmbo/cardano-node:12.0.1` |
+| image digest | `sha256:59b2367e8cc48bc83c4958be8afa147346eb8d33325fb7aaccdd510783eb7c28` |
+
+Each block hash was checked against the node's own `AddedToCurrentChain` log
+entry and against the `prev_hash` of the following block on chain. Each
+transaction hash was checked against `cardano-cli dijkstra transaction txid`
+(or `sub-transaction txid`) and against the live UTxOs reported by
+`cardano-cli dijkstra query utxo`.
+
+| file | slot | block | hash | bytes | tag | txs | why |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `dijkstra-node12-empty.block` | 59 | 1 | `ef1f7af884c9c9f56bd128758b4183f4f47c00b559957e1c9bb407f3e1ab53ff` | 861 | 8 | 0 | an empty Dijkstra block with a non-empty `prev_hash` |
+| `dijkstra-node12-payment.block` | 116 | 30 | `d299d0efd16fc5fa11ffb53dee6b44b5b71bc0009db84c24d9b871ca19f9aff0` | 1101 | 8 | 1 | a plain payment transaction |
+| `dijkstra-node12-subtx.block` | 189 | 64 | `2cc49b62ff5b0539952b403e9e88e3bca8e9d8a94f7e0ced71186bfc031da86e` | 1368 | 8 | 1 | a transaction carrying a native `sig` guard script and one signed sub-transaction |
+
+| file | transaction | fee | inputs | outputs | features |
+| --- | --- | --- | --- | --- | --- |
+| `dijkstra-node12-payment.block` | `ef3dad13b1a39363b32a2644287d2063b694a26805fc184feb36e5fd1bcee3b3` | 200000 | `f64f85454c3aafb73e5ef0ccc0aa1ad77a0dee8ba69801ab0c9f6a9c6c3516a2#0` | `10000000` lovelace to `addr_test1vzdnka40jfhq726wyyf6wcqlujekc26406khwfwc5me03rc9p6y5z`, `224989800000` lovelace to `addr_test1vpl2uszgmw7ncmlf762rta58epqhys99tzr5a2t85r25v2q86q3d5` | plain payment |
+| `dijkstra-node12-subtx.block` | `365b427b4ae449936d6b0e40f471302fee837156d558b8cc88e183ff23c2fe3d` | 300000 | `ef3dad13b1a39363b32a2644287d2063b694a26805fc184feb36e5fd1bcee3b3#1` | `224989500000` lovelace to `addr_test1vpl2uszgmw7ncmlf762rta58epqhys99tzr5a2t85r25v2q86q3d5` | native `sig` guard for key hash `7eae4048dbbd3c6fe9f69435f687c8417240a558874ea967a0d54628`, signed sub-transaction `d8f0373a5985a78f319d87e5c4844a9cc6dd65f0c0bccd8d418fed16609fa6eb` |
+| `dijkstra-node12-subtx.block` (sub-tx 0) | `d8f0373a5985a78f319d87e5c4844a9cc6dd65f0c0bccd8d418fed16609fa6eb` | none | `ef3dad13b1a39363b32a2644287d2063b694a26805fc184feb36e5fd1bcee3b3#0` | `4000000` lovelace to `addr_test1vzdnka40jfhq726wyyf6wcqlujekc26406khwfwc5me03rc9p6y5z`, `6000000` lovelace to `addr_test1vpl2uszgmw7ncmlf762rta58epqhys99tzr5a2t85r25v2q86q3d5` | embedded signed sub-transaction |
