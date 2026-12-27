@@ -1,4 +1,5 @@
 /target
+/semver-checks/
 Cargo.lock
 
 scratchpad
