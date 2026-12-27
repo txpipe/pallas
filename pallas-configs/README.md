@@ -23,8 +23,8 @@ if let Some(staking) = config.staking {
 
 ## Overview
 
-- `byron`, `shelley`, `alonzo`, `conway` — one module per era, each exposing
-  a `GenesisFile` (or equivalent) struct and a `from_file` helper.
+- `byron`, `shelley`, `alonzo`, `conway`, `dijkstra` — one module per era, each
+  exposing a `GenesisFile` (or equivalent) struct and a `from_file` helper.
 - `cost_models` — typed views over Plutus cost-model tables, shared across
   eras.
 - `injection` holds the `extraConfig` injection sources and the rule that picks

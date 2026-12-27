@@ -23,9 +23,9 @@
 //!
 //! # Overview
 //!
-//! - [`byron`], [`shelley`], [`alonzo`], [`conway`] — one module per era,
-//!   each exposing a `GenesisFile` (or equivalent) struct and a `from_file`
-//!   helper.
+//! - [`byron`], [`shelley`], [`alonzo`], [`conway`], [`dijkstra`] — one
+//!   module per era, each exposing a `GenesisFile` (or equivalent) struct and
+//!   a `from_file` helper.
 //! - [`cost_models`] — typed views over Plutus cost-model tables, shared
 //!   across eras.
 //! - [`injection`] holds the `extraConfig` injection sources and the rule that
@@ -40,6 +40,9 @@ pub mod byron;
 pub mod conway;
 /// Built-in Plutus V1/V2/V3 cost-model snapshots.
 pub mod cost_models;
+/// Dijkstra-era genesis parameters. Its shape may change in a minor release
+/// while the Dijkstra era's API is not declared stable.
+pub mod dijkstra;
 /// Genesis `extraConfig` injection sources, shared across eras.
 pub mod injection;
 /// Shelley-era genesis configuration (network start, system start, k, …).

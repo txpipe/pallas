@@ -259,8 +259,8 @@ pub mod interop {
         pub mod configs {
             //! Genesis configs matching the Haskell Cardano node.
             //!
-            //! Strongly-typed structs for the Byron, Shelley, Alonzo, and Conway
-            //! genesis files.
+            //! Strongly-typed structs for the Byron, Shelley, Alonzo, Conway,
+            //! and Dijkstra genesis files.
             //!
             //! Re-export of the [`pallas-configs`] crate.
             //!
