@@ -2,11 +2,90 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.6.0] - 2026-12-27
+
+### 🚀 Features
+
+- *(crypto)* Add hash digests and secp256k1 signature verification (#931)
+- *(plutus)* Add experimental pallas-plutus crate and UPLC syntax types (#932)
+- *(crypto)* Add BLS12-381 group and pairing operations (#930)
+- *(plutus)* Add flat program and CBOR script decoding (#934)
+- *(plutus)* Add costing functions, value size measures, and BuiltinCosts (#935)
+- *(network2)* Reduce logs for new requests (#897)
+- *(plutus)* Add UPLC CEK evaluation machine and conformance harness (#936)
+- *(plutus)* Load cost models from ledger parameter arrays
+- *(plutus)* Load cost models from ledger parameter arrays (#944)
+- *(plutus)* Implement integer, bytestring, string, and control builtins (#946)
+- *(plutus)* Implement hash and signature builtins (#947)
+- *(plutus)* Implement pair, list, array, and data builtins (#951)
+- *(txbuilder)* Add a build method that writes redeemers as a map (#937)
+- *(plutus)* Implement bitwise, conversion, and expModInteger builtins (#950)
+- *(plutus)* Implement BLS12-381 builtins (#948)
+- *(plutus)* Implement ledger-value built-in functions (#949)
+- *(validate)* Evaluate phase-2 scripts with pallas-plutus (#956)
+- *(plutus)* Add ledger script context and route phase-2 through it (#958)
+- *(examples)* Add conway-replay tool for Conway Plutus transactions (#959)
+- *(network)* Decode Dijkstra tx rejections as unstable (#860)
+- *(network2)* Report initiator peer disconnects (#842)
+- *(primitives)* Vendor the Dijkstra CDDL of cardano-ledger 7e72138b (#914)
+- *(network)* Decode the Dijkstra pparams reply as unstable (#919)
+- *(network2)* Write LeiosFetch messages of current nodes as unstable (#876)
+- *(traverse)* Read Dijkstra transaction fields and sub transactions (#915)
+- *(network)* Decode Dijkstra UTxO replies as unstable (#920)
+- *(validate)* Add the Dijkstra protocol parameters as unstable (#923)
+- *(traverse)* Order raw reward accounts as the ledger does (#922)
+- *(traverse)* Add MultiEraTx::into_sub_transactions as unstable (#941)
+- *(utxorpc)* Map Dijkstra proposals, redeemers and parameters (#938)
+- *(traverse)* Decode a header from block bytes (#942)
+- *(utxorpc)* Map eras before Dijkstra onto the v1 schema as unstable (#952)
+- *(utxorpc)* Map Dijkstra onto the v1 schema as unstable (#969)
+- Name the Dijkstra feature gate dijkstra (#971)
+
+### 🐛 Bug Fixes
+
+- *(network)* Use the codec's array helpers in the native script reader (#929)
+- *(plutus)* Match ledger constant-type decoding at protocols 9 and 10 (#940)
+- *(network)* Read peer sharing and query from five-field version data (#945)
+- *(traverse,validate)* Find native reference scripts built in code and hash auxiliary scripts by their bytes (#913)
+- *(plutus)* Align Conway script-context translation with ledger rules (#961)
+- *(examples)* Use pallas-plutus script lookup and positional redeemer matching in conway-replay (#962)
+- *(plutus)* Translate Byron slots, encode cost models, and prune zero assets (#963)
+- *(plutus)* Deduplicate duplicate redeemer keys with last-wins semantics (#965)
+- *(network2)* Close the socket on disconnect (#967)
+- *(traverse)* Hash a Dijkstra header over its body bytes and signature (#911)
+- *(configs,network,primitives)* Keep every cost model (#873)
+- *(primitives)* Decode Dijkstra blocks the ledger accepts (#875)
+- *(network2)* Gate the Leios mini-protocols on N2N v16 (#921)
+- *(traverse)* Keep the form a Dijkstra transaction was read in (#928)
+- *(traverse)* Find a top level datum from a Dijkstra sub transaction (#927)
+- *(network)* Use the codec's array helpers in the shared native script reader (#933)
+- *(examples)* Fetch every transaction a Leios relay offers (#918)
+
+### 🚜 Refactor
+
+- *(primitives)* Make EndorserBlock a newtype (#926)
+- *(utxorpc)* Share the v1alpha and v1beta mapper bodies (#924)
+
+### ⚡ Performance
+
+- *(plutus)* Add evaluation benchmarks and optimize CEK machine (#954)
+
+### 🧪 Testing
+
+- *(primitives)* Cover array length forms and rational reduction (#943)
+- *(plutus)* Pin full positional parameter order from reference
+- *(plutus)* Add property and small-stack robustness tests (#953)
+- *(primitives,traverse)* Cover Dijkstra certificates and body guards (#966)
+
 ## [1.5.2] - 2026-12-07
 
 ### 🐛 Bug Fixes
 
 - *(primitives)* Read arrays of either length form (#912)
+
+### ⚙️ Miscellaneous Tasks
+
+- Release v1.5.2
 
 ## [1.5.1] - 2026-11-28
 
