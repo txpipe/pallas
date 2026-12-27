@@ -49,6 +49,27 @@ fn slice_block_transactions(block_cbor: &[u8]) -> Vec<&[u8]> {
     txs
 }
 
+fn slice_single_sub_transaction(tx_cbor: &[u8]) -> &[u8] {
+    let mut decoder = Decoder::new(tx_cbor);
+    decoder.array().unwrap();
+    let body_fields = decoder
+        .map()
+        .unwrap()
+        .expect("definite node transaction body");
+
+    for _ in 0..body_fields {
+        if decoder.u32().unwrap() == 23 {
+            assert_eq!(decoder.array().unwrap(), Some(1));
+            let start = decoder.position();
+            decoder.skip().unwrap();
+            return &tx_cbor[start..decoder.position()];
+        }
+        decoder.skip().unwrap();
+    }
+
+    panic!("node transaction must carry one sub-transaction at body key 23");
+}
+
 fn assert_tx_matches_raw_and_roundtrips(tx: &MultiEraTx<'_>, raw_tx: &[u8], expected_hash: &str) {
     assert_eq!(tx.era(), Era::Dijkstra);
     assert!(tx.is_valid());
@@ -232,6 +253,11 @@ fn node12_dijkstra_transactions_decode_and_roundtrip() {
     assert_eq!(sub_outputs[1].value().coin(), 6_000_000);
 
     let sub_encoded = sub.encode();
+    assert_eq!(
+        sub_encoded.as_slice(),
+        slice_single_sub_transaction(subtx_raw_txs[0]),
+        "sub-tx re-encoding differs from raw block bytes"
+    );
     let sub_redecoded: dijkstra::SubTransaction =
         minicbor::decode(&sub_encoded).expect("decode re-encoded sub-tx");
     assert_eq!(minicbor::to_vec(&sub_redecoded).unwrap(), sub_encoded);
