@@ -843,4 +843,178 @@ mod tests {
             assert_eq!(deduped[0].ex_units(), second_units);
         }
     }
+
+    fn minimal_conway_pparams() -> crate::utils::MultiEraProtocolParameters {
+        use crate::utils::{ConwayProtParams, MultiEraProtocolParameters};
+        use pallas_primitives::{
+            ExUnitPrices, RationalNumber,
+            conway::{CostModels, DRepVotingThresholds, PoolVotingThresholds},
+        };
+
+        let half = RationalNumber {
+            numerator: 1,
+            denominator: 2,
+        };
+        MultiEraProtocolParameters::Conway(ConwayProtParams {
+            system_start: chrono::DateTime::parse_from_rfc3339("2017-09-23T21:44:51Z").unwrap(),
+            epoch_length: 432000,
+            slot_length: 1,
+            minfee_a: 44,
+            minfee_b: 155381,
+            max_block_body_size: 90112,
+            max_transaction_size: 16384,
+            max_block_header_size: 1100,
+            key_deposit: 2000000,
+            pool_deposit: 500000000,
+            desired_number_of_stake_pools: 500,
+            protocol_version: (10, 0),
+            min_pool_cost: 170000000,
+            ada_per_utxo_byte: 4310,
+            cost_models_for_script_languages: CostModels {
+                plutus_v1: None,
+                plutus_v2: None,
+                plutus_v3: None,
+                unknown: Default::default(),
+            },
+            execution_costs: ExUnitPrices {
+                mem_price: RationalNumber {
+                    numerator: 577,
+                    denominator: 10000,
+                },
+                step_price: RationalNumber {
+                    numerator: 721,
+                    denominator: 10000000,
+                },
+            },
+            max_tx_ex_units: ExUnits {
+                mem: 16_500_000,
+                steps: 10_000_000_000,
+            },
+            max_block_ex_units: ExUnits {
+                mem: 72_000_000,
+                steps: 20_000_000_000,
+            },
+            max_value_size: 5000,
+            collateral_percentage: 150,
+            max_collateral_inputs: 3,
+            expansion_rate: RationalNumber {
+                numerator: 3,
+                denominator: 1000,
+            },
+            treasury_growth_rate: RationalNumber {
+                numerator: 2,
+                denominator: 10,
+            },
+            maximum_epoch: 18,
+            pool_pledge_influence: RationalNumber {
+                numerator: 3,
+                denominator: 10,
+            },
+            pool_voting_thresholds: PoolVotingThresholds {
+                motion_no_confidence: half.clone(),
+                committee_normal: half.clone(),
+                committee_no_confidence: half.clone(),
+                hard_fork_initiation: half.clone(),
+                security_voting_threshold: half.clone(),
+            },
+            drep_voting_thresholds: DRepVotingThresholds {
+                motion_no_confidence: half.clone(),
+                committee_normal: half.clone(),
+                committee_no_confidence: half.clone(),
+                update_constitution: half.clone(),
+                hard_fork_initiation: half.clone(),
+                pp_network_group: half.clone(),
+                pp_economic_group: half.clone(),
+                pp_technical_group: half.clone(),
+                pp_governance_group: half.clone(),
+                treasury_withdrawal: half,
+            },
+            min_committee_size: 7,
+            committee_term_limit: 146,
+            governance_action_validity_period: 6,
+            governance_action_deposit: 100000000000,
+            drep_deposit: 500000000,
+            drep_inactivity_period: 20,
+            minfee_refscript_cost_per_byte: RationalNumber {
+                numerator: 15,
+                denominator: 1,
+            },
+        })
+    }
+
+    #[test]
+    fn evaluate_tx_rejects_malformed_withdrawal_keys() {
+        use super::{Error, SlotConfig, UtxoMap};
+        use pallas_addresses::Address;
+        use pallas_codec::utils::Bytes;
+        use std::collections::BTreeMap;
+
+        let short_key = Bytes::from(vec![1, 2, 3, 4, 5]);
+        let mut payment_bytes = vec![0x61];
+        payment_bytes.extend_from_slice(&[0xaa; 28]);
+        let payment_key = Bytes::from(payment_bytes);
+        let byron_key = Bytes::from(
+            hex::decode(
+                "82d818582183581c00000000000000000000000000000000000000000000000000000000a0001a81462e8e",
+            )
+            .unwrap(),
+        );
+        let mut valid_script_bytes = vec![0xf1];
+        valid_script_bytes.extend_from_slice(&[0x07; 28]);
+        let valid_script = Bytes::from(valid_script_bytes);
+
+        assert!(Address::from_bytes(&short_key).is_err());
+        assert!(matches!(
+            Address::from_bytes(&payment_key),
+            Ok(Address::Shelley(_))
+        ));
+        assert!(matches!(
+            Address::from_bytes(&byron_key),
+            Ok(Address::Byron(_))
+        ));
+
+        let pparams = minimal_conway_pparams();
+        let utxos = UtxoMap::new();
+        let slot_config = SlotConfig::default();
+
+        for (label, key) in [
+            ("short", short_key),
+            ("payment", payment_key),
+            ("byron", byron_key),
+        ] {
+            for withdrawals in [
+                BTreeMap::from([(key.clone(), 1)]),
+                BTreeMap::from([(key.clone(), 1), (valid_script.clone(), 2)]),
+            ] {
+                let mut tx: Tx<'_> = minicbor::decode(&EMPTY_CONWAY_TX_CBOR).unwrap();
+                let mut body = (*tx.transaction_body).clone();
+                body.withdrawals = Some(withdrawals);
+                let body_bytes = minicbor::to_vec(&body).unwrap();
+                tx.transaction_body = minicbor::decode(&body_bytes).unwrap();
+
+                let mut ws = (*tx.transaction_witness_set).clone();
+                ws.redeemer = Some(pallas_codec::utils::KeepRaw::from(Redeemers::List(vec![
+                    Redeemer {
+                        tag: RedeemerTag::Reward,
+                        index: 0,
+                        data: PlutusData::BigInt(BigInt::Int(0_i64.into())),
+                        ex_units: ExUnits { mem: 0, steps: 0 },
+                    },
+                ])));
+                let ws_bytes = minicbor::to_vec(&ws).unwrap();
+                tx.transaction_witness_set = minicbor::decode(&ws_bytes).unwrap();
+
+                let tx_bytes = minicbor::to_vec(&tx).unwrap();
+                let multi_tx = MultiEraTx::decode(&tx_bytes).unwrap();
+
+                assert!(
+                    matches!(
+                        crate::phase2::evaluate_tx(&multi_tx, &pparams, &utxos, &slot_config),
+                        Err(Error::BadWithdrawalAddress)
+                    ),
+                    "evaluate_tx should reject {label} withdrawal key"
+                );
+            }
+        }
+    }
 }

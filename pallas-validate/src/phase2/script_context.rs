@@ -213,7 +213,7 @@ impl TxInfoV1<'_> {
         let inputs = get_tx_in_info_v1(&tx.transaction_body.inputs, utxos)?;
         let certificates = get_certificates_info(&tx.transaction_body.certificates);
         let withdrawals =
-            KeyValuePairs::from(get_withdrawals_info(&tx.transaction_body.withdrawals));
+            KeyValuePairs::from(try_get_withdrawals_info(&tx.transaction_body.withdrawals)?);
         let mint = get_mint_info(&tx.transaction_body.mint);
 
         let redeemers = get_redeemers_info(
@@ -262,7 +262,7 @@ impl TxInfoV2<'_> {
         let inputs = get_tx_in_info_v2(&tx.transaction_body.inputs, utxos)?;
         let certificates = get_certificates_info(&tx.transaction_body.certificates);
         let withdrawals =
-            KeyValuePairs::from(get_withdrawals_info(&tx.transaction_body.withdrawals));
+            KeyValuePairs::from(try_get_withdrawals_info(&tx.transaction_body.withdrawals)?);
         let mint = get_mint_info(&tx.transaction_body.mint);
 
         let redeemers = get_redeemers_info(
@@ -326,7 +326,7 @@ impl TxInfoV3<'_> {
         let certificates = get_certificates_info(&tx.transaction_body.certificates);
 
         let withdrawals =
-            KeyValuePairs::from(get_withdrawals_info(&tx.transaction_body.withdrawals));
+            KeyValuePairs::from(try_get_withdrawals_info(&tx.transaction_body.withdrawals)?);
 
         let mint = get_mint_info(&tx.transaction_body.mint);
 
@@ -635,6 +635,24 @@ pub fn get_withdrawals_info(
         .unwrap_or_default()
 }
 
+fn try_get_withdrawals_info(
+    withdrawals: &Option<BTreeMap<RewardAccount, Coin>>,
+) -> Result<Vec<(Address, Coin)>, Error> {
+    let Some(w) = withdrawals.as_ref() else {
+        return Ok(Vec::new());
+    };
+
+    w.iter()
+        .sorted_by(|(accnt_a, _), (accnt_b, _)| cmp_reward_accounts(accnt_a, accnt_b))
+        .map(
+            |(reward_account, coin)| match Address::from_bytes(reward_account) {
+                Ok(addr @ Address::Stake(_)) => Ok((addr, *coin)),
+                _ => Err(Error::BadWithdrawalAddress),
+            },
+        )
+        .collect()
+}
+
 pub fn get_validity_range_info(
     body: &TransactionBody,
     slot_config: &SlotConfig,
@@ -869,14 +887,12 @@ pub fn find_script(
                 lookup_script(&hash)
             }),
 
-        RedeemerTag::Reward => get_withdrawals_info(&tx.transaction_body.withdrawals)
+        RedeemerTag::Reward => try_get_withdrawals_info(&tx.transaction_body.withdrawals)?
             .get(redeemer.index as usize)
             .ok_or(Error::MissingScriptForRedeemer)
             .and_then(|(addr, _)| {
-                let stake_addr = if let Address::Stake(stake_addr) = addr {
-                    stake_addr
-                } else {
-                    unreachable!("withdrawal always contains stake addresses")
+                let Address::Stake(stake_addr) = addr else {
+                    return Err(Error::BadWithdrawalAddress);
                 };
 
                 if let StakePayload::Script(hash) = stake_addr.payload() {
@@ -1408,5 +1424,162 @@ mod tests {
                 assert_eq!(super::sort_reward_accounts(a, b), cmp_reward_accounts(a, b));
             }
         }
+    }
+
+    fn shelley_payment_address() -> Bytes {
+        let mut addr = vec![0x61];
+        addr.extend_from_slice(&[0xaa; 28]);
+        addr.into()
+    }
+
+    fn byron_address() -> Bytes {
+        hex::decode(
+            "82d818582183581c00000000000000000000000000000000000000000000000000000000a0001a81462e8e",
+        )
+        .unwrap()
+        .into()
+    }
+
+    fn reward_redeemer() -> super::Redeemer {
+        use pallas_primitives::{
+            ExUnits, PlutusData,
+            conway::{BigInt, RedeemerTag},
+        };
+
+        super::Redeemer {
+            tag: RedeemerTag::Reward,
+            index: 0,
+            data: PlutusData::BigInt(BigInt::Int(0_i64.into())),
+            ex_units: ExUnits { mem: 0, steps: 0 },
+        }
+    }
+
+    fn conway_tx_bytes_with_withdrawals(
+        withdrawals: BTreeMap<Bytes, super::Coin>,
+        with_redeemer: bool,
+    ) -> Vec<u8> {
+        use pallas_codec::minicbor;
+        use pallas_primitives::conway::{Redeemers, Tx, WitnessSet};
+
+        const EMPTY_CONWAY_TX_CBOR: [u8; 11] = [
+            0x84, // tx
+            0xa3, 0x00, 0x80, 0x01, 0x80, 0x02, 0x00, // body: inputs, outputs, fee
+            0xa0, // empty witness set
+            0xf5, 0xf6, // valid, no aux
+        ];
+
+        let mut tx: Tx<'_> = minicbor::decode(&EMPTY_CONWAY_TX_CBOR).unwrap();
+        let mut body = (*tx.transaction_body).clone();
+        body.withdrawals = Some(withdrawals);
+        let body_bytes = minicbor::to_vec(&body).unwrap();
+        tx.transaction_body = minicbor::decode(&body_bytes).unwrap();
+
+        let ws_bytes;
+        if with_redeemer {
+            let ws = WitnessSet {
+                vkeywitness: None,
+                native_script: None,
+                bootstrap_witness: None,
+                plutus_v1_script: None,
+                plutus_data: None,
+                redeemer: Some(KeepRaw::from(Redeemers::List(vec![reward_redeemer()]))),
+                plutus_v2_script: None,
+                plutus_v3_script: None,
+            };
+            ws_bytes = minicbor::to_vec(&ws).unwrap();
+            tx.transaction_witness_set = minicbor::decode(&ws_bytes).unwrap();
+        }
+
+        minicbor::to_vec(&tx).unwrap()
+    }
+
+    #[test]
+    fn malformed_withdrawal_keys_return_bad_withdrawal_address() {
+        use super::{Error, HashMap, SlotConfig, TxInfoV1, TxInfoV2, TxInfoV3, find_script};
+        use pallas_codec::minicbor;
+        use pallas_primitives::conway::Tx;
+
+        let short_key = Bytes::from(vec![1, 2, 3, 4, 5]);
+        let payment_key = shelley_payment_address();
+        let byron_key = byron_address();
+
+        assert!(Address::from_bytes(&short_key).is_err());
+        assert!(matches!(
+            Address::from_bytes(&payment_key),
+            Ok(Address::Shelley(_))
+        ));
+        assert!(matches!(
+            Address::from_bytes(&byron_key),
+            Ok(Address::Byron(_))
+        ));
+
+        let table = DataLookupTable {
+            datum: HashMap::new(),
+            scripts: HashMap::new(),
+        };
+        let redeemer = reward_redeemer();
+        let valid_script = reward_account(0xf1);
+
+        for (label, key) in [
+            ("short", short_key),
+            ("payment", payment_key),
+            ("byron", byron_key),
+        ] {
+            for withdrawals in [
+                BTreeMap::from([(key.clone(), 1)]),
+                BTreeMap::from([(key.clone(), 1), (valid_script.clone(), 2)]),
+            ] {
+                let tx_bytes = conway_tx_bytes_with_withdrawals(withdrawals, true);
+                let tx: Tx<'_> = minicbor::decode(&tx_bytes).unwrap();
+
+                assert!(
+                    matches!(
+                        find_script(&redeemer, &tx, &[], &table),
+                        Err(Error::BadWithdrawalAddress)
+                    ),
+                    "find_script should reject {label} withdrawal key"
+                );
+                assert!(
+                    matches!(
+                        TxInfoV1::from_transaction(&tx, &[], &SlotConfig::default()),
+                        Err(Error::BadWithdrawalAddress)
+                    ),
+                    "TxInfoV1 should reject {label} withdrawal key"
+                );
+                assert!(
+                    matches!(
+                        TxInfoV2::from_transaction(&tx, &[], &SlotConfig::default()),
+                        Err(Error::BadWithdrawalAddress)
+                    ),
+                    "TxInfoV2 should reject {label} withdrawal key"
+                );
+                assert!(
+                    matches!(
+                        TxInfoV3::from_transaction(&tx, &[], &SlotConfig::default()),
+                        Err(Error::BadWithdrawalAddress)
+                    ),
+                    "TxInfoV3 should reject {label} withdrawal key"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn tx_info_v3_withdrawals_preserve_ledger_order() {
+        use super::{SlotConfig, TxInfo, TxInfoV3};
+        use pallas_codec::minicbor;
+        use pallas_primitives::conway::Tx;
+
+        let pair = BTreeMap::from([(reward_account(0xe1), 1), (reward_account(0xf1), 2)]);
+        let expected = get_withdrawals_info(&Some(pair.clone()));
+
+        let tx_bytes = conway_tx_bytes_with_withdrawals(pair, false);
+        let tx: Tx<'_> = minicbor::decode(&tx_bytes).unwrap();
+        let TxInfo::V3(info) =
+            TxInfoV3::from_transaction(&tx, &[], &SlotConfig::default()).unwrap()
+        else {
+            panic!("expected TxInfo::V3");
+        };
+        assert_eq!(info.withdrawals.as_slice(), expected.as_slice());
     }
 }
