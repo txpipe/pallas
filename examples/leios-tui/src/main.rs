@@ -256,4 +256,110 @@ mod tests {
         let screen = terminal.backend().to_string();
         assert!(screen.contains("connection refused"), "{screen}");
     }
+
+    #[tokio::test]
+    async fn the_dashboard_starts_sync_after_the_tip_is_ready_and_quits_on_q() {
+        let log = logbuf::new_log();
+        let mut node = LeiosNode::new(Dashboard::new(
+            "relay:3001".into(),
+            LEIOS_TESTNET_MAGIC,
+            log,
+        ));
+        let mut terminal = Terminal::new(TestBackend::new(80, 30)).unwrap();
+        let mut quit = pin!(stream::once(async {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            Ok(Event::Key(KeyCode::Char('q').into()))
+        }));
+        let tip = Point::Specific(1_000, vec![0xCD; 32]);
+
+        let run = node.run(&mut terminal, &mut quit, relay(), std::future::ready(tip));
+        tokio::time::timeout(Duration::from_secs(5), run)
+            .await
+            .expect("`q` quits after the tip is ready")
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_tip_from_the_first_connection_starts_chain_sync_on_the_second() {
+        use pallas_network2::behavior::responder::{
+            ResponderBehavior, ResponderCommand, ResponderEvent,
+            handshake::{HandshakeResponder, HandshakeResponderConfig},
+        };
+        use pallas_network2::interface::TcpListenerInterface;
+        use tokio::net::TcpListener;
+        use tokio::sync::{mpsc, oneshot};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let peer = PeerId {
+            host: addr.ip().to_string(),
+            port: addr.port(),
+        };
+        let expected_tip = Point::Specific(1_000, vec![0xCD; 32]);
+        let tip = Tip(expected_tip.clone(), 40);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+
+        let responder = tokio::spawn(async move {
+            let behavior = ResponderBehavior {
+                handshake: HandshakeResponder::new(HandshakeResponderConfig {
+                    supported_version: VersionTable::v11_and_above_with_query(
+                        LEIOS_TESTNET_MAGIC,
+                        false,
+                    ),
+                }),
+                ..Default::default()
+            };
+            let mut manager = Manager::new(TcpListenerInterface::new(listener), behavior);
+
+            loop {
+                let Some(event) = manager.poll_next().await else {
+                    continue;
+                };
+                match event {
+                    ResponderEvent::PeerInitialized(..) => {
+                        manager.execute(ResponderCommand::Housekeeping);
+                    }
+                    ResponderEvent::IntersectionRequested(pid, points) => {
+                        let _ = tx.send(points.clone());
+                        let found = points.first().cloned().unwrap_or(Point::Origin);
+                        manager.execute(ResponderCommand::ProvideIntersection(
+                            pid,
+                            found,
+                            tip.clone(),
+                        ));
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let (quit_tx, quit_rx) = oneshot::channel::<()>();
+        let mut quit = pin!(stream::once(async move {
+            let _ = quit_rx.await;
+            Ok(Event::Key(KeyCode::Char('q').into()))
+        }));
+        let log = logbuf::new_log();
+        let mut node = LeiosNode::new(Dashboard::new(addr.to_string(), LEIOS_TESTNET_MAGIC, log));
+        let mut terminal = Terminal::new(TestBackend::new(80, 30)).unwrap();
+
+        let (run_res, (first, second)) = tokio::time::timeout(Duration::from_secs(20), async {
+            tokio::join!(
+                node.run(&mut terminal, &mut quit, peer.clone(), relay_tip(peer)),
+                async {
+                    let first = rx.recv().await.expect("first intersection request");
+                    let second = rx.recv().await.expect("second intersection request");
+                    let _ = quit_tx.send(());
+                    (first, second)
+                }
+            )
+        })
+        .await
+        .expect("both connections should request intersections");
+
+        responder.abort();
+
+        run_res.unwrap();
+        assert_eq!(first, vec![Point::Origin]);
+        assert_eq!(second, vec![expected_tip, Point::Origin]);
+    }
 }

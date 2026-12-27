@@ -158,6 +158,17 @@ impl LeiosNode {
         }
     }
 
+    async fn start_from_tip(&mut self, peer: PeerId) {
+        let tip = relay_tip(peer.clone()).await;
+        tracing::info!(tip = %fmt_eb(&tip), "relay tip read");
+
+        self.network.execute(InitiatorCommand::IncludePeer(peer));
+        // The Leios overlay diffuses EBs over the same connection independently of
+        // where we are in chain-sync.
+        self.network
+            .execute(InitiatorCommand::StartSync(sync_start(tip)));
+    }
+
     async fn tick(&mut self) {
         select! {
             _ = self.housekeeping_interval.tick() => {
@@ -342,14 +353,7 @@ async fn main() {
         "connecting to Leios testnet"
     );
 
-    let tip = relay_tip(peer.clone()).await;
-    tracing::info!(tip = %fmt_eb(&tip), "relay tip read");
-
-    node.network.execute(InitiatorCommand::IncludePeer(peer));
-    // The Leios overlay diffuses EBs over the same connection independently of
-    // where we are in chain-sync.
-    node.network
-        .execute(InitiatorCommand::StartSync(sync_start(tip)));
+    node.start_from_tip(peer).await;
 
     node.run_forever().await;
 }
@@ -575,5 +579,80 @@ mod tests {
             the_one_request(commands),
             (peer(), eb, leiosfetch::Bitmaps::from_indices(0..1349))
         );
+    }
+
+    #[tokio::test]
+    async fn the_tip_from_the_first_connection_starts_chain_sync_on_the_second() {
+        use pallas_network2::behavior::responder::{
+            ResponderBehavior, ResponderCommand, ResponderEvent,
+            handshake::{HandshakeResponder, HandshakeResponderConfig},
+        };
+        use pallas_network2::interface::TcpListenerInterface;
+        use tokio::net::TcpListener;
+        use tokio::sync::mpsc;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let peer = PeerId {
+            host: addr.ip().to_string(),
+            port: addr.port(),
+        };
+        let expected_tip = Point::Specific(1_000, vec![0xCD; 32]);
+        let tip = Tip(expected_tip.clone(), 40);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+
+        let responder = tokio::spawn(async move {
+            let behavior = ResponderBehavior {
+                handshake: HandshakeResponder::new(HandshakeResponderConfig {
+                    supported_version: VersionTable::v11_and_above_with_query(
+                        LEIOS_TESTNET_MAGIC,
+                        false,
+                    ),
+                }),
+                ..Default::default()
+            };
+            let mut manager = Manager::new(TcpListenerInterface::new(listener), behavior);
+
+            loop {
+                let Some(event) = manager.poll_next().await else {
+                    continue;
+                };
+                match event {
+                    ResponderEvent::PeerInitialized(..) => {
+                        manager.execute(ResponderCommand::Housekeeping);
+                    }
+                    ResponderEvent::IntersectionRequested(pid, points) => {
+                        let _ = tx.send(points.clone());
+                        let found = points.first().cloned().unwrap_or(Point::Origin);
+                        manager.execute(ResponderCommand::ProvideIntersection(
+                            pid,
+                            found,
+                            tip.clone(),
+                        ));
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let (first, second) = tokio::time::timeout(Duration::from_secs(20), async {
+            let mut node = LeiosNode::new();
+            node.start_from_tip(peer).await;
+            let first = rx.recv().await.expect("first intersection request");
+            let second = loop {
+                select! {
+                    _ = node.tick() => {}
+                    points = rx.recv() => break points.expect("second intersection request"),
+                }
+            };
+            (first, second)
+        })
+        .await
+        .expect("both connections should request intersections");
+
+        responder.abort();
+
+        assert_eq!(first, vec![Point::Origin]);
+        assert_eq!(second, vec![expected_tip, Point::Origin]);
     }
 }

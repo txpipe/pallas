@@ -18,3 +18,4 @@ tracing-subscriber = { version = "0.3.19", features = ["env-filter"] }
 
 [dev-dependencies]
 pallas-crypto = { path = "../../pallas-crypto" }
+tokio = { version = "1.27.0", features = ["net", "sync"] }
