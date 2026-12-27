@@ -155,10 +155,17 @@ If there's no additive form, don't open the break against `main`. Ask a maintain
 it to `vnext` or accepts it on v1.
 
 CI checks PRs to `main` with `cargo-semver-checks` and `cargo-public-api`. Neither sees behavior, so
-green jobs don't prove a change is compatible. To run them locally:
+green jobs don't prove a change is compatible. `cargo-semver-checks`'s default feature heuristic
+includes `dijkstra`, so crates declaring it select their stable features explicitly. To run them
+locally:
 
 ```sh
-cargo semver-checks --workspace --exclude pallas-network2 --exclude pallas-plutus --baseline-rev origin/main --release-type minor
+cargo semver-checks --workspace --exclude pallas-network2 --exclude pallas-plutus --exclude pallas --exclude pallas-hardano --exclude pallas-network --exclude pallas-primitives --exclude pallas-traverse --exclude pallas-utxorpc --exclude pallas-validate --baseline-rev origin/main --release-type minor
+cargo semver-checks -p pallas-hardano -p pallas-traverse -p pallas-utxorpc --default-features --baseline-rev origin/main --release-type minor
+cargo semver-checks -p pallas --default-features --features hardano,phase2,relaxed --baseline-rev origin/main --release-type minor
+cargo semver-checks -p pallas-network --default-features --features blueprint --baseline-rev origin/main --release-type minor
+cargo semver-checks -p pallas-primitives --default-features --features relaxed,blueprint --baseline-rev origin/main --release-type minor
+cargo semver-checks -p pallas-validate --default-features --features phase2 --baseline-rev origin/main --release-type minor
 cargo +nightly public-api -p <crate> diff --deny=changed --deny=removed origin/main..HEAD
 ```
 
