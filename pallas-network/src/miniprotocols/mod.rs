@@ -10,6 +10,9 @@ pub mod chainsync;
 pub mod handshake;
 /// Keep-alive mini-protocol: liveness pings to detect dead peers.
 pub mod keepalive;
+/// Leios-fetch mini-protocol: download endorser blocks and their transactions.
+#[cfg(feature = "dijkstra")]
+pub mod leiosfetch;
 /// Local-message-notification mini-protocol (DMQ): receive notifications from the node.
 pub mod localmsgnotification;
 /// Local-message-submission mini-protocol (DMQ): submit messages to the node.
