@@ -626,6 +626,33 @@ mod tests {
     }
 
     #[test]
+    fn checks_the_final_transaction_hash() {
+        let fixture = decode_hex_fixture(include_str!(
+            "../../test_data/dijkstra-rc-2026w45-23123.block"
+        ));
+        let mut raw_txs = extract_raw_txs(&fixture);
+        let (eb_bytes, announcement) = make_eb_and_announcement(&raw_txs);
+        let references = check_endorser_block(&announcement, &eb_bytes).unwrap();
+        let index = raw_txs.len() - 1;
+        *raw_txs[index].last_mut().unwrap() ^= 0x01;
+
+        assert!(matches!(
+            check_transactions(&references, &raw_txs),
+            Err(Error::TransactionHashMismatch { index: actual, .. }) if actual == index
+        ));
+    }
+
+    #[test]
+    fn inline_refuses_complete_cbor_that_is_not_a_transaction() {
+        let empty_cert = decode_hex_fixture(include_str!("../../test_data/dijkstra8.block"));
+
+        assert!(matches!(
+            inline_transactions(&empty_cert, &[&[0x00][..]]),
+            Err(Error::InvalidBlock(_))
+        ));
+    }
+
+    #[test]
     fn size_trailing_and_invalid_tx_errors() {
         let fixture = decode_hex_fixture(include_str!(
             "../../test_data/dijkstra-rc-2026w45-23123.block"
