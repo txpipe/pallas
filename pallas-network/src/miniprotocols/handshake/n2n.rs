@@ -14,6 +14,10 @@ const PROTOCOL_V11: u64 = 11;
 const PROTOCOL_V12: u64 = 12;
 const PROTOCOL_V13: u64 = 13;
 const PROTOCOL_V14: u64 = 14;
+/// N2N protocol version 15.
+pub const PROTOCOL_V15: u64 = 15;
+/// N2N protocol version 16 (carries the Leios mini-protocols).
+pub const PROTOCOL_V16: u64 = 16;
 
 const PEER_SHARING_DISABLED: u8 = 0;
 
@@ -172,6 +176,23 @@ impl VersionTable {
                 ),
             ),
         ]
+        .into_iter()
+        .collect::<HashMap<u64, VersionData>>();
+
+        VersionTable { values }
+    }
+
+    /// Build a version table offering only N2N version 16 with `query=false`.
+    pub fn only_v16(network_magic: u64) -> VersionTable {
+        let values = [(
+            PROTOCOL_V16,
+            VersionData::new(
+                network_magic,
+                true,
+                Some(PEER_SHARING_DISABLED),
+                Some(false),
+            ),
+        )]
         .into_iter()
         .collect::<HashMap<u64, VersionData>>();
 
@@ -543,5 +564,57 @@ mod tests {
             ExtendedVersionData(VersionData::new(164, true, None, None))
         );
         assert_eq!(decoder.position(), bytes.len());
+    }
+
+    /// `PROTOCOL_V15` and `PROTOCOL_V16` carry the expected version numbers.
+    #[test]
+    fn v15_and_v16_constants() {
+        assert_eq!(PROTOCOL_V15, 15);
+        assert_eq!(PROTOCOL_V16, 16);
+    }
+
+    /// `only_v16` builds a single-entry table with four-field version data.
+    #[test]
+    fn only_v16_builds_one_four_field_entry() {
+        let table = VersionTable::only_v16(1);
+
+        assert_eq!(table.values.len(), 1);
+        assert_eq!(
+            table.values.get(&PROTOCOL_V16),
+            Some(&VersionData::new(1, true, Some(0), Some(false)))
+        );
+    }
+
+    /// `only_v16` encodes to one map entry with a four-field version-data array and round-trips.
+    #[test]
+    fn only_v16_encodes_one_entry_with_four_fields() {
+        let expected = [0xa1, 0x10, 0x84, 0x01, 0xf5, 0x00, 0xf4];
+        let table = VersionTable::only_v16(1);
+
+        let bytes = pallas_codec::minicbor::to_vec(&table).unwrap();
+        assert_eq!(bytes, expected);
+
+        let decoded: VersionTable = pallas_codec::minicbor::decode(&bytes).unwrap();
+        assert_eq!(decoded.values, table.values);
+    }
+
+    /// Existing tables do not offer versions 15 or 16.
+    #[test]
+    fn existing_tables_omit_v15_and_v16() {
+        for (name, table) in [
+            ("v7_and_above", VersionTable::v7_and_above(1)),
+            (
+                "v7_and_above_with_query",
+                VersionTable::v7_and_above_with_query(1, true),
+            ),
+            ("v11_and_above", VersionTable::v11_and_above(1)),
+            (
+                "v11_and_above_with_query",
+                VersionTable::v11_and_above_with_query(1, true),
+            ),
+        ] {
+            assert!(!table.values.contains_key(&PROTOCOL_V15), "{name}");
+            assert!(!table.values.contains_key(&PROTOCOL_V16), "{name}");
+        }
     }
 }
