@@ -60,6 +60,9 @@ pub mod flat;
 /// Shared re-export of `minicbor` across all Pallas crates.
 pub use minicbor;
 
+#[doc(hidden)]
+pub mod fast;
+
 pub mod scan;
 
 pub mod tree;
@@ -94,7 +97,7 @@ macro_rules! codec_by_datatype {
     ) => {
         impl<$( $lifetime, )? '__b $(:$lifetime)?,  C> minicbor::decode::Decode<'__b, C> for $enum_name $(<$lifetime>)? {
             fn decode(d: &mut minicbor::Decoder<'__b>, ctx: &mut C) -> Result<Self, minicbor::decode::Error> {
-                match d.datatype()? {
+                match $crate::fast::datatype(d)? {
                     $( minicbor::data::Type::Array => {
                         d.array()?;
                         // Using the identifiers trivially to ensure repetition.

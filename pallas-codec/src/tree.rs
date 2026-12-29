@@ -26,7 +26,8 @@
 
 use std::cmp::Ordering;
 
-use minicbor::{Decoder, data::Type, decode::Error};
+use crate::fast;
+use minicbor::{Decoder, decode::Error};
 
 /// Depth limit Pallas's own recursive types decode with, through
 /// [`decode_tree_with_max_depth`]: they fail once a node would sit under this
@@ -83,6 +84,7 @@ struct Frame<B> {
 }
 
 impl<B> Frame<B> {
+    #[inline]
     fn begin<'b, C, T>(d: &mut Decoder<'b>, ctx: &mut C) -> Result<Self, Error>
     where
         T: TreeDecode<'b, C, Builder = B>,
@@ -91,17 +93,29 @@ impl<B> Frame<B> {
         Ok(Self { builder, arity })
     }
 
+    #[inline]
     fn expects_child(&mut self, d: &mut Decoder<'_>) -> Result<bool, Error> {
         match self.arity {
             Arity::Leaf | Arity::Fixed(0) => Ok(false),
             Arity::Fixed(_) => Ok(true),
-            Arity::Indefinite if d.datatype()? == Type::Break => {
-                d.skip()?;
+            Arity::Indefinite if fast::take_break(d)? => {
                 self.arity = Arity::Leaf;
                 Ok(false)
             }
             Arity::Indefinite => Ok(true),
         }
+    }
+
+    #[inline]
+    fn attach<'b, C, T>(&mut self, child: T) -> Result<(), Error>
+    where
+        T: TreeDecode<'b, C, Builder = B>,
+    {
+        T::child(&mut self.builder, child)?;
+        if let Arity::Fixed(remaining) = &mut self.arity {
+            *remaining -= 1;
+        }
+        Ok(())
     }
 }
 
@@ -135,19 +149,20 @@ where
                     "CBOR nesting exceeds the decode depth limit",
                 ));
             }
-            parents.push(current);
-            current = Frame::begin::<C, T>(d, ctx)?;
+            let child = Frame::begin::<C, T>(d, ctx)?;
+            if let Arity::Leaf = child.arity {
+                current.attach::<C, T>(T::end(child.builder, d, ctx)?)?;
+            } else {
+                parents.push(std::mem::replace(&mut current, child));
+            }
             continue;
         }
         let node = T::end(current.builder, d, ctx)?;
-        let Some(mut parent) = parents.pop() else {
+        let Some(parent) = parents.pop() else {
             return Ok(node);
         };
-        T::child(&mut parent.builder, node)?;
-        if let Arity::Fixed(remaining) = &mut parent.arity {
-            *remaining -= 1;
-        }
         current = parent;
+        current.attach::<C, T>(node)?;
     }
 }
 
@@ -356,6 +371,7 @@ pub fn drop_children<S: TreeNode>(node: &mut S) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use minicbor::data::Type;
 
     #[derive(Debug, PartialEq)]
     enum Node {
