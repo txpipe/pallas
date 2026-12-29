@@ -20,6 +20,8 @@ use crate::miniprotocols::{
     PROTOCOL_N2N_TX_SUBMISSION, blockfetch, chainsync, handshake, keepalive, localmsgnotification,
     localmsgsubmission, localstate, localtxsubmission, peersharing, txmonitor, txsubmission,
 };
+#[cfg(feature = "dijkstra")]
+use crate::miniprotocols::{PROTOCOL_N2N_LEIOS_FETCH, leiosfetch};
 
 use crate::multiplexer::{self, Bearer, RunningPlexer};
 
@@ -174,74 +176,86 @@ pub struct PeerClient {
     pub peersharing: peersharing::Client,
 }
 
+async fn connect_peer(
+    addr: impl ToSocketAddrs,
+    versions: n2n::VersionTable,
+    extra_protocol: Option<multiplexer::Protocol>,
+) -> Result<(PeerClient, Option<multiplexer::AgentChannel>), Error> {
+    let bearer = Bearer::connect_tcp(addr)
+        .await
+        .map_err(Error::ConnectFailure)?;
+
+    let mut plexer = multiplexer::Plexer::new(bearer);
+
+    let channel = plexer.subscribe_client(PROTOCOL_N2N_HANDSHAKE);
+    let mut handshake = handshake::Client::new(channel);
+
+    let mut cs_channel = plexer.subscribe_client(PROTOCOL_N2N_CHAIN_SYNC);
+    let mut bf_channel = plexer.subscribe_client(PROTOCOL_N2N_BLOCK_FETCH);
+    let mut txsub_channel = plexer.subscribe_client(PROTOCOL_N2N_TX_SUBMISSION);
+    let mut peersharing_channel = plexer.subscribe_client(PROTOCOL_N2N_PEER_SHARING);
+    let mut extra_channel = extra_protocol.map(|protocol| plexer.subscribe_client(protocol));
+
+    // The keep-alive loop runs while any of the caller's agents exists.
+    let (in_use, unused) = tokio::sync::mpsc::channel(1);
+    for channel in [
+        &mut cs_channel,
+        &mut bf_channel,
+        &mut txsub_channel,
+        &mut peersharing_channel,
+    ] {
+        channel.mark_in_use(in_use.clone());
+    }
+    if let Some(channel) = extra_channel.as_mut() {
+        channel.mark_in_use(in_use.clone());
+    }
+    drop(in_use);
+
+    let channel = plexer.subscribe_client(PROTOCOL_N2N_KEEP_ALIVE);
+    let keepalive = keepalive::Client::new(channel);
+
+    let plexer = plexer.spawn_until_unused();
+
+    let handshake = match plexer
+        .abort_if_cancelled(handshake.handshake(versions))
+        .await
+    {
+        Ok(confirmation) => confirmation,
+        Err(err) => {
+            plexer.abort_and_join().await;
+            return Err(Error::HandshakeProtocol(err));
+        }
+    };
+
+    if let handshake::Confirmation::Rejected(reason) = handshake {
+        error!(?reason, "handshake refused");
+        plexer.abort_and_join().await;
+        return Err(Error::IncompatibleVersion);
+    }
+
+    let keepalive = tokio::spawn(KeepAliveLoop::run_client_while_used(
+        keepalive,
+        Duration::from_secs(DEFAULT_KEEP_ALIVE_INTERVAL_SEC),
+        unused,
+    ));
+
+    let client = PeerClient {
+        plexer,
+        keepalive,
+        chainsync: chainsync::Client::new(cs_channel),
+        blockfetch: blockfetch::Client::new(bf_channel),
+        txsubmission: txsubmission::Client::new(txsub_channel),
+        peersharing: peersharing::Client::new(peersharing_channel),
+    };
+
+    Ok((client, extra_channel))
+}
+
 impl PeerClient {
     /// Connect to `addr` and perform the N2N handshake using the given network magic.
     pub async fn connect(addr: impl ToSocketAddrs, magic: u64) -> Result<Self, Error> {
-        let bearer = Bearer::connect_tcp(addr)
-            .await
-            .map_err(Error::ConnectFailure)?;
-
-        let mut plexer = multiplexer::Plexer::new(bearer);
-
-        let channel = plexer.subscribe_client(PROTOCOL_N2N_HANDSHAKE);
-        let mut handshake = handshake::Client::new(channel);
-
-        let mut cs_channel = plexer.subscribe_client(PROTOCOL_N2N_CHAIN_SYNC);
-        let mut bf_channel = plexer.subscribe_client(PROTOCOL_N2N_BLOCK_FETCH);
-        let mut txsub_channel = plexer.subscribe_client(PROTOCOL_N2N_TX_SUBMISSION);
-        let mut peersharing_channel = plexer.subscribe_client(PROTOCOL_N2N_PEER_SHARING);
-
-        // The keep-alive loop runs while any of the caller's agents exists.
-        let (in_use, unused) = tokio::sync::mpsc::channel(1);
-        for channel in [
-            &mut cs_channel,
-            &mut bf_channel,
-            &mut txsub_channel,
-            &mut peersharing_channel,
-        ] {
-            channel.mark_in_use(in_use.clone());
-        }
-        drop(in_use);
-
-        let channel = plexer.subscribe_client(PROTOCOL_N2N_KEEP_ALIVE);
-        let keepalive = keepalive::Client::new(channel);
-
-        let plexer = plexer.spawn_until_unused();
-
         let versions = handshake::n2n::VersionTable::v7_and_above(magic);
-
-        let handshake = match plexer
-            .abort_if_cancelled(handshake.handshake(versions))
-            .await
-        {
-            Ok(confirmation) => confirmation,
-            Err(err) => {
-                plexer.abort_and_join().await;
-                return Err(Error::HandshakeProtocol(err));
-            }
-        };
-
-        if let handshake::Confirmation::Rejected(reason) = handshake {
-            error!(?reason, "handshake refused");
-            plexer.abort_and_join().await;
-            return Err(Error::IncompatibleVersion);
-        }
-
-        let keepalive = tokio::spawn(KeepAliveLoop::run_client_while_used(
-            keepalive,
-            Duration::from_secs(DEFAULT_KEEP_ALIVE_INTERVAL_SEC),
-            unused,
-        ));
-
-        let client = Self {
-            plexer,
-            keepalive,
-            chainsync: chainsync::Client::new(cs_channel),
-            blockfetch: blockfetch::Client::new(bf_channel),
-            txsubmission: txsubmission::Client::new(txsub_channel),
-            peersharing: peersharing::Client::new(peersharing_channel),
-        };
-
+        let (client, _) = connect_peer(addr, versions, None).await?;
         Ok(client)
     }
 
@@ -354,6 +368,84 @@ impl PeerClient {
     }
 }
 
+/// Node-to-node Ouroboros client connected at version 16 with LeiosFetch.
+///
+/// Bundles the same mini-protocols as [`PeerClient`] plus
+/// [`leiosfetch::Client`] on channel 19 over a single bearer. The connection
+/// closes once the client is dropped, or once every agent moved out of it is.
+/// [`Self::abort`] closes it at once.
+#[cfg(feature = "dijkstra")]
+pub struct LeiosPeerClient {
+    /// Underlying running multiplexer.
+    pub plexer: RunningPlexer,
+    /// Handle to the spawned keep-alive task.
+    pub keepalive: KeepAliveHandle,
+    /// Chain-sync client (node-to-node).
+    pub chainsync: chainsync::N2NClient,
+    /// Block-fetch client.
+    pub blockfetch: blockfetch::Client,
+    /// Tx-submission client.
+    pub txsubmission: txsubmission::Client,
+    /// Peer-sharing client.
+    pub peersharing: peersharing::Client,
+    /// Leios-fetch client.
+    pub leiosfetch: leiosfetch::Client,
+}
+
+#[cfg(feature = "dijkstra")]
+impl LeiosPeerClient {
+    /// Connect to `addr` and perform the N2N version 16 handshake for `magic`.
+    pub async fn connect(addr: impl ToSocketAddrs, magic: u64) -> Result<Self, Error> {
+        let versions = handshake::n2n::VersionTable::only_v16(magic);
+        let (peer, leiosfetch_channel) =
+            connect_peer(addr, versions, Some(PROTOCOL_N2N_LEIOS_FETCH)).await?;
+        let leiosfetch_channel = leiosfetch_channel.expect("leiosfetch channel was subscribed");
+
+        Ok(Self {
+            plexer: peer.plexer,
+            keepalive: peer.keepalive,
+            chainsync: peer.chainsync,
+            blockfetch: peer.blockfetch,
+            txsubmission: peer.txsubmission,
+            peersharing: peer.peersharing,
+            leiosfetch: leiosfetch::Client::new(leiosfetch_channel),
+        })
+    }
+
+    /// Get mutable access to the chain-sync client.
+    pub fn chainsync(&mut self) -> &mut chainsync::N2NClient {
+        &mut self.chainsync
+    }
+
+    /// Get mutable access to the block-fetch client.
+    pub fn blockfetch(&mut self) -> &mut blockfetch::Client {
+        &mut self.blockfetch
+    }
+
+    /// Get mutable access to the tx-submission client.
+    pub fn txsubmission(&mut self) -> &mut txsubmission::Client {
+        &mut self.txsubmission
+    }
+
+    /// Get mutable access to the peer-sharing client.
+    pub fn peersharing(&mut self) -> &mut peersharing::Client {
+        &mut self.peersharing
+    }
+
+    /// Get mutable access to the Leios-fetch client.
+    pub fn leiosfetch(&mut self) -> &mut leiosfetch::Client {
+        &mut self.leiosfetch
+    }
+
+    /// Abort the keep-alive loop and the multiplexer, and wait until both are
+    /// gone, so the connection is closed on return.
+    pub async fn abort(self) {
+        self.keepalive.abort();
+        let _ = self.keepalive.await;
+        self.plexer.abort_and_join().await;
+    }
+}
+
 /// Node-to-node Ouroboros server. Accepts a peer connection and exposes the
 /// server side of each mini-protocol carried over the bearer.
 pub struct PeerServer {
@@ -371,6 +463,8 @@ pub struct PeerServer {
     pub keepalive: keepalive::Server,
     /// Peer-sharing server.
     pub peersharing: peersharing::Server,
+    #[cfg(feature = "dijkstra")]
+    leiosfetch: leiosfetch::Server,
     accepted_address: Option<SocketAddr>,
     accepted_version: Option<(u64, n2n::VersionData)>,
 }
@@ -386,6 +480,8 @@ impl PeerServer {
         let txsub_channel = plexer.subscribe_server(PROTOCOL_N2N_TX_SUBMISSION);
         let keepalive_channel = plexer.subscribe_server(PROTOCOL_N2N_KEEP_ALIVE);
         let peersharing_channel = plexer.subscribe_server(PROTOCOL_N2N_PEER_SHARING);
+        #[cfg(feature = "dijkstra")]
+        let leiosfetch_channel = plexer.subscribe_server(PROTOCOL_N2N_LEIOS_FETCH);
 
         let hs = handshake::N2NServer::new(hs_channel);
         let cs = chainsync::N2NServer::new(cs_channel);
@@ -393,6 +489,8 @@ impl PeerServer {
         let txsub = txsubmission::Server::new(txsub_channel);
         let keepalive = keepalive::Server::new(keepalive_channel);
         let peersharing = peersharing::Server::new(peersharing_channel);
+        #[cfg(feature = "dijkstra")]
+        let leiosfetch = leiosfetch::Server::new(leiosfetch_channel);
 
         let plexer = plexer.spawn();
 
@@ -404,6 +502,8 @@ impl PeerServer {
             txsubmission: txsub,
             keepalive,
             peersharing,
+            #[cfg(feature = "dijkstra")]
+            leiosfetch,
             accepted_address: None,
             accepted_version: None,
         }
@@ -501,6 +601,12 @@ impl PeerServer {
     /// Get mutable access to the peer-sharing server.
     pub fn peersharing(&mut self) -> &mut peersharing::Server {
         &mut self.peersharing
+    }
+
+    /// Get mutable access to the Leios-fetch server.
+    #[cfg(feature = "dijkstra")]
+    pub fn leiosfetch(&mut self) -> &mut leiosfetch::Server {
+        &mut self.leiosfetch
     }
 
     /// Remote socket address of the accepted peer.

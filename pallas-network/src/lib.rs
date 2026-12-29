@@ -47,8 +47,9 @@
 //!
 //! - `dijkstra` — decodes Dijkstra tx rejections (`ShelleyBasedEra::Dijkstra`,
 //!   `TxValidationError::DijkstraTxValidationError`,
-//!   `localtxsubmission::dijkstra`) and adds `queries_v16::dijkstra` and
-//!   `miniprotocols::leiosfetch`. Its API
+//!   `localtxsubmission::dijkstra`) and adds `queries_v16::dijkstra`,
+//!   `miniprotocols::leiosfetch`, `facades::LeiosPeerClient`, and
+//!   `PeerServer::leiosfetch`. Its API
 //!   may still change in a minor release. Cargo turns a feature on for the
 //!   whole build.
 //! - `unstable` — compatibility alias for `dijkstra`.
