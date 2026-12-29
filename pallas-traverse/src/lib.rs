@@ -55,8 +55,8 @@
 //!
 //! # Feature flags
 //!
-//! - `dijkstra` — adds Dijkstra to the `MultiEra*` types and makes
-//!   `MultiEraHeader` non-exhaustive, so a match over it needs a wildcard arm.
+//! - `dijkstra` — adds Dijkstra to the `MultiEra*` types, exposes `leios`, and
+//!   makes `MultiEraHeader` non-exhaustive, so a match over it needs a wildcard arm.
 //!   Its API may still change in a minor release.
 //!   Cargo turns a feature on for the whole build.
 //! - `unstable` — compatibility alias for `dijkstra`.
@@ -113,6 +113,9 @@ pub mod hashes;
 pub mod header;
 /// Helpers for transaction inputs across eras.
 pub mod input;
+/// Helpers for checking Leios endorser blocks and inlining their transactions.
+#[cfg(feature = "dijkstra")]
+pub mod leios;
 /// Helpers for transaction metadata.
 pub mod meta;
 /// Helpers for transaction outputs across eras.
@@ -864,6 +867,7 @@ mod attribute_tests {
     /// which a caller may match exhaustively until the next major release.
     const PUBLIC_ENUMS: &[(&str, Presence, NonExhaustive)] = &[
         ("governance::ParamRead", DijkstraOnly, Always),
+        ("leios::Error", DijkstraOnly, Always),
         ("lib::Era", EveryBuild, Always),
         ("lib::Error", EveryBuild, Never),
         ("lib::Feature", EveryBuild, Always),
