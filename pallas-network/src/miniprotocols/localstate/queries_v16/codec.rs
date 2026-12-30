@@ -550,7 +550,7 @@ impl<'b, C> minicbor::decode::Decode<'b, C> for DRep {
             1 => Ok(Self::ScriptHash(d.decode()?)),
             2 => Ok(Self::AlwaysAbstain),
             3 => Ok(Self::AlwaysNoConfidence),
-            _ => unreachable!(),
+            _ => Err(minicbor::decode::Error::message("Unknown variant for DRep")),
         }
     }
 }
@@ -594,7 +594,9 @@ impl<'b, C> minicbor::decode::Decode<'b, C> for CommitteeAuthorization {
         match d.u16()? {
             0 => Ok(Self::HotCredential(d.decode()?)),
             1 => Ok(Self::MemberResigned(d.decode()?)),
-            _ => unreachable!(),
+            _ => Err(minicbor::decode::Error::message(
+                "Unknown variant for CommitteeAuthorization",
+            )),
         }
     }
 }
@@ -631,7 +633,9 @@ impl<'b, C> minicbor::decode::Decode<'b, C> for FuturePParams {
             0 => Ok(FuturePParams::NoPParamsUpdate),
             1 => Ok(FuturePParams::DefinitePParamsUpdate(d.decode()?)),
             2 => Ok(FuturePParams::PotentialPParamsUpdate(d.decode()?)),
-            _ => unreachable!(),
+            _ => Err(minicbor::decode::Error::message(
+                "Unknown variant for FuturePParams",
+            )),
         }
     }
 }
@@ -681,7 +685,9 @@ impl<'b, C> minicbor::decode::Decode<'b, C> for GovAction {
             )),
             5 => Ok(Self::NewConstitution(d.decode()?, d.decode()?)),
             6 => Ok(Self::InfoAction),
-            _ => unreachable!(),
+            _ => Err(minicbor::decode::Error::message(
+                "Unknown variant for GovAction",
+            )),
         }
     }
 }
@@ -795,7 +801,9 @@ impl<'b, C> minicbor::decode::Decode<'b, C> for NextEpochChange {
             2 => Ok(Self::NoChangeExpected),
             3 => Ok(Self::ToBeExpired),
             4 => Ok(Self::TermAdjusted(d.decode()?)),
-            _ => unreachable!(),
+            _ => Err(minicbor::decode::Error::message(
+                "Unknown variant for NextEpochChange",
+            )),
         }
     }
 }
