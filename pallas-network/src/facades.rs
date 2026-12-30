@@ -48,7 +48,9 @@ pub enum Error {
     #[error("keepalive server loop error")]
     KeepAliveServerLoop(keepalive::ServerError),
 
-    /// The remote rejected every version offered in the handshake.
+    /// The handshake ended without an agreed version: the remote rejected every
+    /// version offered, or, for a server, we refused the client's proposal or
+    /// the client only queried the versions we support.
     #[error("handshake version not accepted")]
     IncompatibleVersion,
 }
@@ -528,6 +530,10 @@ impl PeerServer {
     /// is disconnected, and the call returns [`Error::ConnectFailure`] with
     /// [`std::io::ErrorKind::TimedOut`]. Needs a Tokio runtime with timers
     /// enabled.
+    ///
+    /// A client that proposes a query-mode handshake gets the versions we
+    /// support in a query reply, and the call returns
+    /// [`Error::IncompatibleVersion`], as no connection follows a query.
     pub async fn accept_with_timeout(
         listener: &TcpListener,
         magic: u64,
@@ -843,6 +849,10 @@ impl NodeServer {
     /// is disconnected, and the call returns [`Error::ConnectFailure`] with
     /// [`std::io::ErrorKind::TimedOut`]. Needs a Tokio runtime with timers
     /// enabled.
+    ///
+    /// A client that proposes a query-mode handshake gets the versions we
+    /// support in a query reply, and the call returns
+    /// [`Error::IncompatibleVersion`], as no connection follows a query.
     pub async fn accept_with_timeout(
         listener: &UnixListener,
         magic: u64,
@@ -1124,6 +1134,10 @@ impl DmqServer {
     /// is disconnected, and the call returns [`Error::ConnectFailure`] with
     /// [`std::io::ErrorKind::TimedOut`]. Needs a Tokio runtime with timers
     /// enabled.
+    ///
+    /// A client that proposes a query-mode handshake gets the versions we
+    /// support in a query reply, and the call returns
+    /// [`Error::IncompatibleVersion`], as no connection follows a query.
     pub async fn accept_with_timeout(
         listener: &UnixListener,
         magic: u64,

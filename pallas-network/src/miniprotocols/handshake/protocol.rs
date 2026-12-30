@@ -39,6 +39,15 @@ pub enum Error {
 pub trait NegotiateVersionData: Sized {
     /// Negotiate `self` (ours) against `proposed` (theirs).
     fn negotiate(&self, proposed: &Self) -> Result<Self, String>;
+
+    /// Whether this negotiated payload asks for a query-mode handshake, in
+    /// which the responder answers with its version table (`MsgQueryReply`)
+    /// instead of accepting a version.
+    ///
+    /// Defaults to `false`, for payloads without a query flag.
+    fn is_query(&self) -> bool {
+        false
+    }
 }
 
 /// Map of protocol version numbers to their version-specific payload.
