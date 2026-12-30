@@ -1346,7 +1346,7 @@ mod tests {
     fn a_datum_cut_short_asks_for_more_input() {
         // A constr of a map, a list of either length form and a tag 102 pair.
         let bytes = hex::decode("d8799fa1014102829f03ff80d8669f189f9fd87a80ffffff").unwrap();
-        for end in 0..bytes.len() - 1 {
+        for end in 0..bytes.len() {
             let error = minicbor::decode::<PlutusData>(&bytes[..end]).unwrap_err();
             assert!(error.is_end_of_input(), "cut at {end}: {error}");
         }
