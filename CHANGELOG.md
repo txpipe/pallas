@@ -2,6 +2,23 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.7.0] - 2026-12-30
+
+### 🚀 Features
+
+- *(configs)* Add dijkstra genesis module (#974)
+- *(network)* Add LeiosFetch codec and N2N v16 handshake table (#976)
+- *(traverse)* Check and inline Leios endorser block transactions (#975)
+- *(network)* Add LeiosFetch client, server, and v16 peer facade (#977)
+
+### 🐛 Bug Fixes
+
+- *(validate,plutus)* Reject malformed withdrawal keys and test Leios tip hand-off (#972)
+
+### 🧪 Testing
+
+- *(traverse)* Add Dijkstra block fixtures from cardano-node 12.0.1 (#973)
+
 ## [1.6.0] - 2026-12-27
 
 ### 🚀 Features
@@ -76,6 +93,10 @@ All notable changes to this project will be documented in this file.
 - *(plutus)* Pin full positional parameter order from reference
 - *(plutus)* Add property and small-stack robustness tests (#953)
 - *(primitives,traverse)* Cover Dijkstra certificates and body guards (#966)
+
+### ⚙️ Miscellaneous Tasks
+
+- Release v1.6.0
 
 ## [1.5.2] - 2026-12-07
 
