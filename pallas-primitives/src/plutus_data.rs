@@ -1,3 +1,4 @@
+use pallas_codec::fast;
 use pallas_codec::tree::{
     Arity, IndexedNode, MAX_DECODE_DEPTH, TreeDecode, Visit, cmp_tree, decode_tree_with_max_depth,
     fold_tree, walk_tree,
@@ -289,53 +290,36 @@ fn tag_102_pair_end(d: &mut minicbor::Decoder<'_>) -> Result<(), minicbor::decod
 // Private wrapper so the tree-decoding builder stays out of the public API.
 struct Node(PlutusData);
 
-enum Partial {
+enum Builder {
     Leaf(PlutusData),
-    Array {
-        indefinite: bool,
-        items: Vec<PlutusData>,
-    },
-    /// Keys and values arrive alternately.
-    Map {
-        indefinite: bool,
-        items: Vec<PlutusData>,
-    },
+    Open(Open),
+}
+
+/// A container whose children are still being decoded. When decoding fails the
+/// completed children it owns are released iteratively: `PlutusData` itself
+/// drops recursively, and a completed child can be as deep as the input.
+struct Open {
+    kind: Kind,
+    indefinite: bool,
+    /// For a map, keys and values alternately.
+    children: Vec<PlutusData>,
+}
+
+enum Kind {
+    Array,
+    Map,
     Constr {
         tag: u64,
         any_constructor: Option<u64>,
         /// A tag 102 pair written as an indefinite list, whose break follows
         /// the fields.
         indefinite_pair: bool,
-        indefinite: bool,
-        fields: Vec<PlutusData>,
     },
 }
 
-/// Holds a node's state while its children decode. When decoding fails the
-/// completed children it owns are released iteratively: `PlutusData` itself
-/// drops recursively, and a completed child can be as deep as the input.
-struct Builder(Option<Partial>);
-
-impl Builder {
-    fn new(partial: Partial) -> Self {
-        Self(Some(partial))
-    }
-
-    fn partial(&mut self) -> &mut Partial {
-        self.0.as_mut().expect("taken only when the node ends")
-    }
-}
-
-impl Drop for Builder {
+impl Drop for Open {
     fn drop(&mut self) {
-        let mut pending = match self.0.take() {
-            None | Some(Partial::Leaf(_)) => return,
-            Some(
-                Partial::Array { items, .. }
-                | Partial::Map { items, .. }
-                | Partial::Constr { fields: items, .. },
-            ) => items,
-        };
+        let mut pending = std::mem::take(&mut self.children);
         while let Some(data) = pending.pop() {
             match data {
                 PlutusData::Array(MaybeIndefArray::Def(xs) | MaybeIndefArray::Indef(xs)) => {
@@ -359,26 +343,35 @@ impl Drop for Builder {
 impl<'b, C> TreeDecode<'b, C> for Node {
     type Builder = Builder;
 
+    #[inline]
     fn begin(
         d: &mut minicbor::Decoder<'b>,
         ctx: &mut C,
     ) -> Result<(Builder, Arity), minicbor::decode::Error> {
-        let leaf = |x| Ok((Builder::new(Partial::Leaf(x)), Arity::Leaf));
+        let leaf = |x| Ok((Builder::Leaf(x), Arity::Leaf));
+        let open = |kind, len: Option<u64>, arity| {
+            let open = Open {
+                kind,
+                indefinite: len.is_none(),
+                children: Vec::new(),
+            };
+            Ok((Builder::Open(open), arity))
+        };
 
-        match d.datatype()? {
+        match fast::datatype(d)? {
             Type::Tag => {
-                let tag = d.probe().tag()?;
-
-                if tag == IanaTag::PosBignum.tag() || tag == IanaTag::NegBignum.tag() {
-                    return leaf(PlutusData::BigInt(d.decode_with(ctx)?));
-                }
-
-                let tag = d.tag()?.as_u64();
+                let position = d.position();
+                let tag = fast::tag(d)?.as_u64();
                 let (any_constructor, indefinite_pair) = match tag {
                     121..=127 | 1280..=1400 => (None, false),
                     102 => {
                         let indefinite_pair = tag_102_pair(d)?;
-                        (Some(d.u64()?), indefinite_pair)
+                        (Some(fast::u64(d)?), indefinite_pair)
+                    }
+                    // A bignum.
+                    2 | 3 => {
+                        d.set_position(position);
+                        return leaf(PlutusData::BigInt(d.decode_with(ctx)?));
                     }
                     _ => {
                         return Err(minicbor::decode::Error::message(
@@ -386,15 +379,13 @@ impl<'b, C> TreeDecode<'b, C> for Node {
                         ));
                     }
                 };
-                let len = d.array()?;
-                let partial = Partial::Constr {
+                let kind = Kind::Constr {
                     tag,
                     any_constructor,
                     indefinite_pair,
-                    indefinite: len.is_none(),
-                    fields: Vec::new(),
                 };
-                Ok((Builder::new(partial), len.into()))
+                let len = fast::array(d)?;
+                open(kind, len, len.into())
             }
             Type::U8
             | Type::U16
@@ -406,27 +397,19 @@ impl<'b, C> TreeDecode<'b, C> for Node {
             | Type::I64
             | Type::Int => leaf(PlutusData::BigInt(d.decode_with(ctx)?)),
             Type::Map | Type::MapIndef => {
-                let len = d.map()?;
+                let len = fast::map(d)?;
                 let arity = match len {
                     Some(pairs) => Arity::Fixed(pairs.checked_mul(2).ok_or_else(|| {
                         minicbor::decode::Error::message("plutus data map too long")
                     })?),
                     None => Arity::Indefinite,
                 };
-                let partial = Partial::Map {
-                    indefinite: len.is_none(),
-                    items: Vec::new(),
-                };
-                Ok((Builder::new(partial), arity))
+                open(Kind::Map, len, arity)
             }
             Type::Bytes | Type::BytesIndef => leaf(PlutusData::BoundedBytes(d.decode_with(ctx)?)),
             Type::Array | Type::ArrayIndef => {
-                let len = d.array()?;
-                let partial = Partial::Array {
-                    indefinite: len.is_none(),
-                    items: Vec::new(),
-                };
-                Ok((Builder::new(partial), len.into()))
+                let len = fast::array(d)?;
+                open(Kind::Array, len, len.into())
             }
             any => Err(minicbor::decode::Error::message(format!(
                 "bad cbor data type ({any:?}) for plutus data"
@@ -434,57 +417,53 @@ impl<'b, C> TreeDecode<'b, C> for Node {
         }
     }
 
+    #[inline]
     fn child(builder: &mut Builder, child: Node) -> Result<(), minicbor::decode::Error> {
-        match builder.partial() {
-            Partial::Array { items, .. }
-            | Partial::Map { items, .. }
-            | Partial::Constr { fields: items, .. } => items.push(child.0),
-            Partial::Leaf(_) => unreachable!("leaves report Arity::Leaf"),
+        match builder {
+            Builder::Open(open) => open.children.push(child.0),
+            Builder::Leaf(_) => unreachable!("leaves report Arity::Leaf"),
         }
         Ok(())
     }
 
+    #[inline]
     fn end(
-        mut builder: Builder,
+        builder: Builder,
         d: &mut minicbor::Decoder<'b>,
         _: &mut C,
     ) -> Result<Node, minicbor::decode::Error> {
-        if let Partial::Constr {
-            indefinite_pair: true,
-            ..
-        } = builder.partial()
-        {
-            tag_102_pair_end(d)?;
+        let mut open = match builder {
+            Builder::Leaf(data) => return Ok(Node(data)),
+            Builder::Open(open) => open,
+        };
+        // Checked while `open` still owns the children, so that a chain-deep one
+        // is released iteratively by its drop.
+        match open.kind {
+            Kind::Constr {
+                indefinite_pair: true,
+                ..
+            } => tag_102_pair_end(d)?,
+            Kind::Map if open.children.len() % 2 != 0 => {
+                return Err(minicbor::decode::Error::message(
+                    "plutus data map ended after a key",
+                ));
+            }
+            _ => {}
         }
-
-        // Checked while the builder still owns the items, so a chain-deep
-        // dangling key is released iteratively by its drop.
-        if let Partial::Map { items, .. } = builder.partial()
-            && items.len() % 2 != 0
-        {
-            return Err(minicbor::decode::Error::message(
-                "plutus data map ended after a key",
-            ));
-        }
-
-        let partial = builder.0.take().expect("taken only when the node ends");
-        let data = match partial {
-            Partial::Leaf(x) => x,
-            Partial::Array { indefinite, items } => PlutusData::Array(array(indefinite, items)),
-            Partial::Map { indefinite, items } => map(indefinite, pairs(items)),
-            Partial::Constr {
+        let children = std::mem::take(&mut open.children);
+        Ok(Node(match open.kind {
+            Kind::Array => PlutusData::Array(array(open.indefinite, children)),
+            Kind::Map => map(open.indefinite, pairs(children)),
+            Kind::Constr {
                 tag,
                 any_constructor,
-                indefinite,
-                fields,
                 ..
             } => PlutusData::Constr(Constr {
                 tag,
                 any_constructor,
-                fields: array(indefinite, fields),
+                fields: array(open.indefinite, children),
             }),
-        };
-        Ok(Node(data))
+        }))
     }
 }
 
@@ -1362,6 +1341,25 @@ mod tests {
         (&[0xd8, 0x79, 0x81], &[]),
         (&[0xd8, 0x66, 0x82, 0x00, 0x81], &[]),
     ];
+
+    #[test]
+    fn a_datum_cut_short_asks_for_more_input() {
+        // A constr of a map, a list of either length form and a tag 102 pair.
+        let bytes = hex::decode("d8799fa1014102829f03ff80d8669f189f9fd87a80ffffff").unwrap();
+        for end in 0..bytes.len() {
+            let error = minicbor::decode::<PlutusData>(&bytes[..end]).unwrap_err();
+            assert!(error.is_end_of_input(), "cut at {end}: {error}");
+        }
+    }
+
+    #[test]
+    fn a_datum_cut_short_at_the_depth_limit_asks_for_more_input() {
+        // The header of a negative number, without the byte that decides its type.
+        let mut bytes = vec![0x9f; pallas_codec::MAX_DECODE_DEPTH];
+        bytes.push(0x38);
+        let error = minicbor::decode::<PlutusData>(&bytes).unwrap_err();
+        assert!(error.is_end_of_input(), "{error}");
+    }
 
     #[test]
     fn decodes_deep_nesting_on_a_small_stack() {

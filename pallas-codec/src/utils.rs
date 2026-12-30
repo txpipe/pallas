@@ -1,3 +1,4 @@
+use crate::fast;
 use minicbor::{
     Decode, Encode,
     data::{IanaTag, Tag, Type},
@@ -418,10 +419,10 @@ where
     A: minicbor::decode::Decode<'b, C>,
 {
     fn decode(d: &mut minicbor::Decoder<'b>, ctx: &mut C) -> Result<Self, minicbor::decode::Error> {
-        let datatype = d.datatype()?;
+        let datatype = fast::datatype(d)?;
 
         match datatype {
-            minicbor::data::Type::Array => Ok(Self::Def(d.decode_with(ctx)?)),
+            minicbor::data::Type::Array => Ok(Self::Def(fast::vec(d, ctx)?)),
             minicbor::data::Type::ArrayIndef => Ok(Self::Indef(d.decode_with(ctx)?)),
             _ => Err(minicbor::decode::Error::message(
                 "unknown data type of maybe indef array",
@@ -535,8 +536,8 @@ where
     T: minicbor::Decode<'b, C>,
 {
     fn decode(d: &mut minicbor::Decoder<'b>, ctx: &mut C) -> Result<Self, minicbor::decode::Error> {
-        d.tag()?;
-        let cbor = d.bytes()?;
+        fast::tag(d)?;
+        let cbor = fast::bytes(d)?;
         let wrapped = minicbor::decode_with(cbor, ctx)?;
 
         Ok(CborWrap(wrapped))
@@ -757,15 +758,15 @@ where
 {
     fn decode(d: &mut minicbor::Decoder<'b>, ctx: &mut C) -> Result<Self, minicbor::decode::Error> {
         // decode optional set tag (this will be required in era following Conway)
-        if d.datatype()? == Type::Tag {
-            let found_tag = d.tag()?;
+        if fast::datatype(d)? == Type::Tag {
+            let found_tag = fast::tag(d)?;
 
             if found_tag != Tag::new(TAG_SET) {
                 return Err(Error::message(format!("Unrecognised tag: {found_tag:?}")));
             }
         }
 
-        Ok(Self(d.decode_with(ctx)?))
+        Ok(Self(fast::vec(d, ctx)?))
     }
 }
 
@@ -844,15 +845,15 @@ where
 {
     fn decode(d: &mut minicbor::Decoder<'b>, ctx: &mut C) -> Result<Self, minicbor::decode::Error> {
         // decode optional set tag (this will be required in era following Conway)
-        if d.datatype()? == Type::Tag {
-            let found_tag = d.tag()?;
+        if fast::datatype(d)? == Type::Tag {
+            let found_tag = fast::tag(d)?;
 
             if found_tag != Tag::new(TAG_SET) {
                 return Err(Error::message(format!("Unrecognised tag: {found_tag:?}")));
             }
         }
 
-        let inner: Vec<T> = d.decode_with(ctx)?;
+        let inner: Vec<T> = fast::vec(d, ctx)?;
 
         // if inner.is_empty() {
         //     return Err(Error::message("decoding empty set as NonEmptySet"));
@@ -1348,7 +1349,7 @@ where
     T: minicbor::Decode<'b, C> + std::clone::Clone,
 {
     fn decode(d: &mut minicbor::Decoder<'b>, ctx: &mut C) -> Result<Self, minicbor::decode::Error> {
-        match d.datatype()? {
+        match fast::datatype(d)? {
             minicbor::data::Type::Null => {
                 d.null()?;
                 Ok(Self::Null)
@@ -1420,15 +1421,15 @@ pub fn decode_bytes_def_or_indef<'b, C>(
     d: &mut minicbor::Decoder<'b>,
     _ctx: &mut C,
 ) -> Result<Cow<'b, [u8]>, Error> {
-    if d.datatype()? == Type::BytesIndef {
-        let mut joined = Vec::new();
-        for chunk in d.bytes_iter()? {
-            joined.extend_from_slice(chunk?);
-        }
-        Ok(Cow::Owned(joined))
-    } else {
-        d.bytes().map(Cow::Borrowed)
+    // The first byte of an indefinite byte string.
+    if d.input().get(d.position()) != Some(&0x5f) {
+        return fast::bytes(d).map(Cow::Borrowed);
     }
+    let mut joined = Vec::new();
+    for chunk in d.bytes_iter()? {
+        joined.extend_from_slice(chunk?);
+    }
+    Ok(Cow::Owned(joined))
 }
 
 /// Decode a CBOR text string written in either the definite or the indefinite length form.
@@ -1607,7 +1608,7 @@ impl<'b> ArrayFields<'_, 'b> {
     pub fn datatype(&self) -> Result<Type, Error> {
         match self.len {
             Some(len) if self.read >= len => Ok(Type::Break),
-            _ => self.d.datatype(),
+            _ => fast::datatype(self.d),
         }
     }
 }
@@ -1617,7 +1618,7 @@ pub fn decode_array<'b, T>(
     d: &mut minicbor::Decoder<'b>,
     fields: impl FnOnce(&mut ArrayFields<'_, 'b>) -> Result<T, Error>,
 ) -> Result<T, Error> {
-    let len = d.array()?;
+    let len = fast::array(d)?;
     let mut array = ArrayFields { d, len, read: 0 };
     let value = fields(&mut array)?;
     let read = array.read;
