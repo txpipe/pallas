@@ -34,7 +34,7 @@ mod conway_tests {
     use pallas_crypto::key::ed25519::SecretKey;
     use pallas_primitives::{
         PositiveCoin,
-        conway::{PostAlonzoTransactionOutput, VKeyWitness, WitnessSet},
+        conway::{PostAlonzoTransactionOutput, Redeemer, Redeemers, VKeyWitness, WitnessSet},
     };
     use pallas_traverse::{MultiEraInput, MultiEraOutput, OriginalHash};
 
@@ -1157,6 +1157,230 @@ mod conway_tests {
                 _ => panic!("Unexpected error ({err:?})"),
             },
         }
+    }
+
+    // The ex-units of the single redeemer of conway5.tx and conway6.tx.
+    const REDEEMER_EX_UNITS: ExUnits = ExUnits {
+        mem: 19728,
+        steps: 6218182,
+    };
+
+    // Validates conway6.tx, which carries its Plutus V3 script in the witness
+    // set, with mainnet parameters whose ex-unit limit is `max_tx_ex_units`.
+    // `redeemers`, if given, replaces the redeemers of the witness set.
+    fn validate_plutus_v3_in_witness_set(
+        max_tx_ex_units: ExUnits,
+        redeemers: Option<Redeemers>,
+    ) -> Result<(), pallas_validate::utils::ValidationError> {
+        let cbor_bytes: Vec<u8> = cbor_to_bytes(include_str!("../../test_data/conway6.tx"));
+        let mut mtx: Tx = conway_minted_tx_from_cbor(&cbor_bytes);
+        let tx_wits_buf: Option<Vec<u8>> = redeemers.map(|redeemers| {
+            let mut tx_wits: WitnessSet = (*mtx.transaction_witness_set).clone();
+            let redeemers_buf: Vec<u8> = minicbor::to_vec(redeemers).unwrap();
+            tx_wits.redeemer = Some(minicbor::decode(&redeemers_buf).unwrap());
+            minicbor::to_vec(tx_wits).unwrap()
+        });
+        if let Some(tx_wits_buf) = &tx_wits_buf {
+            mtx.transaction_witness_set = minicbor::decode(tx_wits_buf).unwrap();
+        }
+        let metx: MultiEraTx = MultiEraTx::from_conway(&mtx);
+        let datum_bytes = cbor_to_bytes("d8799f4568656c6c6fff");
+        let tx_outs_info: &[ConwayTxOutInfo] = &[(
+            String::from("71faae60072c45d121b6e58ae35c624693ee3dad9ea8ed765eb6f76f9f"),
+            Value::Coin(2000000),
+            Some(DatumOption::Data(CborWrap(
+                minicbor::decode(&datum_bytes).unwrap(),
+            ))),
+            None,
+        )];
+        let mut utxos: UTxOs = mk_utxo_for_conway_tx(&mtx.transaction_body, tx_outs_info);
+        // The collateral return (88118796) plus the total collateral (273336).
+        let collateral_info: &[ConwayCollateralInfo] = &[(
+            String::from(
+                "015c5c318d01f729e205c95eb1b02d623dd10e78ea58f72d0c13f892b2e8904edc699e2f0ce7b72be7cec991df651a222e2ae9244eb5975cba",
+            ),
+            Value::Coin(88392132),
+            None,
+            None,
+        )];
+        add_collateral_conway(&mtx.transaction_body, &mut utxos, collateral_info);
+        let mut prot_params: ConwayProtParams = mk_mainnet_params_epoch_380();
+        prot_params.max_tx_ex_units = max_tx_ex_units;
+        let env: Environment = Environment {
+            prot_params: MultiEraProtocolParameters::Conway(prot_params),
+            prot_magic: 764824073,
+            block_slot: 149807950,
+            network_id: 1,
+            acnt: Some(AccountState {
+                treasury: 261_254_564_000_000,
+                reserves: 0,
+            }),
+        };
+        let mut cert_state: CertState = CertState::default();
+        validate_txs(&[metx], &env, &utxos, &mut cert_state)
+    }
+
+    // Validates conway5.tx, whose Plutus V3 script is reached through a
+    // reference input, with mainnet parameters whose ex-unit limit is
+    // `max_tx_ex_units`.
+    fn validate_plutus_v3_by_reference(
+        max_tx_ex_units: ExUnits,
+    ) -> Result<(), pallas_validate::utils::ValidationError> {
+        let cbor_bytes: Vec<u8> = cbor_to_bytes(include_str!("../../test_data/conway5.tx"));
+        let mtx: Tx = conway_minted_tx_from_cbor(&cbor_bytes);
+        let metx: MultiEraTx = MultiEraTx::from_conway(&mtx);
+        let datum_bytes = cbor_to_bytes("d8799f4568656c6c6fff");
+        let datum_option = DatumOption::Data(CborWrap(minicbor::decode(&datum_bytes).unwrap()));
+        let datum_option = minicbor::to_vec(datum_option).unwrap();
+        let datum_option: KeepRaw<'_, DatumOption> = minicbor::decode(&datum_option).unwrap();
+        let mut tx_outs_info: Vec<ConwayTxOutInfoMut> = vec![(
+            String::from("71faae60072c45d121b6e58ae35c624693ee3dad9ea8ed765eb6f76f9f"),
+            Value::Coin(2000000),
+            Some(datum_option),
+            None,
+            Vec::new(),
+        )];
+        let mut utxos: UTxOs =
+            mk_codec_safe_utxo_for_conway_tx(&mtx.transaction_body, &mut tx_outs_info);
+        let mut ref_info: Vec<ConwayRefInputInfoMut> = vec![(
+            String::from("71faae60072c45d121b6e58ae35c624693ee3dad9ea8ed765eb6f76f9f"),
+            Value::Coin(1624870),
+            None,
+            Some(CborWrap(ScriptRef::PlutusV3Script(PlutusScript::<3>(Bytes::from(hex::decode("58a701010032323232323225333002323232323253330073370e900118041baa0011323322533300a3370e900018059baa00513232533300f30110021533300c3370e900018069baa00313371e6eb8c040c038dd50039bae3010300e37546020601c6ea800c5858dd7180780098061baa00516300c001300c300d001300937540022c6014601600660120046010004601000260086ea8004526136565734aae7555cf2ab9f5742ae89").unwrap()))))),
+            Vec::new(),
+        )];
+        add_codec_safe_ref_input_conway(&mtx.transaction_body, &mut utxos, &mut ref_info);
+        let mut collateral_info: Vec<ConwayCollateralInfoMut> = vec![(
+            String::from(
+                "015c5c318d01f729e205c95eb1b02d623dd10e78ea58f72d0c13f892b2e8904edc699e2f0ce7b72be7cec991df651a222e2ae9244eb5975cba",
+            ),
+            Value::Coin(49731771),
+            None,
+            None,
+            Vec::new(),
+        )];
+        add_codec_safe_collateral_conway(&mtx.transaction_body, &mut utxos, &mut collateral_info);
+        let mut prot_params: ConwayProtParams = mk_mainnet_params_epoch_380();
+        prot_params.max_tx_ex_units = max_tx_ex_units;
+        let env: Environment = Environment {
+            prot_params: MultiEraProtocolParameters::Conway(prot_params),
+            prot_magic: 764824073,
+            block_slot: 149807950,
+            network_id: 1,
+            acnt: Some(AccountState {
+                treasury: 261_254_564_000_000,
+                reserves: 0,
+            }),
+        };
+        let mut cert_state: CertState = CertState::default();
+        validate_txs(&[metx], &env, &utxos, &mut cert_state)
+    }
+
+    // The redeemers of conway6.tx, as a list of `count` copies of its single
+    // redeemer, each with the ex-units `ex_units`.
+    fn conway6_redeemers(count: u32, ex_units: ExUnits) -> Redeemers {
+        let cbor_bytes: Vec<u8> = cbor_to_bytes(include_str!("../../test_data/conway6.tx"));
+        let mtx: Tx = conway_minted_tx_from_cbor(&cbor_bytes);
+        let (key, value) = match mtx.transaction_witness_set.redeemer.as_deref() {
+            Some(Redeemers::Map(map)) => map.iter().next().unwrap(),
+            other => panic!("expected a redeemer map, got {other:?}"),
+        };
+        Redeemers::List(
+            (0..count)
+                .map(|i| Redeemer {
+                    tag: key.tag,
+                    index: key.index + i,
+                    data: value.data.clone(),
+                    ex_units,
+                })
+                .collect(),
+        )
+    }
+
+    fn assert_ex_units_exceeded(result: Result<(), pallas_validate::utils::ValidationError>) {
+        match result {
+            Ok(()) => panic!("The redeemers exceed the maximum ex-units per transaction"),
+            Err(PostAlonzo(PostAlonzoError::TxExUnitsExceeded)) => (),
+            Err(err) => panic!("Unexpected error ({err:?})"),
+        }
+    }
+
+    #[test]
+    // Same as no_collateral_inputs, but with the collateral kept and the
+    // maximum ex-units per transaction exactly those of the redeemer.
+    fn tx_ex_units_at_the_limit_with_script_in_witness_set() {
+        match validate_plutus_v3_in_witness_set(REDEEMER_EX_UNITS, None) {
+            Ok(()) => (),
+            Err(err) => panic!("Unexpected error ({err:?})"),
+        }
+    }
+
+    #[test]
+    fn tx_ex_units_mem_exceeded_with_script_in_witness_set() {
+        assert_ex_units_exceeded(validate_plutus_v3_in_witness_set(
+            ExUnits {
+                mem: REDEEMER_EX_UNITS.mem - 1,
+                steps: REDEEMER_EX_UNITS.steps,
+            },
+            None,
+        ));
+    }
+
+    #[test]
+    fn tx_ex_units_steps_exceeded_with_script_in_witness_set() {
+        assert_ex_units_exceeded(validate_plutus_v3_in_witness_set(
+            ExUnits {
+                mem: REDEEMER_EX_UNITS.mem,
+                steps: REDEEMER_EX_UNITS.steps - 1,
+            },
+            None,
+        ));
+    }
+
+    #[test]
+    // Each redeemer is within the limit, their sum is not.
+    fn tx_ex_units_of_several_redeemers_are_summed() {
+        assert_ex_units_exceeded(validate_plutus_v3_in_witness_set(
+            REDEEMER_EX_UNITS,
+            Some(conway6_redeemers(2, REDEEMER_EX_UNITS)),
+        ));
+    }
+
+    #[test]
+    // The sum of the redeemers' memory does not fit in a u64. Wrapping it
+    // around would bring it back under the limit.
+    fn tx_ex_units_sum_overflow_is_exceeded() {
+        assert_ex_units_exceeded(validate_plutus_v3_in_witness_set(
+            ExUnits {
+                mem: u64::MAX,
+                steps: u64::MAX,
+            },
+            Some(conway6_redeemers(
+                2,
+                ExUnits {
+                    mem: u64::MAX / 2 + 1,
+                    steps: 1,
+                },
+            )),
+        ));
+    }
+
+    #[test]
+    fn tx_ex_units_at_the_limit_with_script_by_reference() {
+        match validate_plutus_v3_by_reference(REDEEMER_EX_UNITS) {
+            Ok(()) => (),
+            Err(err) => panic!("Unexpected error ({err:?})"),
+        }
+    }
+
+    #[test]
+    // The ex-units limit applies to the redeemers whether the script is in the
+    // witness set or reached through a reference input.
+    fn tx_ex_units_exceeded_with_script_by_reference() {
+        assert_ex_units_exceeded(validate_plutus_v3_by_reference(ExUnits {
+            mem: REDEEMER_EX_UNITS.mem - 1,
+            steps: REDEEMER_EX_UNITS.steps,
+        }));
     }
 
     fn mk_mainnet_params_epoch_365() -> ConwayProtParams {
