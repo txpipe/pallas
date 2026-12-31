@@ -39,26 +39,6 @@ impl KeepaliveBehavior {
         Self { timeout, ..self }
     }
 
-    /// Sends a keepalive message to the peer if the protocol state allows it.
-    pub fn send_keepalive(
-        &mut self,
-        pid: &PeerId,
-        peer: &InitiatorState,
-        outbound: &mut OutboundQueue<super::InitiatorBehavior>,
-    ) {
-        if !peer.is_initialized() {
-            return;
-        }
-
-        if matches!(peer.keepalive, crate::protocol::keepalive::State::Client(_)) {
-            let msg = crate::protocol::keepalive::Message::KeepAlive(self.token);
-
-            let out = InterfaceCommand::Send(pid.clone(), AnyMessage::KeepAlive(msg));
-
-            outbound.push_ready(out);
-        }
-    }
-
     fn drop_if_keepalive_expired(
         &self,
         pid: &PeerId,

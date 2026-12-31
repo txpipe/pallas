@@ -1,7 +1,7 @@
 use crate::protocol::{Point, chainsync as chainsync_proto};
 
 use crate::{
-    BehaviorOutput, InterfaceCommand, OutboundQueue, PeerId,
+    BehaviorOutput, OutboundQueue, PeerId,
     behavior::{AnyMessage, ConnectionState},
 };
 
@@ -33,39 +33,6 @@ impl ChainSyncBehavior {
     /// Sets the known intersection points to start chain synchronization.
     pub fn start(&mut self, intersection: Intersection) {
         self.intersection = Some(intersection);
-    }
-
-    /// Sends a `FindIntersect` message to the peer with the known points.
-    pub fn request_intersection(
-        &self,
-        pid: &PeerId,
-        intersection: &Intersection,
-        outbound: &mut OutboundQueue<super::InitiatorBehavior>,
-    ) {
-        tracing::debug!("requesting intersection");
-
-        let msg = chainsync_proto::Message::FindIntersect(intersection.clone());
-
-        outbound.push_ready(BehaviorOutput::InterfaceCommand(InterfaceCommand::Send(
-            pid.clone(),
-            AnyMessage::ChainSync(msg),
-        )));
-    }
-
-    /// Sends a `RequestNext` message to continue chain synchronization.
-    pub fn request_next(
-        &self,
-        pid: &PeerId,
-        _state: &mut InitiatorState,
-        outbound: &mut OutboundQueue<super::InitiatorBehavior>,
-    ) {
-        tracing::debug!("requesting next header");
-
-        let out = chainsync_proto::Message::RequestNext;
-        outbound.push_ready(BehaviorOutput::InterfaceCommand(InterfaceCommand::Send(
-            pid.clone(),
-            AnyMessage::ChainSync(out),
-        )));
     }
 
     /// Drains any pending chain-sync data from the peer state and emits the
@@ -188,8 +155,8 @@ impl PeerVisitor for ChainSyncBehavior {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::OutboundQueue;
     use crate::protocol::chainsync::{Data, HeaderContent, State as CsState, Tip};
+    use crate::{InterfaceCommand, OutboundQueue};
 
     fn drain_outputs(
         outbound: &mut OutboundQueue<InitiatorBehavior>,
