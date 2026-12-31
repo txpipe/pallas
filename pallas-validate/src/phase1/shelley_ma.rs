@@ -6,13 +6,13 @@ use crate::utils::{
     ShelleyProtParams, UTxOs,
     ValidationError::{self, *},
     ValidationResult, add_minted_value, add_values, aux_data_from_alonzo_tx, empty_value,
-    get_alonzo_comp_tx_size, get_lovelace_from_alonzo_val, get_payment_part, get_shelley_address,
-    get_val_size_in_words, mk_alonzo_vk_wits_check_list, values_are_equal, verify_signature,
+    eval_native_script, get_alonzo_comp_tx_size, get_lovelace_from_alonzo_val, get_payment_part,
+    get_shelley_address, get_val_size_in_words, mk_alonzo_vk_wits_check_list, values_are_equal,
+    verify_signature,
 };
 use pallas_addresses::{PaymentKeyHash, ScriptHash, ShelleyAddress, ShelleyPaymentPart};
 use pallas_codec::minicbor::encode;
 use pallas_codec::utils::KeepRaw;
-use pallas_crypto::hash::Hasher as PallasHasher;
 use pallas_primitives::{
     alonzo::{
         Certificate::{self, *},
@@ -312,9 +312,9 @@ fn check_witnesses(
             None => return Err(ShelleyMA(InputNotInUTxO)),
         }
     }
-    let vkey_wits = &vk_wits.iter().map(|bv| bv.clone().1).collect();
+    let vkey_wits: Vec<VKeyWitness> = vk_wits.iter().map(|bv| bv.clone().1).collect();
     check_native_scripts(
-        vkey_wits,
+        &vkey_wits,
         &native_scripts,
         &tx_body.validity_interval_start,
         &tx_body.ttl,
@@ -685,7 +685,7 @@ fn first_slot(genesis: &GenesisValues, epoch: &Epoch) -> Slot {
 }
 
 fn check_native_scripts(
-    vkey_wits: &Vec<VKeyWitness>, // changed from alonzo
+    vkey_wits: &[VKeyWitness], // changed from alonzo
     native_scripts: &Vec<NativeScript>,
     low_bnd: &Option<u64>,
     upp_bnd: &Option<u64>,
@@ -696,48 +696,6 @@ fn check_native_scripts(
         }
     }
     Ok(())
-}
-
-fn eval_native_script(
-    vkey_wits: &Vec<VKeyWitness>, // changed from alonzo
-    native_script: &NativeScript,
-    low_bnd: &Option<u64>,
-    upp_bnd: &Option<u64>,
-) -> bool {
-    match native_script {
-        NativeScript::ScriptAll(scripts) => scripts
-            .iter()
-            .all(|scr| eval_native_script(vkey_wits, scr, low_bnd, upp_bnd)),
-        NativeScript::ScriptAny(scripts) => scripts
-            .iter()
-            .any(|scr| eval_native_script(vkey_wits, scr, low_bnd, upp_bnd)),
-        NativeScript::ScriptPubkey(hash) => vkey_wits
-            .iter()
-            .any(|vkey_wit| PallasHasher::<224>::hash(&vkey_wit.vkey.clone()) == *hash),
-        NativeScript::ScriptNOfK(val, scripts) => {
-            let count = scripts
-                .iter()
-                .map(|scr| eval_native_script(vkey_wits, scr, low_bnd, upp_bnd))
-                .fold(0i64, |x, y| x + y as i64);
-            count >= *val
-        }
-        NativeScript::InvalidBefore(val) => {
-            match low_bnd {
-                // The script is satisfied when the transaction cannot be applied
-                // before `val`, i.e. its validity interval starts at or after it.
-                Some(time) => val <= time,
-                None => false, // as per mary-ledger.pdf, p.20
-            }
-        }
-        NativeScript::InvalidHereafter(val) => {
-            match upp_bnd {
-                // The script is satisfied when the transaction cannot be applied
-                // at or after `val`, i.e. its validity interval ends at or before it.
-                Some(time) => val >= time,
-                None => false, // as per mary-ledger.pdf, p.20
-            }
-        }
-    }
 }
 
 #[cfg(test)]
